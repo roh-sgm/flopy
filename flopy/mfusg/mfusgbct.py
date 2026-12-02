@@ -170,6 +170,7 @@ class MfUsgBct(Package):
       USG-T 2.7.0 reads only the concentration of an immobile component, so
       it reads such a file without an error but takes the first
       per-species array of each immobile component as its concentration.
+      ``write_file`` warns (UserWarning) when it writes these data.
     - A-W_ADSORB with imcomp > 0 raises NotImplementedError (on
       construction, load and write): USG-T 2.8.1 reads the A-W data of
       immobile components into arrays sized for the mobile species
@@ -1124,6 +1125,20 @@ class MfUsgBct(Package):
                 "at that point; compiled with gfortran, USG-T 2.8.1 and "
                 "2.7.0 stop with a segmentation fault while reading this file; "
                 "unstructured (DISU) grids are not affected",
+                UserWarning,
+                stacklevel=2,
+            )
+        if self.imcomp > 0 and (
+            self.chaindecay
+            or self.iadsorb
+            or self._decay_arrays(self.izod, self.iadsorb, self.aw_adsorb)
+            or self._decay_arrays(self.ifod, self.iadsorb, self.aw_adsorb)
+        ):
+            warnings.warn(
+                "BCT per-species data of immobile components (ADSORB, FLICH, "
+                "decay arrays or CHAINDECAY) are USG-T 2.8.1 input: USG-T 2.7.0 "
+                "reads only the concentration of an immobile component, so it "
+                "reads this file out of order and without an error",
                 UserWarning,
                 stacklevel=2,
             )

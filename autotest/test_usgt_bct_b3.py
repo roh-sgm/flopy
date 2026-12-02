@@ -571,6 +571,65 @@ def test_b3_cln_spatialreact_immobile_parents_allowed(function_tmpdir, case):
     _written(bct, function_tmpdir)
 
 
+# ------------------------------- warning: immobile per-species data are 2.8.1
+# USG-T 2.7.0 reads only CONC for an immobile component and reads these files
+# out of order without an error (probe S3 of lane O4-C2).
+
+
+def _warnings_270(bct, ws):
+    import warnings
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        _written(bct, ws)
+    return [w for w in caught if "USG-T 2.7.0 reads only" in str(w.message)]
+
+
+# one per-species datum alone: CHAINDECAY (NPARENT is read for the immobile
+# component even when it is 0) and first-order decay in water
+WARN_ONLY = {
+    "chaindecay_only": {
+        "chaindecay": True,
+        "nparent": [0, 0],
+        "jparent": [0, 0],
+        "stotio": [0, 0],
+    },
+    "ifod1_only": {"ifod": 1, "fodrw": [4.1, 4.2]},
+}
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["iadsorb1", "izod1", "ifod2", "chaindecay", "chaindecay_only", "ifod1_only"],
+)
+def test_b3_immobile_species_data_warn(function_tmpdir, case):
+    """One UserWarning per write when immobile per-species data are written."""
+    ml = _model(function_tmpdir, structured=False)
+    if case in WARN_ONLY:
+        kw = {**WARN_ONLY[case], "imcomp": 1, "imconc": IMCONC}
+    else:
+        kw = _imm_kw(case)
+    bct = _bct(ml, **kw)
+    got = _warnings_270(bct, function_tmpdir)
+    assert len(got) == 1 and got[0].category is UserWarning
+
+
+@pytest.mark.parametrize(
+    "kw",
+    [
+        {"iadsorb": 1, "bulkd": BULK, "adsorb": 1.1, "ifod": 1, "fodrw": 4.1},
+        {"imcomp": 1, "imconc": IMCONC},
+        {"imcomp": 1, "imconc": IMCONC, "izod": 2, "ifod": 2},
+    ],
+    ids=["imcomp0", "imcomp1_no_species_data", "imcomp1_izod2_without_iadsorb"],
+)
+def test_b3_immobile_species_data_no_warning(function_tmpdir, kw):
+    """No warning without immobile components or without per-species data
+    (IZOD=2 and IFOD=2 read nothing without IADSORB)."""
+    ml = _model(function_tmpdir, structured=False)
+    assert _warnings_270(_bct(ml, **kw), function_tmpdir) == []
+
+
 # ------------------------------------------------------------ engine (requires_usgt)
 
 
