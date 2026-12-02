@@ -64,9 +64,9 @@ class MfUsgBct(Package):
     iheat : int (default is 0)
         flag of energy balance equation (0: not considered, 1: computed)
     imcomp : int (default is 0)
-        number of immobile component species simulated. With imcomp > 0 only
-        the initial concentration of each immobile component (imconc) is
-        written; see Notes for the combinations that are rejected.
+        number of immobile component species simulated. With imcomp > 0 the
+        per-species arrays hold one entry per mobile species and per immobile
+        component; see Notes.
     idispcln : int (default is 0)
         index connection between GWF and CLN cells (0: finite difference approximation
         1: Thiem solution, 2: Thiem solution with local borehole thermal resistance)
@@ -155,12 +155,34 @@ class MfUsgBct(Package):
     load a new BCT package instead. Array values (for example ``conc``) can
     still be changed.
 
-    Immobile components (imcomp > 0) are protected, not fully supported:
+    Immobile components (imcomp > 0):
 
-    - USG-T 2.8.1 reads the per-species data of CHAINDECAY, A-W_ADSORB,
-      IADSORB, IZOD and IFOD also for each immobile component, which this
-      class does not write or read: those combinations raise
-      NotImplementedError (on construction, load and write).
+    - USG-T 2.8.1 reads the per-species data (CHAINDECAY, ADSORB, FLICH and
+      the decay arrays) also for each immobile component, in the species
+      loop DO ICOMP=1,NTCOMP (glo2btnu1.f lines 1146 and 1732): the mobile
+      species, the temperature (iheat=1, only HEAT), then the immobile
+      components, each with its data before its IMCONC. The per-species
+      lists (``adsorb``, ``flich``, ``zodrw`` ... ``fodraw``, ``nparent``,
+      ``jparent``, ``stotio``, ``sptlrct``) have mcomp + imcomp entries:
+      the mobile species first, then the immobile components. ``conc``
+      (mcomp entries) and ``imconc`` (imcomp entries) are unchanged.
+    - These per-species data of immobile components are USG-T 2.8.1 input:
+      USG-T 2.7.0 reads only the concentration of an immobile component, so
+      it reads such a file without an error but takes the first
+      per-species array of each immobile component as its concentration.
+    - A-W_ADSORB with imcomp > 0 raises NotImplementedError (on
+      construction, load and write): USG-T 2.8.1 reads the A-W data of
+      immobile components into arrays sized for the mobile species
+      (gwt2aw_adsorb.f lines 19, 58 and 70), and the results of the mobile
+      species change.
+    - CHAINDECAY and SPATIALREACT with a component with nparent > mcomp
+      (only possible with immobile parents) and a CLN package raise
+      NotImplementedError when the file is written (the CLN package is
+      added after the BCT package): USG-T 2.8.1 reads SPTLRCT of the CLN
+      nodes only for the first MCOMP parents (glo2btnu1.f lines 2107-2118)
+      but uses it for every parent (lines 3932-3939) and does not
+      initialize it (lines 418-422), so the CLN results depend on the order
+      of the parents.
     - In fixed format (no FREE in BAS6) USG-T only adds IMCOMP to the
       number of components in the free-format branch, so the immobile
       arrays would not be read: imcomp > 0 with fixed format raises
@@ -187,8 +209,13 @@ class MfUsgBct(Package):
     ``mcomp``) and ``stotio[i]`` hold ``nparent[i]`` values, a scalar counting
     as one value. With ``spatialreact=True`` STOTIO is not read: for each
     parent, ``sptlrct[i]`` holds one per-layer value (as for ``prsity``)
-    instead. Parents outside 1 to ``mcomp`` are rejected although the engine
-    dimensions JPARENT with all components (a FloPy limit).
+    instead. Without immobile components, parents outside 1 to ``mcomp``
+    are rejected although the engine dimensions JPARENT with all components
+    (a FloPy limit). With imcomp > 0 these data are also given for each
+    immobile component (mcomp + imcomp entries), ``nparent`` is 0 to NTCOMP
+    and ``jparent`` holds USG-T component numbers from 1 to NTCOMP: the
+    mobile species 1 to mcomp, the temperature mcomp + 1 (iheat=1), then the
+    immobile components.
 
     On a structured grid, writing CHAINDECAY with a component with
     NPARENT > 0 warns: SGWT2BCT1S reads JPARENT into ITEMP (line 1165), which
@@ -199,6 +226,31 @@ class MfUsgBct(Package):
     coefficient of a component also takes the last value read (line 1176);
     this is read in the source and not observed,
     as the reader stops before.
+
+    ``aw_adsorb=True`` (keyword argument) writes the A-W_ADSORB option with
+    ``iarea_fn`` (1, 2, 4 or 5) and ``ikawi_fn`` (1 to 4) and the data USG-T
+    2.8.1 reads for them (gwt2aw_adsorb.f), as keyword arguments:
+
+    - ``iarea_fn=5`` or ``ikawi_fn=4``: ``nazones`` and ``natabrows``
+      (integers >= 1) and ``iawizonmap`` (zone numbers 1 to ``nazones``,
+      one value or one per node), after the IHEAT record;
+    - ``ikawi_fn=3``: ``sigma_rt``, after them;
+    - ``iarea_fn=5``: ``awi_area_tab``, an array (nazones, natabrows, 2) of
+      saturation and area rows, after them;
+    - ``iarea_fn=1``: ``awamax``; ``iarea_fn=2``: ``grain_dia``;
+      ``iarea_fn=4``: ``awarea_x2``, ``awarea_x1`` and ``awarea_x0``
+      (per-layer values, as for ``prsity``), after the heat arrays;
+    - per species: ``alangaw`` and ``blangaw`` with ``ikawi_fn`` 1 to 3, or,
+      with ``ikawi_fn=4``, ``awi_kawi_tab``: one array (nazones, natabrows, 2)
+      of concentration and K_AW rows for every species, or a list with one
+      per species.
+
+    ``iarea_fn=3`` raises ValueError: USG-T 2.8.1 and 2.7.0 stop after
+    reading it (glo2btnu1.f lines 119-122). Other values out of range,
+    missing data and tables of another shape raise ValueError, on
+    construction, load and write (before the file is opened). On load, the
+    tables and NAZONES NATABROWS are list-directed reads (a record may span
+    lines); the first column of a table is not checked to increase.
 
     ``crootname`` (keyword argument) writes the MULTIFILE option with this
     root name; USG-T reads the root name in upper case, and so does ``load``.
@@ -273,16 +325,15 @@ class MfUsgBct(Package):
 
         # checked before the model or any array is changed
         MfUsgBct._check_counts(
-            mcomp,
-            imcomp,
-            model.free_format_input,
-            iadsorb,
-            izod,
-            ifod,
-            kwargs.get("chaindecay"),
-            kwargs.get("aw_adsorb"),
-            kwargs.get("ikawi_fn"),
+            mcomp, imcomp, model.free_format_input, kwargs.get("aw_adsorb")
         )
+        nspec = mcomp + imcomp  # components with per-species data
+        if kwargs.get("aw_adsorb"):
+            iarea_fn, ikawi_fn = kwargs.get("iarea_fn"), kwargs.get("ikawi_fn")
+            MfUsgBct._check_aw_flags(iarea_fn, ikawi_fn)
+            MfUsgBct._check_aw_data(
+                iarea_fn, ikawi_fn, kwargs.get, MfUsgBct._nodes(model), nspec
+            )
         if kwargs.get("variable_solubility") or kwargs.get("solubility") == 2:
             raise NotImplementedError(
                 "BCT VARIABLE_SOLUBILITY (variable_solubility or solubility=2) "
@@ -303,6 +354,8 @@ class MfUsgBct(Package):
                 kwargs.get("stotio"),
                 kwargs.get("sptlrct"),
                 kwargs.get("spatialreact"),
+                imcomp=imcomp,
+                iheat=iheat,
             )
             if kwargs.get("spatialreact"):
                 # built before the model is changed: a per-layer value that
@@ -390,10 +443,10 @@ class MfUsgBct(Package):
             self.nparent = [int(n) for n in kwargs["nparent"]]
             jparent = kwargs.get("jparent")
             stotio = kwargs.get("stotio")
-            self.jparent = [0] * mcomp
-            self.stotio = [0] * mcomp
-            self.sptlrct = sptlrct_arrays or [0] * mcomp
-            for icomp in range(mcomp):
+            self.jparent = [0] * nspec
+            self.stotio = [0] * nspec
+            self.sptlrct = sptlrct_arrays or [0] * nspec
+            for icomp in range(nspec):
                 npar = self.nparent[icomp]
                 if npar > 0:
                     self.jparent[icomp] = self._chain_array(
@@ -476,13 +529,13 @@ class MfUsgBct(Package):
         if self.iadsorb:
             adsorb = kwargs["adsorb"]
             self.adsorb = self.mcomp_arrays(
-                model, nlay, np.float32, adsorb, "adsorb", mcomp
+                model, nlay, np.float32, adsorb, "adsorb", nspec
             )
 
         if self.iadsorb == 2 or self.iadsorb == 3:
             flich = kwargs["flich"]
             self.flich = self.mcomp_arrays(
-                model, nlay, np.float32, flich, "flich", mcomp
+                model, nlay, np.float32, flich, "flich", nspec
             )
 
         zod = self._decay_arrays(self.izod, self.iadsorb, self.aw_adsorb)
@@ -491,37 +544,37 @@ class MfUsgBct(Package):
         if "rw" in zod:
             zodrw = kwargs["zodrw"]
             self.zodrw = self.mcomp_arrays(
-                model, nlay, np.float32, zodrw, "zodrw", mcomp
+                model, nlay, np.float32, zodrw, "zodrw", nspec
             )
 
         if "rs" in zod:
             zodrs = kwargs["zodrs"]
             self.zodrs = self.mcomp_arrays(
-                model, nlay, np.float32, zodrs, "zodrs", mcomp
+                model, nlay, np.float32, zodrs, "zodrs", nspec
             )
 
         if "raw" in zod:
             zodraw = kwargs["zodraw"]
             self.zodraw = self.mcomp_arrays(
-                model, nlay, np.float32, zodraw, "zodraw", mcomp
+                model, nlay, np.float32, zodraw, "zodraw", nspec
             )
 
         if "rw" in fod:
             fodrw = kwargs["fodrw"]
             self.fodrw = self.mcomp_arrays(
-                model, nlay, np.float32, fodrw, "fodrw", mcomp
+                model, nlay, np.float32, fodrw, "fodrw", nspec
             )
 
         if "rs" in fod:
             fodrs = kwargs["fodrs"]
             self.fodrs = self.mcomp_arrays(
-                model, nlay, np.float32, fodrs, "fodrs", mcomp
+                model, nlay, np.float32, fodrs, "fodrs", nspec
             )
 
         if "raw" in fod:
             fodraw = kwargs["fodraw"]
             self.fodraw = self.mcomp_arrays(
-                model, nlay, np.float32, fodraw, "fodraw", mcomp
+                model, nlay, np.float32, fodraw, "fodraw", nspec
             )
 
         if self.aw_adsorb and self.iarea_fn == 1:
@@ -534,14 +587,39 @@ class MfUsgBct(Package):
                 model, nlay, np.float32, kwargs["grain_dia"], "grain_dia"
             )
 
-        if self.aw_adsorb and self.iarea_fn in {1, 2, 3}:
+        if self.aw_adsorb and self.iarea_fn == 4:
+            for name in ("awarea_x2", "awarea_x1", "awarea_x0"):
+                arrays = self._build_prop_arrays(
+                    model, nlay, np.float32, kwargs[name], name
+                )
+                setattr(self, name, arrays)
+
+        if self.aw_adsorb and (self.iarea_fn == 5 or self.ikawi_fn == 4):
+            self.nazones = int(kwargs["nazones"])
+            self.natabrows = int(kwargs["natabrows"])
+            zmap = kwargs["iawizonmap"]
+            if not isinstance(zmap, Util2d):
+                shape = (self._nodes(model),)
+                zmap = Util2d(model, shape, np.int32, zmap, name="iawizonmap")
+            self.iawizonmap = zmap
+
+        if self.aw_adsorb and self.ikawi_fn == 3:
+            self.sigma_rt = float(kwargs["sigma_rt"])
+
+        if self.aw_adsorb and self.iarea_fn == 5:
+            self.awi_area_tab = np.asarray(kwargs["awi_area_tab"], dtype=float)
+
+        if self.aw_adsorb and self.ikawi_fn == 4:
+            self.awi_kawi_tab = self._kawi_tables(kwargs["awi_kawi_tab"], nspec)
+
+        if self.aw_adsorb and self.ikawi_fn != 4:
             alangaw = kwargs["alangaw"]
             self.alangaw = self.mcomp_arrays(
-                model, nlay, np.float32, alangaw, "alangaw", mcomp
+                model, nlay, np.float32, alangaw, "alangaw", nspec
             )
             blangaw = kwargs["blangaw"]
             self.blangaw = self.mcomp_arrays(
-                model, nlay, np.float32, blangaw, "blangaw", mcomp
+                model, nlay, np.float32, blangaw, "blangaw", nspec
             )
 
         self.conc = self.mcomp_arrays(model, nlay, np.float32, conc, "conc", mcomp)
@@ -580,6 +658,15 @@ class MfUsgBct(Package):
         return ()
 
     @staticmethod
+    def _species_order(mcomp, iheat, imcomp):
+        """Positions of the per-species lists in the order of the USG-T 2.8.1
+        species loop DO ICOMP=1,NTCOMP (glo2btnu1.f lines 1146 and 1732):
+        the mobile species, None for the temperature (IHEAT=1), then the
+        immobile components (positions mcomp to mcomp + imcomp - 1)."""
+        heat = [None] if iheat == 1 else []
+        return [*range(mcomp), *heat, *range(mcomp, mcomp + imcomp)]
+
+    @staticmethod
     def _chain_array(model, npar, dtype, value, name):
         """JPARENT or STOTIO of one component: npar values (Util2d kept as
         loaded)."""
@@ -609,35 +696,45 @@ class MfUsgBct(Package):
         ]
 
     @staticmethod
-    def _check_chaindecay(mcomp, nparent, jparent, stotio, sptlrct, spatialreact):
+    def _check_chaindecay(
+        mcomp, nparent, jparent, stotio, sptlrct, spatialreact, imcomp=0, iheat=0
+    ):
         """Reject CHAINDECAY data that do not match what USG-T 2.8.1 reads for
         each component (glo2btnu1.f, SGWT2BCT1S 1157-1196, SGWT2BCT1G
         1743-1781): NPARENT, then NPARENT values of JPARENT and of STOTIO or,
-        with SPATIALREACT, NPARENT per-layer values of SPTLRCT (ValueError)."""
+        with SPATIALREACT, NPARENT per-layer values of SPTLRCT (ValueError).
+
+        With immobile components there is one entry per mobile species and
+        per immobile component, and JPARENT holds component numbers 1 to
+        NTCOMP (JPARENT and NPARENT are sized NTCOMP, lines 412-414)."""
         if nparent is None:
             raise ValueError("BCT chaindecay requires nparent")
         nparent = list(nparent)
-        if len(nparent) != mcomp:
-            raise ValueError(f"BCT nparent has {len(nparent)} values for mcomp={mcomp}")
+        nspec = mcomp + imcomp
+        counts = f"mcomp={mcomp}" if imcomp == 0 else f"mcomp + imcomp={nspec}"
+        top = mcomp if imcomp == 0 else nspec + (1 if iheat == 1 else 0)
+        limit = f"mcomp={mcomp}" if imcomp == 0 else f"ntcomp={top}"
+        if len(nparent) != nspec:
+            raise ValueError(f"BCT nparent has {len(nparent)} values for {counts}")
         data = [("jparent", jparent)]
         data.append(("sptlrct", sptlrct) if spatialreact else ("stotio", stotio))
         for icomp, npar in enumerate(nparent, start=1):
             if (
                 isinstance(npar, (bool, np.bool_))
                 or not isinstance(npar, (int, np.integer))
-                or not 0 <= npar <= mcomp
+                or not 0 <= npar <= top
             ):
                 raise ValueError(
                     f"BCT nparent of component {icomp} must be an integer from 0 "
-                    f"to mcomp={mcomp}, got {npar!r}"
+                    f"to {limit}, got {npar!r}"
                 )
             if npar == 0:
                 continue
             for name, values in data:
-                if values is None or len(values) != mcomp:
+                if values is None or len(values) != nspec:
                     raise ValueError(
                         f"BCT chaindecay requires {name} with one entry per "
-                        f"component (mcomp={mcomp})"
+                        f"component ({counts})"
                     )
                 entry = values[icomp - 1]
                 if name == "sptlrct":
@@ -656,11 +753,11 @@ class MfUsgBct(Package):
                         f"for nparent={npar}"
                     )
                 if name == "jparent" and not np.all(
-                    (vals == np.round(vals)) & (vals >= 1) & (vals <= mcomp)
+                    (vals == np.round(vals)) & (vals >= 1) & (vals <= top)
                 ):
                     raise ValueError(
                         f"BCT jparent of component {icomp} must hold component "
-                        f"numbers from 1 to mcomp={mcomp}, got {vals.tolist()}"
+                        f"numbers from 1 to {limit}, got {vals.tolist()}"
                     )
 
     @staticmethod
@@ -674,37 +771,8 @@ class MfUsgBct(Package):
                 "but uses it for the heat capacity term"
             )
 
-    @staticmethod
-    def _immobile_species_options(iadsorb, izod, ifod, chaindecay, aw_adsorb, ikawi_fn):
-        """Options whose per-species data USG-T 2.8.1 also reads for immobile
-        components (glo2btnu1.f, species loop DO ICOMP=1,NTCOMP; only the
-        temperature component skips it)."""
-        opts = []
-        if chaindecay:
-            opts.append("CHAINDECAY")  # NPARENT read per component
-        if aw_adsorb and ikawi_fn != 4:
-            opts.append("A-W_ADSORB")  # AW_ADSORB1RP2: ALANGAW/BLANGAW
-        if iadsorb:
-            opts.append("IADSORB")  # ADSORB (and FLICH)
-        if izod == 1 or (iadsorb and izod in (2, 3)) or (aw_adsorb and izod == 4):
-            opts.append("IZOD")
-        if ifod == 1 or (iadsorb and ifod in (2, 3)) or (aw_adsorb and ifod == 4):
-            opts.append("IFOD")
-        return opts
-
     @classmethod
-    def _check_counts(
-        cls,
-        mcomp,
-        imcomp,
-        free_format,
-        iadsorb,
-        izod,
-        ifod,
-        chaindecay,
-        aw_adsorb,
-        ikawi_fn,
-    ):
+    def _check_counts(cls, mcomp, imcomp, free_format, aw_adsorb):
         """Reject invalid component counts (ValueError) and the immobile
         component combinations that are not supported (NotImplementedError)."""
         for name, value in (("mcomp", mcomp), ("imcomp", imcomp)):
@@ -722,28 +790,128 @@ class MfUsgBct(Package):
                 "adds IMCOMP to the number of components only for free-format "
                 "input (FREE in BAS6)"
             )
-        opts = cls._immobile_species_options(
-            iadsorb, izod, ifod, chaindecay, aw_adsorb, ikawi_fn
-        )
-        if opts:
+        if aw_adsorb:
             raise NotImplementedError(
-                f"BCT imcomp={imcomp} with {', '.join(opts)} is not supported: "
-                "USG-T 2.8.1 also reads these per-species data for immobile "
-                "components, which MfUsgBct does not write or read"
+                f"BCT imcomp={imcomp} with A-W_ADSORB is not supported: USG-T "
+                "2.8.1 reads the A-W data of immobile components into arrays "
+                "sized for the mobile species (gwt2aw_adsorb.f lines 19, 58, 70) "
+                "and the results of the mobile species change"
             )
+
+    @staticmethod
+    def _nodes(model):
+        """Number of nodes of the model grid (DIS or DISU)."""
+        disu = model.get_package("DISU")
+        if disu is not None:
+            return int(disu.nodes)
+        nrow, ncol, nlay, _ = model.get_nrow_ncol_nlay_nper()
+        return nrow * ncol * nlay
+
+    @staticmethod
+    def _kawi_tables(value, nspec):
+        """IKAWI_FN=4 tables of each species: one (nazones, natabrows, 2) table
+        is used for every species, a sequence gives one table per species."""
+        if np.ndim(value) == 3:
+            return [np.asarray(value, dtype=float) for _ in range(nspec)]
+        return [np.asarray(tab, dtype=float) for tab in list(value)[:nspec]]
+
+    @staticmethod
+    def _aw_names(iarea_fn, ikawi_fn):
+        """Data USG-T 2.8.1 reads for A-W_ADSORB (gwt2aw_adsorb.f): AW_ADSORB1AL
+        (zones 23-30, SIGMA_RT 61-67, area tables 75-86), AW_ADSORB1RP1
+        (AWAMAX, GRAIN_DIA, X2 X1 X0; 117-238) and AW_ADSORB1RP2 (ALANG_AW
+        and BLANG_AW unless IKAWI_FN=4, 263-310; K_AW tables 335-346)."""
+        names = {1: ["awamax"], 2: ["grain_dia"]}.get(iarea_fn, [])
+        if iarea_fn == 4:
+            names = ["awarea_x2", "awarea_x1", "awarea_x0"]
+        if ikawi_fn != 4:
+            names += ["alangaw", "blangaw"]
+        if ikawi_fn == 3:
+            names.append("sigma_rt")
+        if iarea_fn == 5 or ikawi_fn == 4:
+            names += ["nazones", "natabrows", "iawizonmap"]
+        if iarea_fn == 5:
+            names.append("awi_area_tab")
+        if ikawi_fn == 4:
+            names.append("awi_kawi_tab")
+        return names
+
+    @staticmethod
+    def _check_aw_flags(iarea_fn, ikawi_fn):
+        """Reject A-W_ADSORB IAREA_FN and IKAWI_FN values that USG-T 2.8.1 does
+        not read (ValueError). IAREA_FN=3 stops USG-T 2.8.1 and 2.7.0
+        (glo2btnu1.f lines 119-122)."""
+        for name, value, valid in (
+            ("iarea_fn", iarea_fn, (1, 2, 4, 5)),
+            ("ikawi_fn", ikawi_fn, (1, 2, 3, 4)),
+        ):
+            is_int = isinstance(value, (int, np.integer)) and not isinstance(
+                value, (bool, np.bool_)
+            )
+            if is_int and name == "iarea_fn" and value == 3:
+                raise ValueError(
+                    "BCT A-W_ADSORB iarea_fn=3 is not available: USG-T stops "
+                    "after reading it (glo2btnu1.f lines 119-122)"
+                )
+            if not is_int or value not in valid:
+                raise ValueError(
+                    f"BCT A-W_ADSORB {name} must be one of {valid}, got {value!r}"
+                )
+
+    @classmethod
+    def _check_aw_data(cls, iarea_fn, ikawi_fn, get, nodes, nspec):
+        """Reject missing or malformed A-W_ADSORB data (ValueError); get(name)
+        returns the value of a keyword argument or attribute, or None."""
+        missing = [n for n in cls._aw_names(iarea_fn, ikawi_fn) if get(n) is None]
+        if missing:
+            raise ValueError(
+                f"BCT A-W_ADSORB {iarea_fn} {ikawi_fn} requires {', '.join(missing)}"
+            )
+        if not (iarea_fn == 5 or ikawi_fn == 4):
+            return
+        nz, nr = get("nazones"), get("natabrows")
+        for name, value in (("nazones", nz), ("natabrows", nr)):
+            if (
+                isinstance(value, (bool, np.bool_))
+                or not isinstance(value, (int, np.integer))
+                or value < 1
+            ):
+                raise ValueError(f"BCT {name} must be an integer >= 1, got {value!r}")
+        zmap = get("iawizonmap")
+        if isinstance(zmap, Util2d):
+            zmap = zmap.array
+        zmap = np.ravel(np.asarray(zmap, dtype=float))
+        if zmap.size not in (1, nodes) or not np.all(
+            (zmap == np.round(zmap)) & (zmap >= 1) & (zmap <= nz)
+        ):
+            raise ValueError(
+                f"BCT iawizonmap must hold one or {nodes} zone numbers from 1 to "
+                f"nazones={nz}"
+            )
+        tables = []
+        if iarea_fn == 5:
+            tables.append(("awi_area_tab", get("awi_area_tab")))
+        if ikawi_fn == 4:
+            kawi = cls._kawi_tables(get("awi_kawi_tab"), nspec)
+            if len(kawi) < nspec:
+                raise ValueError(
+                    f"BCT awi_kawi_tab has {len(kawi)} tables for {nspec} components"
+                )
+            tables += [
+                (f"awi_kawi_tab of component {i + 1}", tab)
+                for i, tab in enumerate(kawi[:nspec])
+            ]
+        for name, tab in tables:
+            if np.shape(tab) != (nz, nr, 2):
+                raise ValueError(
+                    f"BCT {name} must have shape (nazones, natabrows, 2)="
+                    f"{(nz, nr, 2)}, got {np.shape(tab)}"
+                )
 
     def _check_write(self):
         """Check counts and per-component arrays before the file is opened."""
         self._check_counts(
-            self.mcomp,
-            self.imcomp,
-            self.parent.free_format_input,
-            self.iadsorb,
-            self.izod,
-            self.ifod,
-            self.chaindecay,
-            self.aw_adsorb,
-            getattr(self, "ikawi_fn", None),
+            self.mcomp, self.imcomp, self.parent.free_format_input, self.aw_adsorb
         )
         self._check_structured_heat(self.parent.structured, self.iheat, self.iadsorb)
         if self.chaindecay:
@@ -754,12 +922,43 @@ class MfUsgBct(Package):
                 getattr(self, "stotio", None),
                 getattr(self, "sptlrct", None),
                 self.spatialreact,
+                imcomp=self.imcomp,
+                iheat=self.iheat,
             )
+            # checked on write: the CLN package is added after the BCT package
+            if (
+                self.spatialreact
+                and self.parent.get_package("CLN") is not None
+                and any(int(n) > self.mcomp for n in self.nparent)
+            ):
+                raise NotImplementedError(
+                    "BCT CHAINDECAY and SPATIALREACT with nparent > mcomp and a "
+                    "CLN package are not supported: USG-T 2.8.1 reads SPTLRCT of "
+                    "the CLN nodes only for the first MCOMP parents (glo2btnu1.f "
+                    "lines 2107-2118) but uses it for every parent (lines "
+                    "3932-3939) and does not initialize it (lines 418-422), so "
+                    "the CLN results depend on the order of the parents"
+                )
         zod = self._decay_arrays(self.izod, self.iadsorb, self.aw_adsorb)
         fod = self._decay_arrays(self.ifod, self.iadsorb, self.aw_adsorb)
-        needed = ["zod" + k for k in zod] + ["fod" + k for k in fod]
+        decay = ["zod" + k for k in zod] + ["fod" + k for k in fod]
+        sorption = ["adsorb"] if self.iadsorb else []
+        if self.iadsorb in (2, 3):
+            sorption.append("flich")
+        needed = list(decay)
         if self.solubility:
             needed += ["sollim", "solslope"]
+        if self.iadsorb:  # a changed iheat is a changed count (below)
+            needed.append("bulkd")
+        needed += sorption
+        if self.aw_adsorb:
+            iarea_fn = getattr(self, "iarea_fn", None)
+            ikawi_fn = getattr(self, "ikawi_fn", None)
+            if iarea_fn is None or ikawi_fn is None:
+                needed += ["iarea_fn", "ikawi_fn"]
+            else:
+                self._check_aw_flags(iarea_fn, ikawi_fn)
+                needed += self._aw_names(iarea_fn, ikawi_fn)
         missing = [name for name in needed if not hasattr(self, name)]
         if missing:
             raise ValueError(
@@ -775,6 +974,22 @@ class MfUsgBct(Package):
         if self.imcomp > 0 and nim != self.imcomp:
             raise ValueError(
                 f"BCT imconc has {nim} components for imcomp={self.imcomp}"
+            )
+        nspec = self.mcomp + self.imcomp
+        langmuir = ["alangaw", "blangaw"] if "alangaw" in needed else []
+        for name in decay + sorption + langmuir:
+            n = len(getattr(self, name))
+            if n != nspec:
+                raise ValueError(
+                    f"BCT {name} has {n} components for mcomp + imcomp={nspec}"
+                )
+        if self.aw_adsorb:
+            self._check_aw_data(
+                self.iarea_fn,
+                self.ikawi_fn,
+                lambda name: getattr(self, name, None),
+                self._nodes(self.parent),
+                nspec,
             )
         msg = self._counts_mismatch()
         if msg is not None:
@@ -840,12 +1055,44 @@ class MfUsgBct(Package):
         """Return list[mcomp] of list[nlay]-of-Util2d for per-component node arrays."""
         if isinstance(value, (int, float)):
             value = [value] * mcomp
+        elif isinstance(value, (list, tuple)) and len(value) < mcomp:
+            raise ValueError(
+                f"BCT {name} has {len(value)} values for {mcomp} components"
+            )
         result = [0] * mcomp
         for icomp in range(mcomp):
             result[icomp] = MfUsgBct._build_prop_arrays(
                 model, nlay, dtype, value[icomp], f"{name} comp {icomp + 1}"
             )
         return result
+
+    @staticmethod
+    def _write_table(f_obj, table):
+        """A-W table (nazones, natabrows, 2): one row of two values per record."""
+        for zone in table:
+            for x, y in zone:
+                f_obj.write(f" {x:14.6e} {y:14.6e}\n")
+
+    @staticmethod
+    def _read_values(f_obj, n):
+        """Next n values of a list-directed READ(IN,*): a new record, continued
+        on the next lines if needed; values left on the last line are skipped."""
+        values = []
+        while len(values) < n:
+            line = f_obj.readline()
+            if not line:
+                raise ValueError(f"BCT: end of file while reading {n} values")
+            values += line.replace(",", " ").split()
+        return values[:n]
+
+    @classmethod
+    def _load_table(cls, f_obj, nazones, natabrows):
+        """A-W table: nazones x natabrows list-directed reads of two values."""
+        rows = [
+            [float(v) for v in cls._read_values(f_obj, 2)]
+            for _ in range(nazones * natabrows)
+        ]
+        return np.array(rows).reshape(nazones, natabrows, 2)
 
     @staticmethod
     def _write_array(f_obj, arr):
@@ -923,17 +1170,16 @@ class MfUsgBct(Package):
         if self.iheat == 1:
             f_obj.write(f" {self.htcondw:9.2e} {self.rhow:9.2e} {self.htcapw:9.2e}\n")
 
-        # Not implemented - item 1d aw_adsorb used and iarea_fn = 5 or ikawi_fn = 4
-        # "nazones": int
-        # "natabrows": int
-        # Not implemented - item 1e aw_adsorb used and iarea_fn = 5 or ikawi_fn = 4
-        # "iawizonmap": int
-        # Not implemented - item 1f aw_adsorb used and iarea_fn = 3
-        # "rog_sigma": int
-        # Not implemented - item 1g aw_adsorb used and ikawi_fn = 3
-        # "sigma_rt": int
-        # Not implemented - item 1h aw_adsorb used and iarea_fn = 5
-        # "awi_area_tab": int
+        # Items 1d - 1h: A-W_ADSORB zones and map (iarea_fn = 5 or ikawi_fn = 4),
+        # SIGMA_RT (ikawi_fn = 3) and area tables (iarea_fn = 5); iarea_fn = 3
+        # (ROG_SIGMA) is rejected
+        if self.aw_adsorb and (self.iarea_fn == 5 or self.ikawi_fn == 4):
+            f_obj.write(f" {self.nazones:9d} {self.natabrows:9d}\n")
+            f_obj.write(self.iawizonmap.get_file_entry())
+        if self.aw_adsorb and self.ikawi_fn == 3:
+            f_obj.write(f" {self.sigma_rt:14.6e}\n")
+        if self.aw_adsorb and self.iarea_fn == 5:
+            self._write_table(f_obj, self.awi_area_tab)
 
         # Item 2: ICBUND
         if self.icbndflg == 0:
@@ -973,6 +1219,10 @@ class MfUsgBct(Package):
             self._write_array(f_obj, self.awamax)
         if self.aw_adsorb and self.iarea_fn == 2:
             self._write_array(f_obj, self.grain_dia)
+        if self.aw_adsorb and self.iarea_fn == 4:
+            self._write_array(f_obj, self.awarea_x2)
+            self._write_array(f_obj, self.awarea_x1)
+            self._write_array(f_obj, self.awarea_x0)
 
         # Item S1 - S2: SOLLIM, SOLSLOPE (once, before the species loop)
         if self.solubility:
@@ -981,7 +1231,10 @@ class MfUsgBct(Package):
 
         zod = self._decay_arrays(self.izod, self.iadsorb, self.aw_adsorb)
         fod = self._decay_arrays(self.ifod, self.iadsorb, self.aw_adsorb)
-        for icomp in range(self.mcomp):
+        for icomp in self._species_order(self.mcomp, self.iheat, self.imcomp):
+            if icomp is None:  # temperature (IHEAT=1): HEAT only
+                self._write_array(f_obj, self.heat)
+                continue
             if self.chaindecay:
                 f_obj.write(f"{self.nparent[icomp]:9d}\n")
                 if self.nparent[icomp] > 0:
@@ -992,10 +1245,12 @@ class MfUsgBct(Package):
                     else:
                         f_obj.write(self.stotio[icomp].get_file_entry())
 
-            # Item A6-A7: ALANGAW, BLANGAW
-            if self.aw_adsorb and self.iarea_fn in {1, 2, 3}:
+            # Item A6-A7: ALANGAW, BLANGAW (K_AW tables with ikawi_fn = 4)
+            if self.aw_adsorb and self.ikawi_fn != 4:
                 self._write_array(f_obj, self.alangaw[icomp])
                 self._write_array(f_obj, self.blangaw[icomp])
+            if self.aw_adsorb and self.ikawi_fn == 4:
+                self._write_table(f_obj, self.awi_kawi_tab[icomp])
 
             # Item 14 - 19: ADSORB, FLICH, ZODRW, ZODRS, ZODRAW, FODRW, FODRS, FODRAW
             if self.iadsorb:
@@ -1015,15 +1270,11 @@ class MfUsgBct(Package):
             if "raw" in fod:
                 self._write_array(f_obj, self.fodraw[icomp])
 
-            # Item 20: CONC
-            self._write_array(f_obj, self.conc[icomp])
-
-        if self.iheat == 1:
-            self._write_array(f_obj, self.heat)
-
-        if self.imcomp > 0:
-            for icomp in range(self.imcomp):
-                self._write_array(f_obj, self.imconc[icomp])
+            # Item 20: CONC (IMCONC for an immobile component)
+            if icomp < self.mcomp:
+                self._write_array(f_obj, self.conc[icomp])
+            else:
+                self._write_array(f_obj, self.imconc[icomp - self.mcomp])
 
         # close the file
         if close_on_exit:
@@ -1219,13 +1470,10 @@ class MfUsgBct(Package):
                 kwargs["mcomp"],
                 kwargs["imcomp"],
                 model.free_format_input,
-                kwargs["iadsorb"],
-                kwargs["izod"],
-                kwargs["ifod"],
-                kwargs["chaindecay"],
                 kwargs["aw_adsorb"],
-                kwargs.get("ikawi_fn"),
             )
+            if kwargs["aw_adsorb"]:
+                cls._check_aw_flags(kwargs["iarea_fn"], kwargs["ikawi_fn"])
         except (ValueError, NotImplementedError):
             f_obj.close()
             raise
@@ -1254,17 +1502,28 @@ class MfUsgBct(Package):
             for i, (v, c) in enumerate(vars.items()):
                 kwargs[v] = c(t[i].strip())
 
-        # Not implemented - item 1d aw_adsorb used and iarea_fn = 5 or ikawi_fn = 4
-        # "nazones": int
-        # "natabrows": int
-        # Not implemented - item 1e aw_adsorb used and iarea_fn = 5 or ikawi_fn = 4
-        # "iawizonmap": int
-        # Not implemented - item 1f aw_adsorb used and iarea_fn = 3
-        # "rog_sigma": int
-        # Not implemented - item 1g aw_adsorb used and ikawi_fn = 3
-        # "sigma_rt": int
-        # Not implemented - item 1h aw_adsorb used and iarea_fn = 5
-        # "awi_area_tab": int
+        # items 1d - 1h A-W_ADSORB zones and map, SIGMA_RT and area tables
+        # (AW_ADSORB1AL, gwt2aw_adsorb.f lines 23-30, 61-67 and 75-86)
+        iarea_fn, ikawi_fn = kwargs.get("iarea_fn"), kwargs.get("ikawi_fn")
+        zones = kwargs["aw_adsorb"] and (iarea_fn == 5 or ikawi_fn == 4)
+        if zones:
+            nazones, natabrows = (int(v) for v in cls._read_values(f_obj, 2))
+            kwargs["nazones"], kwargs["natabrows"] = nazones, natabrows
+            kwargs["iawizonmap"] = Util2d.load(
+                f_obj,
+                model,
+                (cls._nodes(model),),
+                np.int32,
+                "iawizonmap",
+                ext_unit_dict,
+            )
+        if kwargs["aw_adsorb"] and ikawi_fn == 3:
+            line = f_obj.readline()
+            while line.startswith("#"):  # URDCOM skips comment records
+                line = f_obj.readline()
+            kwargs["sigma_rt"] = float(line.split()[0])
+        if kwargs["aw_adsorb"] and iarea_fn == 5:
+            kwargs["awi_area_tab"] = cls._load_table(f_obj, nazones, natabrows)
 
         # item 2 ICBUND
         if kwargs["icbndflg"] == 0:
@@ -1341,17 +1600,16 @@ class MfUsgBct(Package):
                 kwargs["grain_dia"] = cls._load_prop_arrays(
                     f_obj, model, nlay, np.float32, "grain_dia", ext_unit_dict
                 )
-            # Not implemented if AW_ADSORB option is on and iarea_fn = 4
-            # if  kwargs["iarea_fn"] == 4:
-            #     kwargs["awarea_x2"] = cls._load_prop_arrays(
-            #         f_obj, model, nlay, np.float32, "awarea_x2", ext_unit_dict
-            #     )
-            #     kwargs["awarea_x1"] = cls._load_prop_arrays(
-            #         f_obj, model, nlay, np.float32, "awarea_x1", ext_unit_dict
-            #     )
-            #     kwargs["awarea_x0"] = cls._load_prop_arrays(
-            #         f_obj, model, nlay, np.float32, "awarea_x0", ext_unit_dict
-            #     )
+            if kwargs["iarea_fn"] == 4:
+                kwargs["awarea_x2"] = cls._load_prop_arrays(
+                    f_obj, model, nlay, np.float32, "awarea_x2", ext_unit_dict
+                )
+                kwargs["awarea_x1"] = cls._load_prop_arrays(
+                    f_obj, model, nlay, np.float32, "awarea_x1", ext_unit_dict
+                )
+                kwargs["awarea_x0"] = cls._load_prop_arrays(
+                    f_obj, model, nlay, np.float32, "awarea_x0", ext_unit_dict
+                )
 
         # item S1 - S2 SOLLIM, SOLSLOPE if SOLUBILITY option is on
         if kwargs["solubility"]:
@@ -1364,27 +1622,35 @@ class MfUsgBct(Package):
                 f_obj, model, (mcomp,), np.float32, "solslope", ext_unit_dict
             )
 
-        adsorb = [0] * mcomp
-        flich = [0] * mcomp
-        zodrw = [0] * mcomp
-        zodrs = [0] * mcomp
-        zodraw = [0] * mcomp
-        fodrw = [0] * mcomp
-        fodrs = [0] * mcomp
-        fodraw = [0] * mcomp
+        nspec = mcomp + kwargs["imcomp"]  # components with per-species data
+        adsorb = [0] * nspec
+        flich = [0] * nspec
+        zodrw = [0] * nspec
+        zodrs = [0] * nspec
+        zodraw = [0] * nspec
+        fodrw = [0] * nspec
+        fodrs = [0] * nspec
+        fodraw = [0] * nspec
         conc = [0] * mcomp
+        imconc = [0] * kwargs["imcomp"]
 
-        nparent = np.zeros(mcomp, dtype=np.int32)
-        jparent = [0] * mcomp
-        stotio = [0] * mcomp
-        sptlrct = [0] * mcomp
+        nparent = np.zeros(nspec, dtype=np.int32)
+        jparent = [0] * nspec
+        stotio = [0] * nspec
+        sptlrct = [0] * nspec
 
-        alangaw = [0] * mcomp
-        blangaw = [0] * mcomp
+        alangaw = [0] * nspec
+        blangaw = [0] * nspec
+        awi_kawi_tab = [0] * nspec
 
         zod = cls._decay_arrays(kwargs["izod"], kwargs["iadsorb"], kwargs["aw_adsorb"])
         fod = cls._decay_arrays(kwargs["ifod"], kwargs["iadsorb"], kwargs["aw_adsorb"])
-        for icomp in range(mcomp):
+        for icomp in cls._species_order(mcomp, kwargs["iheat"], kwargs["imcomp"]):
+            if icomp is None:  # temperature (IHEAT=1): HEAT only
+                kwargs["heat"] = cls._load_prop_arrays(
+                    f_obj, model, nlay, np.float32, "heat", ext_unit_dict
+                )
+                continue
             # item C1  - C3 if CHAINDECAY option is on
             if kwargs["chaindecay"] == 1:
                 if model.verbose:
@@ -1412,16 +1678,16 @@ class MfUsgBct(Package):
                             f_obj, model, (npar,), np.float32, "stotio", ext_unit_dict
                         )
 
-            # item A6  - A8 if AW_ADSORB option is on
-            if kwargs["aw_adsorb"] == 1 and kwargs["iarea_fn"] in {1, 2, 3}:
+            # item A6  - A8 if AW_ADSORB option is on (K_AW tables with ikawi_fn = 4)
+            if kwargs["aw_adsorb"] == 1 and kwargs["ikawi_fn"] != 4:
                 alangaw[icomp] = cls._load_prop_arrays(
                     f_obj, model, nlay, np.float32, "alangaw", ext_unit_dict
                 )
                 blangaw[icomp] = cls._load_prop_arrays(
                     f_obj, model, nlay, np.float32, "blangaw", ext_unit_dict
                 )
-
-            # item A8 not implemented if AW_ADSORB option is on and iarea_fn = 4
+            if kwargs["aw_adsorb"] == 1 and kwargs["ikawi_fn"] == 4:
+                awi_kawi_tab[icomp] = cls._load_table(f_obj, nazones, natabrows)
 
             # item 14 - 20 ADSORB, FLICH, ZODRW, ZODRS, ZODRAW, FODRW, FODRS, FODRAW
             if kwargs["iadsorb"]:
@@ -1457,22 +1723,17 @@ class MfUsgBct(Package):
                     f_obj, model, nlay, np.float32, "fodraw", ext_unit_dict
                 )
 
-            # item 20 CONC
-            conc[icomp] = cls._load_prop_arrays(
-                f_obj, model, nlay, np.float32, "conc", ext_unit_dict
-            )
-
-        if kwargs["iheat"] == 1:
-            kwargs["heat"] = cls._load_prop_arrays(
-                f_obj, model, nlay, np.float32, "heat", ext_unit_dict
-            )
-
-        if kwargs["imcomp"] > 0:
-            imconc = [0] * kwargs["imcomp"]
-            for icomp in range(kwargs["imcomp"]):
-                imconc[icomp] = cls._load_prop_arrays(
+            # item 20 CONC (IMCONC for an immobile component)
+            if icomp < mcomp:
+                conc[icomp] = cls._load_prop_arrays(
+                    f_obj, model, nlay, np.float32, "conc", ext_unit_dict
+                )
+            else:
+                imconc[icomp - mcomp] = cls._load_prop_arrays(
                     f_obj, model, nlay, np.float32, "imconc", ext_unit_dict
                 )
+
+        if kwargs["imcomp"] > 0:
             kwargs["imconc"] = imconc
 
         kwargs["nparent"] = nparent
@@ -1481,6 +1742,8 @@ class MfUsgBct(Package):
         kwargs["sptlrct"] = sptlrct
         kwargs["alangaw"] = alangaw
         kwargs["blangaw"] = blangaw
+        if kwargs["aw_adsorb"] and ikawi_fn == 4:
+            kwargs["awi_kawi_tab"] = awi_kawi_tab
 
         kwargs["adsorb"] = adsorb
         kwargs["flich"] = flich
