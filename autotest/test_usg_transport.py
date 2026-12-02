@@ -16498,17 +16498,6 @@ def test_mfusgbct_invalid_counts_rejected(function_tmpdir, kw, match):
 
 
 _NTC_PER_SPECIES = {
-    "iadsorb": ({"iadsorb": 1, "bulkd": 1.6, "adsorb": 11.0}, "IADSORB"),
-    "iadsorb_izod2": (
-        {"iadsorb": 1, "izod": 2, "bulkd": 1.6, "adsorb": 11.0, "zodrs": 12.0},
-        "IZOD",
-    ),
-    "izod1": ({"izod": 1, "zodrw": 13.0}, "IZOD"),
-    "ifod1": ({"ifod": 1, "fodrw": 15.0}, "IFOD"),
-    "chaindecay": (
-        {"chaindecay": True, "nparent": [0], "jparent": [0], "stotio": [0]},
-        "CHAINDECAY",
-    ),
     "aw_adsorb": (
         {
             "aw_adsorb": True,
@@ -16525,7 +16514,10 @@ _NTC_PER_SPECIES = {
 
 @pytest.mark.parametrize("case", list(_NTC_PER_SPECIES))
 def test_mfusgbct_imcomp_per_species_guard(function_tmpdir, case):
-    """Per-species data that 2.8.1 also reads for immobile components."""
+    """A-W_ADSORB with immobile components stays rejected: 2.8.1 reads their
+    A-W data into arrays sized MCOMP (probe S1 of lane O4-C2). The other
+    per-species data of immobile components are written and read
+    (test_usgt_bct_b3.py)."""
     kw, opt = _NTC_PER_SPECIES[case]
     ml = _ntc_model(function_tmpdir)
     before = _ntc_state(ml)
@@ -16568,14 +16560,13 @@ CONSTANT 41.0
 """
 
 
-def test_mfusgbct_load_imcomp_per_species_guard(function_tmpdir):
+def test_mfusgbct_load_imcomp_per_species_order(function_tmpdir):
     p = function_tmpdir / "ads.bct"
     p.write_text(_NTC_HAND_ADSORB)
     ml = _ntc_model(function_tmpdir)
-    before = _ntc_state(ml)
-    with pytest.raises(NotImplementedError, match="IADSORB"):
-        MfUsgBct.load(str(p), ml)
-    assert _ntc_state(ml) == before
+    bct = MfUsgBct.load(str(p), ml)
+    assert [float(a[0].array.mean()) for a in bct.adsorb] == pytest.approx([11.0, 12.0])
+    assert float(bct.imconc[0][0].array.mean()) == pytest.approx(41.0)
     assert p.read_text() == _NTC_HAND_ADSORB
 
 
@@ -16614,7 +16605,7 @@ def _ntc_change_mcomp(ml, bct):
     [
         (_ntc_change_imcomp, ValueError, "imconc has 1 components for imcomp=2"),
         (_ntc_change_format, NotImplementedError, "fixed format"),
-        (_ntc_change_iadsorb, NotImplementedError, "IADSORB"),
+        (_ntc_change_iadsorb, ValueError, "bulkd, adsorb not built"),
         (_ntc_change_model_imcomp, ValueError, "differ from the model counts"),
         (_ntc_change_mcomp, ValueError, "conc has 1 components for mcomp=2"),
     ],
@@ -16635,9 +16626,9 @@ def test_mfusgbct_rejected_replacement_keeps_model(function_tmpdir):
     ml = _ntc_model(function_tmpdir)
     bct = _ntc_bct(ml, mcomp=1)
     before = _ntc_state(ml)
-    with pytest.raises(NotImplementedError, match="IADSORB"):
+    with pytest.raises(NotImplementedError, match="A-W_ADSORB"):
         _ntc_bct(
-            ml, ipakcb=55, imcomp=1, imconc=41.0, iadsorb=1, bulkd=1.6, adsorb=11.0
+            ml, ipakcb=55, imcomp=1, imconc=41.0, **_NTC_PER_SPECIES["aw_adsorb"][0]
         )
     assert _ntc_state(ml) == before
     assert ml.get_package("BCT") is bct
