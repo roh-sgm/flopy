@@ -11,6 +11,11 @@ from ..pakbase import Package
 from ..utils import MfList
 from ..utils.recarray_utils import create_empty_recarray
 from ..utils.utils_def import get_unitnumber_from_ext_unit_dict
+from ._usgt_list import (
+    read_disu_stress_lists,
+    read_list_parameters,
+    read_parameter_header,
+)
 
 
 class MfUsgRiv(ModflowRiv):
@@ -53,7 +58,11 @@ class MfUsgRiv(ModflowRiv):
     On unstructured grids the list is read by ULSTRDU: node, stage,
     conductance, bottom elevation and the declared AUX values, in the order
     of the AUX/AUXILIARY declarations. Values after them are not read by
-    USG-T; on load they are ignored with a warning. An ``irch`` field that is
+    USG-T; on load they are ignored with a warning (only for the
+    stress-period rows of the RIV file itself: the rows of a parameter
+    definition and the rows read from an OPEN/CLOSE file or an EXTERNAL unit
+    are not inspected, and their extra values are ignored without a
+    warning). An ``irch`` field that is
     not declared (the former undeclared trailing column) is rejected on
     write; a variable declared as ``AUX IRCH`` (any case) is an ordinary AUX
     variable and is kept.
@@ -265,19 +274,23 @@ class MfUsgRiv(ModflowRiv):
                 f, model, nper=nper, ext_unit_dict=ext_unit_dict, check=check
             )
 
+        if not hasattr(f, "read"):
+            # read through a handle that is also closed when the load fails
+            with open(f) as fh:
+                return cls.load(
+                    fh, model, nper=nper, ext_unit_dict=ext_unit_dict, check=check
+                )
+
         if model.verbose:
             print("loading mfusg riv package file...")
         if nper is None:
             nper = model.nper
 
-        openfile = not hasattr(f, "read")
-        if openfile:
-            f = open(f, "r")
-
         # Skip comment lines, find the header line
         line = f.readline()
         while line.startswith("#"):
             line = f.readline()
+        line, npar = read_parameter_header(f, line)
 
         # Parse header: MXACTR IRIVCB [options] (GWF2RIV7U1AR)
         tokens = line.split()
@@ -308,35 +321,16 @@ class MfUsgRiv(ModflowRiv):
         n_base = len(cls.get_default_dtype(structured=model.structured).names)
         n_expected = n_base + len(aux_names)
 
-        spd = {}
-        current = None
-        extra_values = False
-
-        for kper in range(nper):
-            line = f.readline()
-            if not line:
-                break
-            nact = int(line.split()[0])
-            # second token is CLN flag (0 = none), ignored
-
-            if nact < 0:
-                # Reuse previous SP data
-                if current is not None:
-                    spd[kper] = current.copy()
-                continue
-
-            current = create_empty_recarray(nact, dtype, default_value=0.0)
-            for idx in range(nact):
-                vals = f.readline().split()
-                # USG-T (ULSTRDU) does not read values after the AUX values
-                extra_values |= len(vals) > n_expected
-                _fill_row(current, idx, vals, dtype)
-
-            spd[kper] = current
-
-        if openfile:
-            f.close()
-        if extra_values:
+        sfac_columns = cls._get_sfac_columns()
+        params = read_list_parameters(
+            f, npar, dtype, model, sfac_columns, ext_unit_dict
+        )
+        spd, max_values = read_disu_stress_lists(
+            f, model, nper, dtype, sfac_columns, sfac_columns, params, ext_unit_dict
+        )
+        # USG-T (ULSTRDU) does not read values after the AUX values; only the
+        # rows read from this file are seen, not those of OPEN/CLOSE or EXTERNAL
+        if max_values > n_expected:
             warn(
                 "MfUsgRiv.load: values after node, stage, cond, rbot and the "
                 "declared AUX values are not read by USG-T and were ignored"
@@ -356,11 +350,3 @@ class MfUsgRiv(ModflowRiv):
             unitnumber=unitnumber,
             filenames=filenames,
         )
-
-
-def _fill_row(arr, i, vals, dtype):
-    """Fill one row of a recarray from a list of string tokens."""
-    for j, name in enumerate(dtype.names):
-        kind = dtype[name].kind
-        arr[i][name] = int(vals[j]) if kind in ("i", "u") else float(vals[j])
-    arr[i]["node"] -= 1

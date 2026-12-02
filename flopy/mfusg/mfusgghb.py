@@ -8,6 +8,12 @@ from ..modflow.mfghb import ModflowGhb
 from ..pakbase import Package
 from ..utils import MfList
 from ..utils.recarray_utils import create_empty_recarray
+from ..utils.utils_def import get_unitnumber_from_ext_unit_dict
+from ._usgt_list import (
+    read_disu_stress_lists,
+    read_list_parameters,
+    read_parameter_header,
+)
 
 
 class MfUsgGhb(ModflowGhb):
@@ -190,19 +196,23 @@ class MfUsgGhb(ModflowGhb):
                 f, model, nper=nper, ext_unit_dict=ext_unit_dict, check=check
             )
 
+        if not hasattr(f, "read"):
+            # read through a handle that is also closed when the load fails
+            with open(f) as fh:
+                return cls.load(
+                    fh, model, nper=nper, ext_unit_dict=ext_unit_dict, check=check
+                )
+
         if model.verbose:
             print("loading mfusg ghb package file...")
         if nper is None:
             nper = model.nper
 
-        openfile = not hasattr(f, "read")
-        if openfile:
-            f = open(f, "r")
-
         # Skip comment lines, find the header line
         line = f.readline()
         while line.startswith("#"):
             line = f.readline()
+        line, npar = read_parameter_header(f, line)
 
         # Parse header: MXACTB IGHBCB [AUX varname ...]
         tokens = line.split()
@@ -211,9 +221,9 @@ class MfUsgGhb(ModflowGhb):
         aux_names = []
         i = 2
         while i < len(tokens):
-            if tokens[i].upper() == "AUX" and i + 1 < len(tokens):
+            if tokens[i].upper() in ("AUX", "AUXILIARY") and i + 1 < len(tokens):
                 aux_names.append(tokens[i + 1])
-                options.append(f"AUX {tokens[i + 1]}")
+                options.append(f"{tokens[i]} {tokens[i + 1]}")
                 i += 2
             else:
                 options.append(tokens[i])
@@ -223,43 +233,17 @@ class MfUsgGhb(ModflowGhb):
         if aux_names:
             dtype = Package.add_to_dtype(dtype, aux_names, np.float32)
 
-        spd = {}
-        current = None
+        sfac_columns = cls._get_sfac_columns()
+        params = read_list_parameters(
+            f, npar, dtype, model, sfac_columns, ext_unit_dict
+        )
+        spd, _ = read_disu_stress_lists(
+            f, model, nper, dtype, sfac_columns, sfac_columns, params, ext_unit_dict
+        )
 
-        for kper in range(nper):
-            line = f.readline()
-            if not line:
-                break
-            nact = int(line.split()[0])
-
-            if nact < 0:
-                if current is not None:
-                    spd[kper] = current.copy()
-            else:
-                current = create_empty_recarray(nact, dtype, default_value=0.0)
-                for idx in range(nact):
-                    vals = f.readline().split()
-                    for j, name in enumerate(dtype.names):
-                        kind = dtype[name].kind
-                        current[idx][name] = (
-                            int(vals[j]) if kind in ("i", "u") else float(vals[j])
-                        )
-                    current[idx]["node"] -= 1
-                spd[kper] = current
-
-        if openfile:
-            f.close()
-
-        unitnumber = None
-        filenames = [None]
-        if ext_unit_dict is not None:
-            unitnumber_ext, fname_ext = model.get_ext_dict_attr(
-                ext_unit_dict, filetype=cls._ftype()
-            )
-            if unitnumber_ext is not None:
-                unitnumber = unitnumber_ext
-            if fname_ext is not None:
-                filenames = [fname_ext]
+        unitnumber, filenames = get_unitnumber_from_ext_unit_dict(
+            model, cls, ext_unit_dict, ipakcb
+        )
 
         return cls(
             model,
