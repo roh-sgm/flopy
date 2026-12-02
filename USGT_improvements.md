@@ -20,6 +20,102 @@ upstream flopy. They live here while testing continues.
 
 ## What's added
 
+### Stage 5.BCT-B3 — BCT per-species data of immobile components and A-W_ADSORB
+
+- Audited against `SGWT2BCT1S`/`SGWT2BCT1G` (`glo2btnu1.f`) and `gwt2aw_adsorb.f` of
+  USG-T 2.8.1.
+- Immobile components. The species loop `DO ICOMP=1,NTCOMP` (:1146, :1732) reads
+  CHAINDECAY, ADSORB, FLICH and the decay arrays for every component but the
+  temperature, so also for the immobile components. `MfUsgBct` now builds, writes
+  and loads them: the per-species lists (`adsorb`, `flich`, `zodrw` ... `fodraw`,
+  `nparent`, `jparent`, `stotio`, `sptlrct`) have mcomp + imcomp entries, the mobile
+  species first; the file follows the order of the engine (mobile species,
+  temperature, immobile components, each with its data before its concentration).
+  `conc` and `imconc` are unchanged, and with IMCOMP = 0 nothing changes. Before,
+  IMCOMP > 0 with any of these data raised `NotImplementedError`.
+- With IMCOMP > 0, `jparent` holds USG-T component numbers from 1 to NTCOMP
+  (mobile species, then the temperature with IHEAT=1, then the immobile
+  components). The temperature number is accepted, as USG-T accepts it; this is
+  read in the source and was not run.
+- USG-T 2.7.0 reads only the concentration of an immobile component. It reads a
+  file with per-species data of immobile components without an error and takes
+  the first per-species array as that concentration. `write_file` warns
+  (`UserWarning`) when it writes such data; the engine tests of these data run
+  with 2.8.1 only.
+- A-W_ADSORB. ALANG_AW and BLANG_AW are read unless IKAWI_FN=4 (`gwt2aw_adsorb.f`
+  :263-264); they were tied to IAREA_FN, so with IAREA_FN 4 or 5 the file was short
+  of arrays and with IKAWI_FN=4 it had arrays USG-T does not read. Now written and
+  loaded: X2, X1 and X0 (IAREA_FN=4); SIGMA_RT (IKAWI_FN=3); NAZONES, NATABROWS and
+  the zone map (IAREA_FN=5 or IKAWI_FN=4); the area tables (IAREA_FN=5) and the K_AW
+  tables of each species (IKAWI_FN=4).
+- Rejected before the file is opened (`ValueError`): IAREA_FN=3, which stops USG-T
+  2.8.1 and 2.7.0 (`glo2btnu1.f` :119-122); IAREA_FN or IKAWI_FN out of range; missing
+  A-W data; zone numbers outside 1 to NAZONES; tables of another shape; a
+  per-species list shorter than the components.
+- Guards (`NotImplementedError`, a protection, not support), each backed by a run
+  with a local USG-T 2.8.1 build:
+  - A-W_ADSORB with IMCOMP > 0. USG-T sizes the A-W arrays with MCOMP
+    (`gwt2aw_adsorb.f` :19, :58, :70) and fills them for NTCOMP components; the
+    concentration of the mobile species changed with the A-W data of the immobile
+    component.
+  - CHAINDECAY with SPATIALREACT, a CLN package and a component with more parents
+    than MCOMP (only possible with immobile parents), checked when the file is
+    written. USG-T reads SPTLRCT of the CLN nodes for the first MCOMP parents
+    (`glo2btnu1.f` :2107-2118), uses it for every parent (:3932-3939) and does not
+    initialize it (:418-422); the CLN results depended on the order of the parents.
+    The guard also rejects the order in which the unread factors belong to
+    immobile parents, which the local build computed consistently.
+- Limits: the first column of an A-W table is not checked to increase; on load,
+  NAZONES NATABROWS and the table rows may span lines, but repeat counts (`r*v`)
+  and `/` are not read; fixed format; REACTION1 and VARIABLE_SOLUBILITY are still
+  not written or read.
+- Run with local USG-T 2.8.1 and 2.7.0 builds (`test_usgt_bct_b3.py`): FloPy file =
+  hand-written file and sensitivity for immobile components with adsorption, decay
+  and chain decay (2.8.1; unstructured grids and one-layer structured grids) and
+  for IAREA_FN 4 and 5 and IKAWI_FN 3 and 4 (both engines).
+
+### Stage 5.LISTS-DISU — CHD, DRN, GHB and RIV lists on unstructured grids
+
+- Audited against ULSTRDU (`utl7u1.f`), UPARLSTAL, UPARLSTRP, UINSRP and UPARLSTSUB
+  (`parutl7.f`) and the AR/RP routines of the four packages in USG-T 2.8.1.
+- On unstructured grids the loaders of `MfUsgChd`, `MfUsgDrn`, `MfUsgGhb` and
+  `MfUsgRiv` read the rows of each period with FloPy `ulstrd`, so SFAC, OPEN/CLOSE
+  (with SFAC inside the file) and EXTERNAL are read again, as they were with the
+  `flopy.modflow` classes these classes replaced in the USG package list. SFAC
+  scales `shead` and `ehead` in CHD and `cond` in DRN, GHB and RIV.
+- PARAMETER is read too: the definitions (with and without INSTANCES), SFAC and
+  OPEN/CLOSE inside a definition, the activation records of each period and the
+  PVAL value when the model has one. Names are read as URWORD reads them (single
+  quotes, no case, the first 10 characters). The parameter rows follow the
+  non-parameter rows, scaled by the parameter value; the lists are kept expanded
+  and are written without PARAMETER, SFAC, OPEN/CLOSE or EXTERNAL.
+- AUXILIARY is read as well as AUX in CHD, DRN and GHB, and the cell-by-cell file
+  name of DRN and GHB is taken from the name file, as in RIV.
+- What was loaded before is unchanged: AUX names with their case, NOPRINT,
+  MERGE_BED_K1 and the RIV warning for values after the AUX values (only for the
+  stress-period rows of the RIV file itself; not for the rows of a parameter
+  definition, nor for rows read from an OPEN/CLOSE file or an EXTERNAL unit).
+- Limit: in CHD, DRN, GHB and RIV an OPEN/CLOSE name in quotes that holds a blank
+  fails on load with the `AssertionError` of `ulstrd`, which cuts the name at the
+  first blank. USG-T 2.8.1 and 2.7.0 read it, and DRT, HFB, QRT and SGB read it;
+  FloPy never writes that form.
+- Not checked on load: the parameter type, a parameter activated twice in a
+  period, NLST <= 0 and MXACT. Outside these records and still open: fixed format
+  with AUX values, comments before ITMP and the BINARY option in RIV, more than
+  five AUX variables in GHB.
+- Found in the shared FloPy code and not changed here: `Package.load` builds the
+  rows of a parameter with the structured fields on an unstructured grid
+  (`pakbase.py`) and skips the first CHD option; `ModflowParBc.load` ignores SFAC
+  inside a parameter definition on both grid types; `ulstrd` takes a quoted
+  OPEN/CLOSE name up to the first blank. Once the first and the third are
+  corrected there, the parameter reader added here can give way to `Package.load`.
+- A test loads, with the class of the package list and with the `flopy.modflow`
+  class, every form that class loads, on both grid types, and compares the data.
+- Run with local USG-T 2.8.1 and 2.7.0 builds (`test_usgt_lists_disu.py`): a
+  hand-written file with PARAMETER, SFAC, OPEN/CLOSE and EXTERNAL and the file
+  loaded and rewritten by FloPy give the same heads and the same package term of
+  the budget, and a changed SFAC changes the result.
+
 ### Stage 5.RCH-F41 — RCH concentration flags, IRCH reuse and INIRCH
 
 - Audited against `GWF2RCH8U1AR`/`RP` (`gwf2rch8u1.f`), the recharge terms of the
