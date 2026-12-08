@@ -469,7 +469,7 @@ def _u2d(ml, values, dtype=np.int32):
 )
 def test_rch_disu_nrchop2_rejected_before_writing(function_tmpdir, case):
     """IRCH missing in period 1, a RECH array whose size is not the IRCH node
-    count, and a new node count while RECH is reused are rejected before the
+    count, and more IRCH nodes than the RECH reused are rejected before the
     file is opened."""
     ml = _ml(function_tmpdir, nper=2, mcomp=0)
     rech = np.full((1, 5), 1e-3)
@@ -479,7 +479,8 @@ def test_rch_disu_nrchop2_rejected_before_writing(function_tmpdir, case):
     elif case == "rech_size":
         rech = np.full((1, 4), 1e-3)
     else:
-        irch = {0: _u2d(ml, [0, 1, 2, 3, 4]), 1: _u2d(ml, [0, 1, 2, 3])}
+        rech = np.full((1, 4), 1e-3)
+        irch = {0: _u2d(ml, [0, 1, 2, 3]), 1: _u2d(ml, [0, 1, 2, 3, 4])}
     rch = MfUsgRch(ml, nrchop=2, ipakcb=50, rech=rech, irch=irch)
     rch.fn_path = str(function_tmpdir / "out.rch")
     with pytest.raises(ValueError, match=r"IRCH|irch"):
@@ -745,9 +746,7 @@ def test_usgt_exe_rch_disu_nrchop2_irch_reuse_and_change(function_tmpdir, source
             irch={0: np.array([[5, 6, 7, 8, 9]]), 2: np.array([[0, 1, 2, 3, 4]])},
         )
     text = _write(rch, ws, "t.rch")
-    assert [c for c in _controls(text) if c != ["ARRAY"]][3] == (
-        ["-1", "-1"] if source == "api" else ["1", "-1"]
-    )
+    assert [c for c in _controls(text) if c != ["ARRAY"]][3] == ["-1", "-1"]
     assert _exe_run(ws) == control
 
     other_ws = function_tmpdir / "p3_reused"
@@ -1142,8 +1141,8 @@ _ZN6 = "INTERNAL 1 (FREE) -1\n 1 2 1\n 2 1 2\n"
 _C6_ROWS = "INTERNAL 1.0 (FREE) -1\n 5.0 6.0 7.0\n 8.0 9.0 10.0\n"
 _ZN23 = np.array([[1, 2, 1], [2, 1, 2]])
 _LOW_RTS = r"RTS records read during a period.*first INIRCH cells.*:3353.*inirch_ncpl"
-# with RTS, both warnings say that a RECH reused in those periods is written
-# as data and gives another RTS recharge
+# the note the warnings gave while load kept a reused RECH as data of every
+# period; load keeps the reuse (INRECH < 0) now and no warning gives it
 _RTS_RECH = (
     r"RECH is written as data in every period that has it \(load keeps it in "
     r"every period\), so a file that reused RECH \(INRECH < 0\) in those "
@@ -1224,7 +1223,7 @@ def test_rch_rts_structured_inirch_low(function_tmpdir, case):
     assert head in msgs[0]
     assert "1 (INIRCH 1), 2 (INIRCH 3)" in msgs[0]
     assert re.search(_LOW_RTS, msgs[0])
-    assert re.search(_RTS_RECH, msgs[0])
+    assert not re.search(_RTS_RECH, msgs[0])
     assert bool(re.search(_LOW, msgs[0])) is conc
     assert _inirch_of(out) == ["1", "3"]
     assert _reload(function_tmpdir / "out.rch", ml).inirch == {0: 1, 1: 3}
@@ -1420,7 +1419,7 @@ def _check_reuse_warning(msg, case, periods):
     )
     assert bool(re.search(_REUSE_CONC, msg)) is conc
     assert bool(re.search(_REUSE_RTS, msg)) is rts
-    assert bool(re.search(_RTS_RECH, msg)) is rts
+    assert not re.search(_RTS_RECH, msg)
     assert re.search(_REUSE_FIX, msg)
 
 
@@ -1582,14 +1581,13 @@ def _rech_reused(text, n=1):
 
 @pytest.mark.parametrize("case", ["s_rts", "disu_rts"])
 def test_rch_rts_rech_reuse_rewrite_warns(function_tmpdir, case):
-    """Declared limit: a loaded RTS file whose period 2 reuses IRCH and RECH
-    (-1 -1) is written with RECH as data (1 -1), like upstream FloPy, and
-    the reuse warning says that the RTS recharge changes then."""
+    """A loaded RTS file whose period 2 reuses IRCH and RECH (-1 -1) is
+    written with the same reuse (-1 -1), with the IRCH reuse warning."""
     ml = _reuse_model(function_tmpdir, case)
     text, heads = _reuse_text(case, True)
     rch = _load(function_tmpdir, _rech_reused(text), ml)
     out, msgs = _write_warns(rch, function_tmpdir)
-    assert _heads(out) == heads
+    assert _heads(out) == heads[:1] + [["-1", "-1"]] + heads[2:]
     assert heads[1] == ["1", "-1"]
     assert len(msgs) == 1
     _check_reuse_warning(msgs[0], case, "2 (INIRCH -1)")
@@ -1598,13 +1596,12 @@ def test_rch_rts_rech_reuse_rewrite_warns(function_tmpdir, case):
 @requires_usgt
 @pytest.mark.parametrize("case", ["s_rts", "disu_rts"])
 def test_usgt_exe_rch_rts_rech_reuse_rewrite(function_tmpdir, case):
-    """Declared limit, with the engine, three periods (IRCH and RECH reused
-    in periods 2 and 3): the RTS record read inside period 2 is not applied
-    (INIRCH < 0); reading RECH at the start of period 3 (1 -1) applies it to
-    every IRCH cell (gwf2rch8u1.f :429-442) and -1 -1 does not, so the two
-    hand files give different recharge. The -1 -1 file loaded and written by
-    FloPy (with the warning) runs like the 1 -1 file, not like the
-    original."""
+    """With the engine, three periods (IRCH and RECH reused in periods 2 and
+    3): the RTS record read inside period 2 is not applied (INIRCH < 0);
+    reading RECH at the start of period 3 (1 -1) applies it to every IRCH
+    cell (gwf2rch8u1.f :429-442) and -1 -1 does not, so the two hand files
+    give different recharge. The -1 -1 file loaded and written by FloPy
+    (with the warning) keeps -1 -1 and runs like the original."""
     hand = _reuse_text(case, True)[0] + " 1 -1\nCONSTANT 0.0\n"
     orig = _rech_reused(hand, n=2)
     runs = {}
@@ -1619,10 +1616,10 @@ def test_usgt_exe_rch_rts_rech_reuse_rewrite(function_tmpdir, case):
     ws = function_tmpdir / "flopy"
     rch = _load(ws, orig, _rts3_model(ws, case))
     out, msgs = _write_warns(rch, ws, "t.rch")
-    assert _heads(out)[1:] == [["1", "-1"], ["1", "-1"]]
+    assert _heads(out)[1:] == [["-1", "-1"], ["-1", "-1"]]
     assert len(msgs) == 1
     _check_reuse_warning(msgs[0], case, "2 (INIRCH -1), 3 (INIRCH -1)")
-    assert _exe_run(ws) == runs["hand_1"]
+    assert _exe_run(ws) == runs["orig"]
 
 
 def _rts3_model(ws, case):
@@ -1833,7 +1830,7 @@ def test_usgt_exe_rch_irch_default_new_model(function_tmpdir, case):
     """With the engine: the new model with CONC or RTS and irch for period 1
     only runs exactly like the model with irch for every period (heads,
     budget, recharge and recharge mass), and so does its file loaded and
-    written again (RECH then data of every period). The model with inirch
+    written again (RECH reused, INRECH -1). The model with inirch
     -1 in the later periods (the previous default) differs: with CONC no
     recharge mass in period 2; with RTS (three periods) the RTS records
     read during periods 2 and 3 are not applied."""
@@ -1849,7 +1846,7 @@ def test_usgt_exe_rch_irch_default_new_model(function_tmpdir, case):
     rch = _load(ws, text, _default_exe_model(ws, case), "orig.rch")
     out, msgs = _write_warns(rch, ws, "t.rch")
     assert msgs == []
-    assert [h[0] for h in _heads(out)][1:] == ["1"] * (len(_heads(out)) - 1)
+    assert [h[0] for h in _heads(out)][1:] == ["-1"] * (len(_heads(out)) - 1)
     runs["rewritten"] = _exe_run(ws)
     assert runs["default"] == runs["all"] == runs["rewritten"]
     if "conc" in case:
@@ -1989,9 +1986,7 @@ _FLOW_FILES = {
         "INTERNAL               1     (9I10) -1 #irch_1                        ",
         "         1         2         3         4         5"
         "         6        16        17        18",
-        "         1        -1  # Stress period 2",
-        "CONSTANT    1.000000E-04                          "
-        " #rech_2                        ",
+        "        -1        -1  # Stress period 2",
     ],
     "ex_nrchop2a": [
         "         2        50",
@@ -2001,13 +1996,18 @@ _FLOW_FILES = {
         " #rech_1                        ",
         "INTERNAL               1     (6I10) -1 #irch_1                        ",
         "         1         2         3         4         5         6",
-        "         1        -1  # Stress period 2",
-        "CONSTANT    1.000000E-04                          "
-        " #rech_2                        ",
+        "        -1        -1  # Stress period 2",
     ],
 }
-_FLOW_FILES["s_load_reuse_rech_1"] = _FLOW_FILES["s_load_reuse_rech1"]
-_FLOW_FILES["disu_load_reuse_rech_1"] = _FLOW_FILES["disu_load_reuse_rech1"]
+# a loaded file that reuses RECH (INRECH < 0) keeps the reuse
+_FLOW_FILES["s_load_reuse_rech_1"] = _FLOW_FILES["s_load_reuse_rech1"][:6] + [
+    "        -1        -1  # Stress period 2",
+    "        -1        -1  # Stress period 3",
+]
+_FLOW_FILES["disu_load_reuse_rech_1"] = _FLOW_FILES["disu_load_reuse_rech1"][:7] + [
+    "        -1        -1  # Stress period 2",
+    "        -1        -1  # Stress period 3",
+]
 
 
 def _flow_model(ws, structured, mcomp=0):
@@ -2045,7 +2045,8 @@ def _flow_case(ws, case, example_data_path):
 @pytest.mark.parametrize("case", list(_FLOW_FILES))
 def test_rch_flow_only_file_unchanged(function_tmpdir, example_data_path, case):
     """NRCHOP=2 without CONC and RTS: the written file is the one 36b287b9
-    writes (_FLOW_FILES), line by line; the comparison leaves out the lines
+    writes (_FLOW_FILES), except that a period that reuses RECH keeps the
+    reuse (INRECH < 0), line by line; the comparison leaves out the lines
     that start with "#" (the heading carries the FloPy version). New models
     with irch for period 1 only or for every period, files that reuse IRCH
     (RECH read or reused) loaded, and the two upstream example files."""

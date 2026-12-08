@@ -4,6 +4,8 @@ the MfUsgEvt class as `flopy.mfusg.MfUsgEvt`.
 
 """
 
+import warnings
+
 import numpy as np
 
 from ..modflow.mfparbc import ModflowParBc as mfparbc
@@ -26,6 +28,98 @@ from .mfusg import (
     _read_free_values,
     _transport_factors,
 )
+from .mfusgrch import _period_flags
+
+
+def _ini_values(model, nop, value, nper, name, opt):
+    """Check inievt / iniets (NEVTOP / NETSOP = 2 only; values >= 0 only on
+    a structured grid, where they are the count written) and return them as
+    {kper: int}."""
+    values = _period_flags(value, nper, name)
+    if value is not None and nop != 2:
+        raise ValueError(f"{name} needs {opt}=2")
+    if not model.structured:
+        given = {k: n for k, n in values.items() if n >= 0}
+        if given:
+            raise ValueError(
+                f"{name} {given} on an unstructured grid: {name.upper()} is the "
+                f"size of the ievt array of the period; {name} only takes "
+                "values < 0 (reuse ievt)"
+            )
+    return values
+
+
+def _ini_plan(model, ievt, values, nper, header, count, cite):
+    """[count, kper of the ievt written or None] of every stress period with
+    NEVTOP (NETSOP) = 2, and the [kper, count] of the periods that, with
+    transport (header), have a structured count below NROW*NCOL or reuse
+    the indicator array.
+
+    USG-T RP: a count >= 0 reads the indicator array (structured: the
+    NROW*NCOL cells whatever the count, gwf2evt8u1.f :369-387, gwf2ets8u1.f
+    :353-371; unstructured: count nodes, :389, :374), < 0 reuses it (:361-365,
+    :346-350). Transport covers the first count cells and none for a count
+    <= 0 (gwt2bndsu1.f :3177-3181, :3220-3224). A period with ievt data
+    writes the value given or read (structured), else NROW*NCOL or the
+    array size; a period without data writes the value (< 0), else, with
+    transport, the current ievt again with its full count and -1 without."""
+    nrow, ncol = model.nrow_ncol_nlay_nper[:2]
+    ncpl = nrow * ncol if model.structured else None
+    keys = ievt.transient_2ds
+    first = min(keys) if keys else 0
+    plan, low, reuse = [], [], []
+    src = None
+    for kper in range(nper):
+        n = values.get(kper)
+        if kper in keys or kper < first:
+            src = kper
+            if n is not None and n < 0:
+                raise ValueError(
+                    f"ievt is given for stress period {kper + 1} but {count} "
+                    f"{n} does not read it"
+                )
+            if ncpl is None:
+                n = ievt[kper].array.size
+            elif n is None:
+                n = ncpl
+            elif header and n > ncpl:
+                raise ValueError(
+                    f"{count} {n} in stress period {kper + 1} is above "
+                    f"NROW*NCOL = {ncpl}: USG-T transport would read "
+                    f"indicator positions that do not exist ({cite})"
+                )
+            if ncpl is not None and header and n < ncpl:
+                low.append([kper, n])
+            plan.append([n, src])
+        elif n is not None and n >= 0:
+            raise ValueError(f"{count} {n} in stress period {kper + 1} needs ievt data")
+        elif n is None and header:
+            plan.append([ncpl or ievt[kper].array.size, src])
+        else:
+            n = -1 if n is None else n
+            if header:
+                reuse.append([kper, n])
+            plan.append([n, None])
+    return plan, low, reuse
+
+
+def _ini_warning(who, name, count, array, cite, low, reuse, ncpl):
+    """Warn about the periods that leave cells without the transport term."""
+    parts = []
+    if low:
+        periods = ", ".join(f"{k + 1} ({count} {n})" for k, n in low)
+        parts.append(f"{count} below NROW*NCOL = {ncpl} in stress period {periods}")
+    if reuse:
+        periods = ", ".join(str(k + 1) for k, _ in reuse)
+        parts.append(f"{array} reused ({count} < 0) in stress period {periods}")
+    warnings.warn(
+        f"{who}: transport with "
+        + " and ".join(parts)
+        + f": USG-T applies the transport term only to the first {count} cells "
+        f"and to none for {count} <= 0 ({cite}), so the water of the other "
+        f"cells leaves without mass. Remove those values from {name} to write "
+        f"{array} with its full count."
+    )
 
 
 class MfUsgEvt(Package):
@@ -58,6 +152,12 @@ class MfUsgEvt(Package):
     ievt : int or filename or ndarray or dict keyed on kper (zero-based)
         is the layer indicator variable (default is 1, which is used for all
         stress periods).
+        A period without surf, evtr, exdp or ievt data writes INSURF, INEVTR,
+        INEXDP or INIEVT = -1 and USG-T reuses the array (gwf2evt8u1.f
+        :250-254, :273-277, :336-340, :361-365). Load keeps that: a period
+        with a flag < 0 has no data for that array, so the file is written
+        again with the same reuse (upstream ModflowEvt.load keeps the arrays
+        as data of every period). With NEVTOP=2 see inievt for the count.
     etfactor : float, list or array of MCOMPT values (default is 0.0)
         fraction of mass of the component that leaves with water
         0 = chemical component left behind in groundwater
@@ -98,6 +198,24 @@ class MfUsgEvt(Package):
         number greater than zero. To define the names for all package files
         (input and output) the length of the list of strings should be 2.
         Default is None.
+    inievt : dict {kper: int} or one int per stress period, optional
+        INIEVT of each stress period, nevtop=2 only: >= 0 reads ievt of the
+        period, < 0 reuses it (gwf2evt8u1.f :361-365). Load keeps the values
+        read: every period on a structured grid, the values < 0 (reuse) on
+        an unstructured grid, where INIEVT is the size of the ievt array, so
+        there inievt only takes values < 0 (a value >= 0 raises ValueError).
+        On a structured grid the flow uses NROW*NCOL cells whatever INIEVT
+        is (:387), but transport applies the EVT term only to the first
+        INIEVT cells and to none for INIEVT <= 0 (gwt2bndsu1.f :3177-3181).
+        A period with ievt data and without a value writes NROW*NCOL (the
+        array size on an unstructured grid). A period without ievt data and
+        without a value writes -1 (a reuse), or, with transport (the
+        IETFACTOR field is written, see etfactor), the current ievt again
+        with its full count. With transport a negative value, or a
+        structured value below NROW*NCOL, gives a warning at write time. A
+        negative value in a period with ievt data, a value >= 0 in a period
+        without it, or, with transport, a value above NROW*NCOL raises
+        ValueError at write time (default is None).
 
     Attributes
     ----------
@@ -142,6 +260,7 @@ class MfUsgEvt(Package):
         unitnumber=None,
         filenames=None,
         external=True,
+        inievt=None,
     ):
         # factors are checked now when the component counts are known; else
         # (no BCT yet, removed or unsynchronized BCT) when the file is written
@@ -177,6 +296,8 @@ class MfUsgEvt(Package):
             raise ValueError(
                 f"EVT NEVTOP must be 1, 2, or 3 (gwf2evt8u1.f); got {nevtop}."
             )
+        _ini_values(self.parent, nevtop, inievt, nper, "inievt", "nevtop")
+        self.inievt = inievt
 
         self.mxetzones = int(mxetzones) if mxetzones else 0
         if self.mxetzones > 0:
@@ -433,6 +554,34 @@ class MfUsgEvt(Package):
             elif self.parent._transport_context()[0] == "removed":
                 self.parent._transport_mcompt("MfUsgEvt")  # raises ValueError
         nrow, ncol, nlay, nper = self.parent.nrow_ncol_nlay_nper
+        # INIEVT of every period, checked before the file is opened; with
+        # transport (header: IETFACTOR is written) the periods without data
+        # write IEVT again
+        if self.nevtop == 2:
+            values = _ini_values(
+                self.parent, self.nevtop, self.inievt, nper, "inievt", "nevtop"
+            )
+            plan, low, reuse = _ini_plan(
+                self.parent,
+                self.ievt,
+                values,
+                nper,
+                header,
+                "INIEVT",
+                "IEVT(MXNDEVT), MXNDEVT = NODLAY(1), gwf2evt8u1.f :101, :137; "
+                "DO L=1,INIEVT, gwt2bndsu1.f :3177-3182",
+            )
+            if low or reuse:
+                _ini_warning(
+                    "MfUsgEvt",
+                    "inievt",
+                    "INIEVT",
+                    "IEVT",
+                    "gwt2bndsu1.f :3177-3181",
+                    low,
+                    reuse,
+                    nrow * ncol if self.parent.structured else None,
+                )
         if f is not None:
             f_evt = f
         else:
@@ -502,9 +651,10 @@ class MfUsgEvt(Package):
             inexdp, exdp = self.exdp.get_kper_entry(n)
             inievt = -1
             if self.nevtop == 2:
-                inievt, file_entry_ievt = ievt.get_kper_entry(n)
-                if inievt >= 0 and not self.parent.structured:
-                    inievt = self.ievt[n].array.size
+                # the count of the plan, and IEVT written again with transport
+                inievt, src = plan[n]
+                if src is not None:
+                    file_entry_ievt = ievt.get_kper_entry(src)[1]
             comment = f"Evapotranspiration dataset 5 for stress period {n + 1}"
             f_evt.write(f"{insurf:10d}{inevtr:10d}{inexdp:10d}{inievt:10d} ")
             # if self.inznevt[n] > 0:
@@ -670,6 +820,8 @@ class MfUsgEvt(Package):
         current_exdp = []
         current_ievt = []
         current_iznevt = []
+        # NEVTOP=2: the INIEVT read in every period
+        inievt_read = {}
         # inznevt = [0] * nper
         for iper in range(nper):
             line = f.readline()
@@ -693,6 +845,7 @@ class MfUsgEvt(Package):
 
             if nevtop == 2:
                 inievt = int(t[3])
+                inievt_read[iper] = inievt
                 if (not model.structured) and (inievt >= 0):
                     u2d_shape = (1, inievt)
             elif not model.structured:
@@ -703,7 +856,8 @@ class MfUsgEvt(Package):
                     print(f"   loading surf stress period {iper + 1:3d}...")
                 t = Util2d.load(f, model, u2d_shape, np.float32, "surf", ext_unit_dict)
                 current_surf = t
-            surf[iper] = current_surf
+                # a period that reuses an array (flag < 0) has no data
+                surf[iper] = current_surf
 
             if inevtr >= 0:
                 if npar == 0:
@@ -727,13 +881,13 @@ class MfUsgEvt(Package):
                     t = mfparbc.parameter_bcfill(model, u2d_shape, parm_dict, pak_parms)
 
                 current_evtr = t
-            evtr[iper] = current_evtr
+                evtr[iper] = current_evtr
             if inexdp >= 0:
                 if model.verbose:
                     print(f"   loading exdp stress period {iper + 1:3d}...")
                 t = Util2d.load(f, model, u2d_shape, np.float32, "exdp", ext_unit_dict)
                 current_exdp = t
-            exdp[iper] = current_exdp
+                exdp[iper] = current_exdp
             if nevtop == 2:
                 if inievt >= 0:
                     if model.verbose:
@@ -744,7 +898,7 @@ class MfUsgEvt(Package):
                     current_ievt = Util2d(
                         model, u2d_shape, np.int32, t.array - 1, "ievt"
                     )
-                ievt[iper] = current_ievt
+                    ievt[iper] = current_ievt
             # if inznevt[iper] > 0:
             #     if model.verbose:
             #         print(f"   loading iznevt stress period {iper + 1:3d}...")
@@ -767,6 +921,12 @@ class MfUsgEvt(Package):
         args["mxetzones"] = mxetzones
         args["ietfactor"] = ietfactor
         args["etfactor"] = etfactor
+        # inievt: every period on a structured grid; on DISU only the reuse
+        # (INIEVT < 0), the other counts come from the ievt arrays
+        if nevtop == 2 and model.structured:
+            args["inievt"] = inievt_read
+        elif nevtop == 2:
+            args["inievt"] = {k: n for k, n in inievt_read.items() if n < 0} or None
         # args["inznevt"] = inznevt
         # args["iznevt"] = iznevt
 

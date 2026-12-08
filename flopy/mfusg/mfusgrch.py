@@ -240,16 +240,6 @@ def _conc_mcompt(model, who):
     return model._transport_mcompt(who)
 
 
-# with RTS, RP applies the current RTS record to every IRCH cell when it
-# reads RECH, and load keeps RECH as data of every period (as upstream)
-_RTS_RECH_NOTE = (
-    "RECH is written as data in every period that has it (load keeps it in "
-    "every period), so a file that reused RECH (INRECH < 0) in those periods "
-    "gets another RTS recharge when written again: USG-T applies the current "
-    "RTS record to every IRCH cell when it reads RECH (gwf2rch8u1.f :429-442)."
-)
-
-
 def _irch_reuse_warning(reuse, conc, rts):
     """Warn about the stress periods ([kper, INIRCH]) that reuse IRCH with
     CONC and/or RTS."""
@@ -268,7 +258,6 @@ def _irch_reuse_warning(reuse, conc, rts):
             "With RTS, USG-T applies none of the RTS records read after the "
             "start of a period that reuses IRCH (glo2basu1.f :3342, :3353)."
         )
-        why.append(_RTS_RECH_NOTE)
     warnings.warn(
         f"MfUsgRch: {' and '.join(opts)} with IRCH reused in stress period "
         f"{periods}: "
@@ -297,14 +286,12 @@ def _disu_irch_plan(
     nirch = None
     for kper in range(nper):
         u2d = irch.transient_2ds.get(kper)
-        changed = False
         if u2d is not None:
             if kper in values:
                 raise ValueError(
                     f"irch is given for stress period {kper + 1} but INIRCH "
                     f"{values[kper]} does not read it"
                 )
-            changed = nirch is not None and u2d.array.size != nirch
             nirch = u2d.array.size
             # RTS takes the zone of node IRCH(NN) from IZNRCH, read only in
             # positions 1..NIRCH (gwf2rch8u1.f :412, :438-439)
@@ -337,10 +324,15 @@ def _disu_irch_plan(
                 f"rech of stress period {kper + 1} has {rech[kper].array.size} "
                 f"values; IRCH has {nirch} nodes"
             )
-        if inrech < 0 and changed:
+        # RECH(MXNDRCH) has no value before it is read (gwf2rch8u1.f :151):
+        # a reuse with fewer IRCH nodes takes the first positions of the
+        # RECH read, one with more takes positions that RECH did not set
+        if inrech < 0 and nirch > rech[kper].array.size:
             raise ValueError(
                 f"IRCH of stress period {kper + 1} has {nirch} nodes but RECH is "
-                "reused with the previous node count; give rech for that period"
+                f"reused with {rech[kper].array.size} values: USG-T would take "
+                "the recharge of the other nodes from RECH positions never "
+                "read (gwf2rch8u1.f :151); give rech for that period"
             )
         if flags is not None and rchconc is not None and kper in rchconc.transient_3ds:
             u3d = rchconc.transient_3ds[kper]
@@ -470,6 +462,20 @@ class MfUsgRch(ModflowRch):
         3: Recharge to highest active cell (default is 3).
     rech : float or filename or ndarray or dict keyed on kper (zero-based)
         Recharge flux (default is 1.e-3, which is used for all stress periods)
+        A period without rech data writes INRECH = -1 and USG-T reuses RECH
+        (gwf2rch8u1.f :276-280). Load keeps that: a period with INRECH < 0
+        has no rech data, so the file is written again with the same reuse
+        (upstream ModflowRch.load keeps RECH as data of every period). With
+        RTS this matters: USG-T applies the current RTS record to every IRCH
+        cell when it reads RECH (:429-442), not when it reuses it. On an
+        unstructured grid with nrchop=2, a period that reuses RECH with an
+        irch of more nodes than the last rech raises ValueError at write
+        time (USG-T would take the recharge of the other nodes from RECH
+        positions never read, :151); with fewer nodes it takes the first
+        values of the last rech. USG-T multiplies RECH by the area of the
+        IRCH node when it reads it, not when it reuses it (:390-397), so a
+        reuse with other nodes applies, by position, the volumetric rate
+        computed with the nodes of the period in which RECH was read.
     irch : int or filename or ndarray or dict keyed on kper (zero-based)
         Layer (for an unstructured grid) or node (for an unstructured grid) to
         which recharge is applied in each vertical column (only used when
@@ -512,9 +518,7 @@ class MfUsgRch(ModflowRch):
         with a negative inirch (read or given) is written as a reuse with a
         warning (USG-T applies none of the RTS records read after the start
         of that period, glo2basu1.f :3342, :3353), and inirch_ncpl=True
-        writes the current irch there instead. A loaded file that also
-        reuses RECH (INRECH < 0) in that period does not keep its result
-        when written again (see inirch).
+        writes the current irch there instead.
     iconc : int
         1 writes the CONC option: recharge concentrations of the components
         selected by irchconc (needs the component counts of a BCT package, or
@@ -567,15 +571,7 @@ class MfUsgRch(ModflowRch):
         negative inirch for those periods writes a reuse instead, with the
         consequences above. A negative value in a period with irch data, or
         in period 1, raises ValueError at write time, and so does a period 1
-        without irch data (also a loaded file with INIRCH < 0 in period 1).
-        A loaded file with RTS and a stress period that reuses RECH (INRECH
-        < 0) with an INIRCH below NROW*NCOL, or that reuses IRCH (INIRCH <
-        0, also on an unstructured grid), does not keep its result when
-        written again: like upstream FloPy, load keeps RECH as data of every
-        period and write_file reads it again in each one (INRECH 1), so
-        USG-T applies the current RTS record to every IRCH cell at the start
-        of that period (gwf2rch8u1.f :429-442) and resets the recharge of
-        the cells the RTS records did not update; the warnings say so
+        without irch data (also a loaded file with INIRCH < 0 in period 1)
         (default is None).
     inirch_ncpl : bool
         nrchop=2 only. On a structured grid, True writes INIRCH = NROW*NCOL
@@ -587,9 +583,7 @@ class MfUsgRch(ModflowRch):
         file whose INIRCH would apply the recharge concentration or the RTS
         records to part of the cells, or to none in a period that reuses
         irch; it can be set on a loaded package before write_file (default
-        is False: write inirch and the reuse). With RTS, a loaded file that
-        reused RECH in those periods still does not keep its result (see
-        inirch).
+        is False: write inirch and the reuse).
 
     Attributes
     ----------
@@ -783,7 +777,6 @@ class MfUsgRch(ModflowRch):
                         "previous recharge and the flow is not the one of "
                         "INIRCH = NROW*NCOL."
                     )
-                    why.append(_RTS_RECH_NOTE)
                 warnings.warn(
                     f"MfUsgRch: {' and '.join(opts)} with INIRCH below NROW*NCOL "
                     f"= {nrow * ncol} in stress period {periods}: "
@@ -1080,7 +1073,8 @@ class MfUsgRch(ModflowRch):
                     t = mfparbc.parameter_bcfill(model, u2d_shape, parm_dict, pak_parms)
 
                 current_rech = t
-            rech[iper] = current_rech
+                # a period that reuses RECH (INRECH < 0) has no data
+                rech[iper] = current_rech
 
             if nrchop == 2:
                 if inirch >= 0:

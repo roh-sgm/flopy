@@ -44,6 +44,7 @@ from .mfusg import (
     _read_free_values,
     _transport_factors,
 )
+from .mfusgevt import _ini_plan, _ini_values, _ini_warning
 
 
 class MfUsgEts(Package):
@@ -70,6 +71,13 @@ class MfUsgEts(Package):
         ET extinction depth (ETSX). Default 1.0.
     ievt : int or array or dict keyed on kper
         Layer indicator (IETS). Used only when netsop==2. Default 1.
+        A period without surf, evtr, exdp or ievt data writes INETSS,
+        INETSR, INETSX or INIETS = -1 and USG-T reuses the array
+        (gwf2ets8u1.f :253-256, :274-277, :325-328, :346-350); a period
+        without pxdp data writes INSGDF = -1 and reuses PXDP and PETM
+        (:413-418). Load keeps that: a period with a flag < 0 has no data
+        for those arrays, so the file is written again with the same reuse.
+        With NETSOP=2 see iniets for the count.
     netseg : int
         Number of piecewise-linear segments for the ET rate vs head
         function (NETSEG). 1 = simple (no PXDP/PETM). Default 1.
@@ -98,6 +106,28 @@ class MfUsgEts(Package):
         File unit number. Default uses _defaultunit().
     filenames : str or list of str or None
         Filenames for package and CBC output files.
+    iniets : dict {kper: int} or one int per stress period, optional
+        INIETS of each stress period, netsop=2 only: >= 0 reads ievt of the
+        period, < 0 reuses it (gwf2ets8u1.f :346-350). Load keeps the values
+        read: every period on a structured grid, the values < 0 (reuse) on
+        an unstructured grid, where INIETS is the size of the ievt array, so
+        there iniets only takes values < 0 (a value >= 0 raises ValueError).
+        On a structured grid the flow uses NROW*NCOL cells whatever INIETS
+        is (:371), but transport applies the ETS term only to the first
+        INIETS cells and to none for INIETS <= 0 (gwt2bndsu1.f :3220-3224).
+        A period with ievt data and without a value writes NROW*NCOL (the
+        array size on an unstructured grid). A period without ievt data and
+        without a value writes -1 (a reuse), or, with transport (the
+        IESFACTOR field is written, see esfactor), the current ievt again
+        with its full count. With transport a negative value, or a
+        structured value below NROW*NCOL, gives a warning at write time. A
+        negative value in a period with ievt data, a value >= 0 in a period
+        without it, or, with transport, a value above NROW*NCOL raises
+        ValueError at write time. USG-T 2.8.1 stops on a structured grid
+        with netsop=2 when it checks the IETS layers: the reader does not
+        take NLAY from the grid (gwf2ets8u1.f :192-193, :357); FloPy writes
+        the file but such a model does not run with that engine (default is
+        None).
 
     parameters : flopy.modflow.ModflowParBc or dict or None
         ETS array-parameter definitions. Set by :meth:`load` as a parsed
@@ -180,6 +210,7 @@ class MfUsgEts(Package):
         extension="ets",
         unitnumber=None,
         filenames=None,
+        iniets=None,
     ):
         # factors are checked now when the component counts are known; else
         # (no BCT yet, removed or unsynchronized BCT) when the file is written
@@ -207,6 +238,10 @@ class MfUsgEts(Package):
 
         self.netsop = netsop
         self.netseg = netseg
+        _ini_values(
+            model, netsop, iniets, model.nrow_ncol_nlay_nper[3], "iniets", "netsop"
+        )
+        self.iniets = iniets
         self.npets = npets
         self.iesfactor = iesfactor
         self.esfactor = esfactor
@@ -399,6 +434,34 @@ class MfUsgEts(Package):
             elif self.parent._transport_context()[0] == "removed":
                 self.parent._transport_mcompt("MfUsgEts")  # raises ValueError
         nrow, ncol, nlay, nper = self.parent.nrow_ncol_nlay_nper
+        # INIETS of every period, checked before the file is opened; with
+        # transport (header: IESFACTOR is written) the periods without data
+        # write IETS again
+        if self.netsop == 2:
+            values = _ini_values(
+                self.parent, self.netsop, self.iniets, nper, "iniets", "netsop"
+            )
+            plan, low, reuse = _ini_plan(
+                self.parent,
+                self.ievt,
+                values,
+                nper,
+                header,
+                "INIETS",
+                "IETS(MXNDETS), MXNDETS = NODLAY(1), gwf2ets8u1.f :98, :144; "
+                "DO L=1,INIETS, gwt2bndsu1.f :3220-3225",
+            )
+            if low or reuse:
+                _ini_warning(
+                    "MfUsgEts",
+                    "iniets",
+                    "INIETS",
+                    "IETS",
+                    "gwt2bndsu1.f :3220-3224",
+                    low,
+                    reuse,
+                    nrow * ncol if self.parent.structured else None,
+                )
         close_on_exit = f is None
         if f is None:
             f = open(self.fn_path, "w")
@@ -458,9 +521,10 @@ class MfUsgEts(Package):
             ievt_str = None
 
             if self.netsop == 2:
-                inievt, ievt_str = ievt_t2d.get_kper_entry(n)
-                if inievt >= 0 and not self.parent.structured:
-                    inievt = self.ievt[n].array.size
+                # the count of the plan, and IETS written again with transport
+                inievt, src = plan[n]
+                if src is not None:
+                    ievt_str = ievt_t2d.get_kper_entry(src)[1]
 
             if nseg_int > 0:
                 # insgdf >= 0 if any segment data needs writing this period
@@ -613,6 +677,8 @@ class MfUsgEts(Package):
         petm_d = [{} for _ in range(nseg_int)]
 
         cur_surf = cur_evtr = cur_exdp = cur_ievt = []
+        # NETSOP=2: the INIETS read in every period
+        iniets_read = {}
         cur_pxdp = [[] for _ in range(nseg_int)]
         cur_petm = [[] for _ in range(nseg_int)]
 
@@ -633,11 +699,14 @@ class MfUsgEts(Package):
                 if len(t) >= 5:
                     insgdf = int(t[4])
 
-            # Adjust shape for unstructured grids
+            if netsop == 2:
+                iniets_read[iper] = inievt
+            # Adjust shape for unstructured grids: NIETS changes only when
+            # INIETS >= 0 (gwf2ets8u1.f :250)
             if not model.structured:
                 if netsop == 2 and inievt >= 0:
                     u2d_shape = (1, inievt)
-                else:
+                elif netsop != 2:
                     u2d_shape = (1, ncol[0])
 
             # Item 6 / 13 - ETSS
@@ -647,7 +716,8 @@ class MfUsgEts(Package):
                 cur_surf = Util2d.load(
                     f, model, u2d_shape, np.float32, "surf", ext_unit_dict
                 )
-            surf_d[iper] = cur_surf
+                # a period that reuses an array (flag < 0) has no data
+                surf_d[iper] = cur_surf
 
             # Item 7 / 14 - ETSR
             if inevtr >= 0:
@@ -667,7 +737,7 @@ class MfUsgEts(Package):
                     cur_evtr = mfparbc.parameter_bcfill(
                         model, u2d_shape, parm_dict, pak_parms
                     )
-            evtr_d[iper] = cur_evtr
+                evtr_d[iper] = cur_evtr
 
             # Item 9 / 16 - ETSX
             if inexdp >= 0:
@@ -676,7 +746,7 @@ class MfUsgEts(Package):
                 cur_exdp = Util2d.load(
                     f, model, u2d_shape, np.float32, "exdp", ext_unit_dict
                 )
-            exdp_d[iper] = cur_exdp
+                exdp_d[iper] = cur_exdp
 
             # Item 10 / 17 - IETS (NETSOP==2 only)
             if netsop == 2 and inievt >= 0:
@@ -686,7 +756,6 @@ class MfUsgEts(Package):
                     f, model, u2d_shape, np.int32, "ievt", ext_unit_dict
                 )
                 cur_ievt = Util2d(model, u2d_shape, np.int32, t_ievt.array - 1, "ievt")
-            if netsop == 2:
                 ievt_d[iper] = cur_ievt
 
             # Items 11-12 / 18-19 - PXDP + PETM for each segment intersection
@@ -702,10 +771,8 @@ class MfUsgEts(Package):
                     cur_petm[i] = Util2d.load(
                         f, model, u2d_shape, np.float32, f"petm{i}", ext_unit_dict
                     )
-
-            for i in range(nseg_int):
-                pxdp_d[i][iper] = cur_pxdp[i]
-                petm_d[i][iper] = cur_petm[i]
+                    pxdp_d[i][iper] = cur_pxdp[i]
+                    petm_d[i][iper] = cur_petm[i]
 
         if openfile:
             f.close()
@@ -730,6 +797,14 @@ class MfUsgEts(Package):
             parameters = None
             evtr_parm = None
 
+        # iniets: every period on a structured grid; on DISU only the reuse
+        # (INIETS < 0), the other counts come from the ievt arrays
+        iniets = None
+        if netsop == 2 and model.structured:
+            iniets = iniets_read
+        elif netsop == 2:
+            iniets = {k: n for k, n in iniets_read.items() if n < 0} or None
+
         return cls(
             model,
             netsop=netsop,
@@ -748,6 +823,7 @@ class MfUsgEts(Package):
             evtr_parm=evtr_parm,
             unitnumber=unitnumber,
             filenames=filenames,
+            iniets=iniets,
         )
 
     # ------------------------------------------------------------------
