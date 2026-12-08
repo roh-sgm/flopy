@@ -24,6 +24,7 @@ import numpy as np
 from ..pakbase import Package
 from ..utils import Util2d
 from ..utils.utils_def import get_open_file_object
+from ._usgt_returnflow import write_u1dint_list
 from .cln_dtypes import MfUsgClnDtypes
 from .mfusg import MfUsg, fmt_string
 
@@ -108,6 +109,21 @@ class MfUsgCln(Package):
         Length equal NCLNNDS.
     transient : bool, default False
         Specifies if there is transient IBOUND for each stress period.
+    transient_ibound : dict, optional (keyword argument)
+        The records USG-T reads in each stress period with ``transient=True``
+        (CLN1RP), keyed by zero-based ``kper``, in the form of
+        ``MfUsgTib`` ``stress_period_data``: ``{kper: {"ib0": [node, ...],
+        "ib1": [(node, head), ...], "ibm1": [(node, head), ...]}}``. In each
+        period the ``ib0`` nodes are made inactive (IBOUND 0), then the
+        ``ib1`` nodes active (IBOUND 1), then the ``ibm1`` nodes prescribed
+        head (IBOUND -1). ``head`` is a float (written ``HEAD`` value),
+        ``"AVHEAD"`` (average head of the connected active cells) or None (no
+        keyword; the node must not be inactive). Nodes are CLN node numbers,
+        1-based like ``node_prop`` (``MfUsgTib`` uses 0-based groundwater
+        nodes). A missing key or period means none: the period is written
+        ``0 0 0`` and IBOUND and heads stay as they are. Required with
+        ``transient=True`` (``{}`` for no change); after construction or load
+        it holds only the non-empty keys and periods.
     printiaja : bool, default False
         Whether to print IA_CLN and JA_CLN to listing file.
     nrectyp : int, default 0
@@ -175,6 +191,23 @@ class MfUsgCln(Package):
     for CLN nodes (the arrays are not allocated). With BAS DPIN, USG-T
     2.8.1 does not use the CLN ``conc`` values it reads (limitation of USG-T,
     glo2btnu1.f :2152-2157; also seen with USG-T 2.7.0).
+
+    The ``transient_ibound`` records follow the CLN transport data in the
+    file. ``write_file`` raises ValueError, before the file is opened, for
+    records without ``transient=True``, ``transient=True`` without records,
+    a period outside 0 to nper - 1 or a model without DIS or DISU, a node
+    outside 1 to the number of CLN nodes, and a node made active or
+    prescribed head without HEAD or AVHEAD while it is inactive (USG-T 2.8.1
+    stops, cln2basu1.f :874-881, :956-963). That last check follows the CLN
+    ``ibound`` and the records; it is not applied when the model has a TIB
+    package, which can change the IBOUND of CLN nodes too. Not checked:
+    AVHEAD for a node without any active connected cell, which stops USG-T
+    (:862-871, :944-953). ``load`` reads the records as USG-T does (fixed
+    format: I10 fields, blanks ignored) and raises ValueError when the file
+    ends before the record of a period and for a counter or node that is
+    not an integer. The inactive
+    node list is always written inline (INTERNAL); one read from EXTERNAL or
+    OPEN/CLOSE is written inline too.
 
     Examples
     --------
@@ -277,6 +310,9 @@ class MfUsgCln(Package):
 
         # Options
         self.transient = transient
+        self.transient_ibound = self._transient_ibound(
+            kwargs.pop("transient_ibound", None)
+        )
         self.printiaja = printiaja
         self.processccf = processccf
 
@@ -616,6 +652,7 @@ class MfUsgCln(Package):
                 f"{built} -> {layout}); build the CLN package again after the "
                 "BCT package."
             )
+        self._check_transient_ibound()
         if f is None:
             f = self.fn_path
         f_cln = get_open_file_object(f, "w")
@@ -664,6 +701,7 @@ class MfUsgCln(Package):
         f_cln.write(self.strt.get_file_entry())
 
         self._write_transport(f_cln, layout)
+        self._write_transient_ibound(f_cln)
 
         f_cln.close()
 
@@ -863,6 +901,7 @@ class MfUsgCln(Package):
         if model.verbose:
             print("loading CLN package file...\n")
 
+        own_file = not hasattr(f, "read")
         if not hasattr(f, "read"):
             filename = f
             f = open(filename, "r")
@@ -940,6 +979,16 @@ class MfUsgCln(Package):
                 kwargs["fodrw"],
                 kwargs["conc"],
             ) = cls._load_transport(f, model, nclnnds, layout, ext_unit_dict)
+
+        if transient:
+            try:
+                kwargs["transient_ibound"] = cls._load_transient_ibound(
+                    f, model, ext_unit_dict
+                )
+            except Exception:
+                if own_file:
+                    f.close()
+                raise
 
         if hasattr(f, "read"):
             f.close()
@@ -1207,6 +1256,254 @@ class MfUsgCln(Package):
             )
 
         return icbund, dll, dlm, sptlrct, zodrw, fodrw, conc
+
+    @staticmethod
+    def _transient_ibound(spd):
+        """OPTIONS TRANSIENT records in the form {kper: {"ib0": [node, ...],
+        "ib1": [(node, head), ...], "ibm1": [(node, head), ...]}} with only
+        the non-empty keys and periods, or None; ValueError for other forms."""
+        if spd is None:
+            return None
+        if not isinstance(spd, dict):
+            raise ValueError(
+                "MfUsgCln: transient_ibound must be a dict {kper: {'ib0': ..., "
+                "'ib1': ..., 'ibm1': ...}}."
+            )
+        out = {}
+        for kper, rec in spd.items():
+            kper = MfUsgCln._integer(kper, "transient_ibound stress period")
+            if not isinstance(rec, dict):
+                raise ValueError(
+                    f"MfUsgCln: transient_ibound[{kper}] must be a dict with the "
+                    "keys 'ib0', 'ib1' and 'ibm1'."
+                )
+            unknown = sorted(set(rec) - {"ib0", "ib1", "ibm1"}, key=str)
+            if unknown:
+                raise ValueError(
+                    f"MfUsgCln: transient_ibound[{kper}] keys {unknown} are not "
+                    "read for CLN nodes; the keys are 'ib0', 'ib1' and 'ibm1'."
+                )
+            period = {}
+            ib0 = rec.get("ib0")
+            if ib0 is not None and len(ib0) > 0:
+                period["ib0"] = [
+                    MfUsgCln._integer(node, f"transient_ibound[{kper}] ib0 node")
+                    for node in np.ravel(ib0)
+                ]
+            for key in ("ib1", "ibm1"):
+                entries = rec.get(key)
+                if entries is not None and len(entries) > 0:
+                    period[key] = [
+                        MfUsgCln._head_entry(entry, f"transient_ibound[{kper}] {key}")
+                        for entry in entries
+                    ]
+            if period:
+                out[kper] = period
+        return out
+
+    @staticmethod
+    def _integer(value, name):
+        if isinstance(value, (int, np.integer)) and not isinstance(value, bool):
+            return int(value)
+        raise ValueError(f"MfUsgCln: {name} {value!r} is not an integer.")
+
+    @staticmethod
+    def _head_entry(entry, name):
+        """(node, head): head a float, "AVHEAD" or None."""
+        if not isinstance(entry, (list, tuple, np.ndarray)) or len(entry) != 2:
+            raise ValueError(
+                f"MfUsgCln: {name} entries are (node, head) pairs; got {entry!r}."
+            )
+        node = MfUsgCln._integer(entry[0], f"{name} node")
+        head = entry[1]
+        if head is None:
+            return node, None
+        if isinstance(head, str) and head.upper() == "AVHEAD":
+            return node, "AVHEAD"
+        if isinstance(head, (int, float, np.integer, np.floating)) and not isinstance(
+            head, bool
+        ):
+            return node, float(head)
+        raise ValueError(
+            f"MfUsgCln: {name} head of node {node} must be a number, 'AVHEAD' or "
+            f"None; got {head!r}."
+        )
+
+    @staticmethod
+    def _nper(model):
+        nper = model.nper
+        if not nper:
+            raise ValueError(
+                "MfUsgCln: the OPTIONS TRANSIENT records need the number of "
+                "stress periods of a DIS or DISU package in the model."
+            )
+        return nper
+
+    def _check_transient_ibound(self):
+        """ValueError for OPTIONS TRANSIENT records that USG-T 2.8.1 would not
+        read or would stop on (CLN1RP, cln2basu1.f :742-978)."""
+        spd = self.transient_ibound
+        if not self.transient:
+            if spd:
+                raise ValueError(
+                    "MfUsgCln: transient_ibound is given but transient is False; "
+                    "USG-T reads the records only with OPTIONS TRANSIENT "
+                    "(cln2basu1.f 2.8.1:54-56, 764)."
+                )
+            return
+        if spd is None:
+            raise ValueError(
+                "MfUsgCln: transient=True needs transient_ibound: USG-T reads a "
+                "record in every stress period and stops at the end of the file "
+                "(cln2basu1.f 2.8.1:766, 970-972). Use {} for no change."
+            )
+        nper = self._nper(self.parent)
+        outside = sorted(kper for kper in spd if not 0 <= kper < nper)
+        if outside:
+            raise ValueError(
+                f"MfUsgCln: transient_ibound stress period(s) {outside} are "
+                f"outside 0 to {nper - 1} (nper={nper})."
+            )
+        # IBOUND of the CLN nodes as CLN1RP changes it; TIB can change it too
+        # (GWF2TIB1RP, glo2basu1.f 2.8.1:3777-3778, 3821-3823)
+        ibound = np.ravel(self.ibound.array).copy()
+        check_state = self.parent.get_package("TIB") is None
+        for kper in range(nper):
+            rec = spd.get(kper, {})
+            for node in rec.get("ib0", []):
+                self._check_node(node, kper, "ib0")
+                ibound[node - 1] = 0
+            for key, value in (("ib1", 1), ("ibm1", -1)):
+                for node, head in rec.get(key, []):
+                    self._check_node(node, kper, key)
+                    if check_state and head is None and ibound[node - 1] == 0:
+                        raise ValueError(
+                            f"MfUsgCln: transient_ibound[{kper}] {key} node {node} "
+                            "is inactive and has no HEAD or AVHEAD: USG-T stops "
+                            "(cln2basu1.f 2.8.1:874-881, 956-963)."
+                        )
+                    ibound[node - 1] = value
+
+    def _check_node(self, node, kper, key):
+        if not 1 <= node <= self.nclnnds:
+            raise ValueError(
+                f"MfUsgCln: transient_ibound[{kper}] {key} node {node} is not "
+                f"between 1 and the number of CLN nodes ({self.nclnnds}): USG-T "
+                "stops (cln2basu1.f 2.8.1:789-795, 824-830, 906-912)."
+            )
+
+    def _write_transient_ibound(self, f_cln):
+        """Writes NIB0 NIB1 NIBM1 and the records for every stress period."""
+        if not self.transient:
+            return
+        for kper in range(self.parent.nper):
+            rec = self.transient_ibound.get(kper, {})
+            ib0 = rec.get("ib0", [])
+            ib1 = rec.get("ib1", [])
+            ibm1 = rec.get("ibm1", [])
+            f_cln.write(f" {len(ib0):9d} {len(ib1):9d} {len(ibm1):9d}\n")
+            if ib0:
+                write_u1dint_list(f_cln, ib0)
+            for node, head in ib1 + ibm1:
+                if head is None:
+                    f_cln.write(f" {node:9d}\n")
+                elif head == "AVHEAD":
+                    f_cln.write(f" {node:9d} AVHEAD\n")
+                else:
+                    f_cln.write(f" {node:9d} HEAD {head!r}\n")
+
+    @staticmethod
+    def _load_transient_ibound(f_obj, model, ext_unit_dict):
+        """Reads the OPTIONS TRANSIENT records of every stress period as
+        USG-T 2.8.1 does (CLN1RP, cln2basu1.f :766-967)."""
+        nper = MfUsgCln._nper(model)
+        free = model.free_format_input
+        spd = {}
+        for kper in range(nper):
+            # plain READ: no comment lines (:766)
+            line = f_obj.readline()
+            if not line:
+                raise ValueError(
+                    "MfUsgCln: the CLN file ends before the OPTIONS TRANSIENT "
+                    f"record of stress period {kper + 1}: USG-T stops "
+                    "(cln2basu1.f 2.8.1:766, 970-972)."
+                )
+            nib0, nib1, nibm1 = MfUsgCln._counters(line, free, kper)
+            rec = {}
+            if nib0 > 0:
+                u1d = Util2d.load(
+                    f_obj, model, (nib0, 1), np.int32, "ib0", ext_unit_dict
+                )
+                # U1DINT does not multiply when ICNSTNT is 0 (utl7u1.f 2.8.1:1018)
+                # drop _array once upstream Util2d stops multiplying ints by 0
+                values = u1d._array if u1d.cnstnt == 0 else u1d.array
+                rec["ib0"] = [int(v) for v in np.ravel(values)]
+            for key, count in (("ib1", nib1), ("ibm1", nibm1)):
+                if count > 0:
+                    rec[key] = [
+                        MfUsgCln._node_line(f_obj, free, kper) for _ in range(count)
+                    ]
+            if rec:
+                spd[kper] = rec
+        return spd
+
+    @staticmethod
+    def _fixed_field(text):
+        """One I10 field as Fortran reads it: blanks are ignored (BLANK=NULL),
+        so a blank field is 0 and '1 0' is 10."""
+        return text.replace(" ", "") or "0"
+
+    @staticmethod
+    def _counters(line, free, kper):
+        """NIB0 NIB1 NIBM1: free format (missing words are 0) or (3I10)."""
+        line = line.rstrip("\r\n")
+        if free:
+            words = line.replace(",", " ").replace("\t", " ").split()[:3]
+            words += ["0"] * (3 - len(words))
+        else:
+            words = [MfUsgCln._fixed_field(line[i : i + 10]) for i in (0, 10, 20)]
+        try:
+            return [int(word) for word in words]
+        except ValueError:
+            raise ValueError(
+                f"MfUsgCln: the OPTIONS TRANSIENT counters of stress period "
+                f"{kper + 1} are not integers: {line!r}."
+            ) from None
+
+    @staticmethod
+    def _node_line(f_obj, free, kper):
+        """``node [HEAD h | AVHEAD]``; comment lines are skipped (URDCOM)."""
+        line = f_obj.readline()
+        while line.startswith("#"):
+            line = f_obj.readline()
+        if not line:
+            raise ValueError(
+                "MfUsgCln: the CLN file ends in the OPTIONS TRANSIENT node lines "
+                f"of stress period {kper + 1}."
+            )
+        line = line.rstrip("\r\n")
+        if free:
+            words = line.replace(",", " ").replace("\t", " ").split()
+            node, words = (words[0] if words else "0"), words[1:]
+        else:
+            node = MfUsgCln._fixed_field(line[:10])
+            words = line[10:].replace(",", " ").replace("\t", " ").split()
+        try:
+            node = int(node)
+            head = None
+            if words and words[0].upper() == "HEAD":
+                # a missing value is read as 0 (URWORD)
+                value = words[1] if len(words) > 1 else "0"
+                head = float(value.upper().replace("D", "E"))
+            elif words and words[0].upper() == "AVHEAD":
+                head = "AVHEAD"
+        except ValueError:
+            raise ValueError(
+                "MfUsgCln: OPTIONS TRANSIENT node line of stress period "
+                f"{kper + 1} is not 'node [HEAD h | AVHEAD]' with an integer "
+                f"node: {line!r}."
+            ) from None
+        return node, head
 
     @staticmethod
     def _ftype():
