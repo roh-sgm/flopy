@@ -20,6 +20,164 @@ upstream flopy. They live here while testing continues.
 
 ## What's added
 
+### Stage 5.REUSE — RCH, EVT and ETS reuse between stress periods
+
+- Audited against `GWF2RCH8U1RP` (`gwf2rch8u1.f`), `GWF2EVT8U1RP` (`gwf2evt8u1.f`),
+  `GWF2ETS8U1RP` (`gwf2ets8u1.f`) and the recharge and evapotranspiration terms of
+  the transport equation (`gwt2bndsu1.f`) of USG-T 2.8.1.
+- `MfUsgRch.load`, `MfUsgEvt.load` and `MfUsgEts.load` keep the reuse read from a
+  file: a period with a flag < 0 (INRECH in RCH; INSURF, INEVTR, INEXDP and INIEVT
+  in EVT; the flags of the same arrays in ETS, with INIETS and INSGDF) has no
+  data, so the file is written again with the same reuse. Before, the arrays
+  were kept as data of every period and a file that reused them was rewritten
+  with the arrays repeated; USG-T applies the RTS record and the EVT and ETS
+  transport terms only when the array is read, so the rewritten file was not
+  always the same model.
+- `MfUsgEvt` and `MfUsgEts` take `inievt` / `iniets` as `MfUsgRch` takes `inirch`:
+  < 0 reuses IEVT / IETS (both grids), >= 0 is the structured count written (on
+  DISU the count is the array size). Load keeps the values read (structured: every
+  period; DISU: the reuses).
+- With transport (`MfUsg._transport_header()`), a new model writes the indicator
+  array again in the periods without data, and a reuse or a structured count below
+  NROW*NCOL read from a file is kept with a warning (`gwt2bndsu1.f` :3177-3182,
+  :3220-3225); a structured count above NROW*NCOL raises `ValueError`. Without
+  transport a count above NROW*NCOL is written as read.
+- ETS on DISU keeps the NIETS shape of a period that reuses IETS (`gwf2ets8u1.f`
+  :250).
+- RCH on DISU with NRCHOP=2. USG-T sets RECH positions 1 to NIRCH on each read
+  and keeps the others. A period that reuses RECH with fewer IRCH nodes is
+  written, and USG-T applies by position the volumetric rate of the nodes of the
+  period in which RECH was read (`gwf2rch8u1.f` :390-397). With more IRCH nodes
+  than the last RECH read it is written when an earlier period read RECH for
+  those positions. When no period read them `write_file` raises `ValueError`
+  before the file is opened: USG-T allocates RECH without initial values (:151),
+  so the result is not defined by the program. This guard is a protection, not
+  support, and it is not backed by an engine run that shows a wrong result.
+- A loaded package has no entries in `transient_2ds` for the periods that reuse
+  an array (for example EVTR with keys 0 and 1 where there were 0, 1 and 2);
+  `rech[kper]`, `ievt[kper]` and `.array` give the same values as before.
+- Change from the limit stated in Stage 5.RCH-F41: a loaded file with RTS and a
+  period that reuses IRCH and RECH is now reproduced on rewrite
+  (`test_usgt_exe_rch_rts_rech_reuse_rewrite`).
+- Upstream difference: `ModflowRch.load` and `ModflowEvt.load` keep the arrays as
+  data of every period; they are not changed here. The upstream tests
+  `test_usg_rch_evt_models*` now rewrite period 2 as a reuse, as in their input
+  files.
+- Found in the shared FloPy code and not changed here: `Util2d.array` multiplies
+  an integer array by its factor also when the factor is 0, while USG-T does not
+  multiply an integer array by a 0 factor. An IRCH array read with `INTERNAL 0` is
+  loaded as zeros and written with factor 1; in the case run with a local USG-T
+  2.8.1 build (DISU, NRCHOP=2) the rewritten model had no recharge. The same
+  reading is used for IEVT and IETS.
+- Run with local USG-T 2.8.1 and 2.7.0 builds (`test_usgt_reuse.py`: FloPy file =
+  hand-written file, plus sensitivity): NRCHOP 1 to 3 with CONC and RTS, NEVTOP 1
+  to 3 and NETSOP 1 to 3 on DISU; NRCHOP 2, NEVTOP 2 and NETSOP 1 on one-layer
+  DIS; RECH reused on DISU with fewer IRCH nodes and with the positions of an
+  earlier read (flow, CONC and RTS).
+- Limits (load and write checked, no engine run): NRCHOP 3, NEVTOP 1 and 3 and
+  NETSOP 3 on structured grids; a count INIEVT / INIETS below NROW*NCOL kept with
+  the warning, and above NROW*NCOL without transport; the reuse of PXDP and PETM
+  (INSGDF < 0). The reuse with NRCHOP 1 on structured grids has no test. ETS with
+  NETSOP=2 on a structured grid is read and written only: the local USG-T 2.8.1
+  and 2.7.0 builds stop at the IETS layer check (`gwf2ets8u1.f` :357 uses an NLAY
+  that :192-193 does not take from the grid); this was not seen with the official
+  executables.
+
+### Stage 5.DPT-B2 — DPT SD_MASS_TR, SPTLRCTIM and immobile components with reactions
+
+- Audited against `gwt2dptu1.f` (GWT2DPTU1AR) and `dpt2aw_adsorb.f` of USG-T 2.8.1.
+- SD_MASS_TR. With the option the package has no DDTTR and reads DDTTRSD for each
+  mobile species, after the decay arrays and before CONCIM (:137-158, :301-308,
+  :590-600). `MfUsgDpt(sd_mass_tr=True, ddtrsd=...)` writes and loads it; `ddtrsd`
+  takes a list or a one-dimensional array, as `concim` does.
+- SPTLRCTIM. With CHAINDECAY and SPATIALREACT in the BCT package, DPT reads one
+  SPTLRCTIM array per parent at the start of each component, immobile components
+  included (:369-385). Both are checked against the current BCT package before
+  the file is opened.
+- Immobile components. USG-T 2.8.1 reads ADSORBIM, FLICHIM and the decay arrays
+  (ZODRWIM, ZODRSIM, FODRWIM, FODRSIM) for the immobile components too, in the same
+  species loop as for the mobile species (:364-634). The six per-species lists
+  now hold one entry per component, mobile species first, as in BCT, and are
+  built, checked, written and loaded in one loop over all components. Before,
+  immobile components with reactions raised `NotImplementedError`.
+- USG-T 2.7.0 does not know SD_MASS_TR and reads only CONCIM of an immobile
+  component; it reads such a file out of order. `write_file` warns
+  (`UserWarning`) when it writes SD_MASS_TR, SPTLRCTIM of immobile components or
+  per-species data of immobile components; their engine tests run with 2.8.1 only.
+- INPUTSAT: USG-T reads SIM before its array is allocated (`gwt2dptu1.f` :330
+  against :362); the local 2.8.1 and 2.7.0 builds stop when they read the file.
+  `write_file` writes it with a `UserWarning`. Not checked with the official
+  executables.
+- Guards (`NotImplementedError`, a protection, not support): IHEAT=1;
+  IZODIM/IFODIM 3 without adsorption; A-W_ADSORBIM with immobile components
+  (USG-T 2.8.1 reads their A-W data into arrays sized for the mobile species,
+  `dpt2aw_adsorb.f` :60, :278). Not supported: IZODIM/IFODIM 4.
+- Seen in the engine runs and not changed here: A-W_ADSORBIM in DPT without
+  A-W_ADSORB in BCT stops the local builds (the DPT routine uses the A-W arrays
+  of BCT, `dpt2aw_adsorb.f` :400-417) and FloPy does not warn; the SPTLRCTIM of
+  an immobile daughter changes the CON record of the immobile component and not
+  its CIM record (2.8.1).
+- Run with local USG-T builds (`test_usgt_dpt_b2.py`, DISU model; FloPy file =
+  hand-written file, plus sensitivity): SD_MASS_TR with mobile species, without
+  DPF, reactions or immobile components (2.8.1); SPTLRCTIM with a mobile parent
+  and daughter and one parent (2.8.1 and 2.7.0), with an immobile parent and a
+  mobile daughter and with a mobile parent and an immobile daughter (2.8.1);
+  immobile IADSORBIM, IZODIM and IFODIM 1, 2 and 3 (2.8.1). A hand-written file
+  with SD_MASS_TR, SPTLRCTIM for one and two parents and the adsorption and decay
+  arrays is loaded and checked array by array.
+- Limits: the values 2 and 3 of the immobile IADSORBIM, IZODIM and IFODIM have
+  the comparison with the hand-written file but no sensitivity test of their
+  own. Load and write only, without an engine run: SD_MASS_TR with DPF flow,
+  with immobile components, with reactions or with SPTLRCTIM, and SPTLRCTIM with
+  two parents.
+
+### Stage 5.CLN-T2 — CLN OPTIONS TRANSIENT records
+
+- Audited against `CLN1RP` (`cln2basu1.f` :742-978) of USG-T 2.8.1. It is called in
+  every stress period, the first one included (`mfusg.f` :203), and reads after the
+  CLN IBOUND, STRT and transport data.
+- `MfUsgCln(transient=True, transient_ibound=...)` writes, for each period, the
+  counters NIB0 NIB1 NIBM1, the inactive nodes as one `INTERNAL 1 (FREE) -1` list
+  and one line per node made active (NIB1) or prescribed head (NIBM1), with
+  `HEAD h`, `AVHEAD` or no keyword. The form is the one of `MfUsgTib`, with CLN
+  node numbers from 1 (`MfUsgTib` uses groundwater nodes from 0). Periods not
+  given, or `{}`, are written `0 0 0`.
+- `load` reads the records as USG-T does: the counters with a plain read (no
+  comment lines; in free format missing words are 0; in fixed format the I10
+  fields ignore blanks, as the local gfortran builds read them), the list with
+  CONSTANT, INTERNAL, OPEN/CLOSE, EXTERNAL or a fixed control record (ICNSTNT 0
+  does not multiply, as U1DINT), and the node lines after `#` comment lines; HEAD
+  without a value is 0 and other words after the node are ignored. A count <= 0
+  is none. An end of file before the last period raises `ValueError`.
+- Checks before the file is opened (`ValueError`): records without the option,
+  the option without records, periods outside the model, node numbers outside 1
+  to NCLNNDS, and a node made active or prescribed while inactive without HEAD or
+  AVHEAD. The last one follows the CLN IBOUND and the records; it is not applied
+  when the model has a TIB package, because `GWF2TIB1RP` can change the IBOUND of
+  CLN nodes (`glo2basu1.f` :3777-3779, :3821-3823). The CLN IBOUND it starts from
+  is the one USG-T reads: an IBOUND read with INTERNAL and a 0 ICNSTNT is not
+  multiplied (U1DINT, `utl7u1.f` :1018).
+- Change from upstream: a CLN file with OPTIONS TRANSIENT and no records now
+  raises `ValueError` on load.
+- Limits: AVHEAD on a node with no active neighbour is not checked (USG-T stops,
+  `cln2basu1.f` :862-871, :944-953); the HEAD or AVHEAD value of a node made active
+  (NIB1) is read by both engines but its effect was not seen in the test model; a
+  list read from EXTERNAL or OPEN/CLOSE is written inline (EXTERNAL and OPEN/CLOSE
+  tested in load and write only, as are a list factor other than 0 and 1, extra
+  words after the counters and a `#` outside column 1); quoted words in the node
+  lines are not read as URWORD reads them; a fixed control record of the inactive
+  node list with a negative LOCAT, which USG-T reads as a constant (`utl7u1.f`
+  :987-991) and `Util2d.load` fails on; a HEAD value with an exponent without a
+  letter (`1.0+1`), which USG-T reads with F30.0 (`utl7u1.f` :106) and `load`
+  rejects. A CLN IBOUND with a 0 factor read with OPEN/CLOSE, EXTERNAL or a fixed
+  control record has no test.
+- `Util2d.array` multiplies an integer array by a 0 factor (shared FloPy code);
+  the CLN reader and the check work around it and do not change `Util2d`.
+- Run with local USG-T 2.8.1 and 2.7.0 builds (`test_usgt_cln_transient.py`): the
+  FloPy file and a hand-written file in free and fixed format give the same
+  heads, a changed record changes the result, and a file whose CLN IBOUND is read
+  with `INTERNAL 0` runs the same after FloPy loads and rewrites it.
+
 ### Stage 5.BCT-B3 — BCT per-species data of immobile components and A-W_ADSORB
 
 - Audited against `SGWT2BCT1S`/`SGWT2BCT1G` (`glo2btnu1.f`) and `gwt2aw_adsorb.f` of
