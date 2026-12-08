@@ -2687,7 +2687,11 @@ class Util2d(DataInterface):
             print(f"WARNING: cnstnt is str for {self.name}")
             return self._array.astype(self.dtype)
         if isinstance(self.cnstnt, (int, np.int32)):
-            cnstnt = self.cnstnt
+            # a zero multiplier is not applied, as MODFLOW does
+            if self.cnstnt == 0:
+                cnstnt = 1
+            else:
+                cnstnt = self.cnstnt
         else:
             if self.cnstnt == 0.0:
                 cnstnt = 1.0

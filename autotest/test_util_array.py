@@ -495,3 +495,216 @@ def test_util2d_load_constant_float64_is_real(function_tmpdir):
     u2d = Util2d.load(rec, _model(function_tmpdir), (1, 3), np.float64, "h")
     assert u2d.dtype == np.float64
     np.testing.assert_array_equal(u2d.array, np.float64(np.float32(NOT_REAL)))
+
+
+# integer arrays: a zero multiplier (ICONST) is not applied, as in the
+# MODFLOW-2005 integer array reader (U2DINT); a nonzero multiplier is
+# applied
+
+INT_VALUES = [[3, -1, 7]]
+
+
+def _int_model(ws):
+    from flopy.modflow import Modflow
+
+    return Modflow(model_ws=str(ws))
+
+
+def _load_int_record(ws, form, cnstnt):
+    """Load a 1 x 3 integer array from a hand-written array record."""
+    from flopy.utils.mfreadnam import NamData
+
+    text = " ".join(str(v) for v in np.ravel(INT_VALUES)) + "\n"
+    rec_path = str(ws / "rec.txt")
+    handles = []
+    ext = None
+    if form == "internal":
+        lines = f"INTERNAL {cnstnt} (FREE) -1\n{text}"
+    elif form == "openclose":
+        (ws / "a.txt").write_text(text)
+        lines = f"OPEN/CLOSE a.txt {cnstnt} (FREE) -1\n"
+    elif form == "external":
+        (ws / "a.txt").write_text(text)
+        handles.append(open(str(ws / "a.txt")))
+        ext = {50: NamData("DATA", str(ws / "a.txt"), handles[-1], {})}
+        lines = f"EXTERNAL 50 {cnstnt} (FREE) -1\n"
+    elif form == "fixed":
+        # LOCAT is the unit of the file being read, so the data follow
+        lines = f"{11:10d}{cnstnt:10d}{'(FREE)':>20s}{-1:10d}\n{text}"
+    elif form == "binary":
+        data = np.array(INT_VALUES, dtype=np.int32).tobytes()
+        (ws / "a.bin").write_bytes(data)
+        handles.append(open(str(ws / "a.bin"), "rb"))
+        ext = {50: NamData("DATA(BINARY)", str(ws / "a.bin"), handles[-1], {})}
+        lines = f"EXTERNAL -50 {cnstnt} (BINARY) -1\n"
+    with open(rec_path, "w") as f:
+        f.write(lines)
+    handles.append(open(rec_path))
+    if form == "fixed":
+        ext = {11: NamData("DATA", rec_path, handles[-1], {})}
+    try:
+        return Util2d.load(
+            handles[-1], _int_model(ws), (1, 3), np.int32, "ia", ext_unit_dict=ext
+        )
+    finally:
+        for fh in handles:
+            fh.close()
+
+
+def _check_int_rewrite(ws, u2d):
+    """The rewritten INTERNAL record keeps the zero multiplier and the
+    values, and reads back to the same array."""
+    entry = u2d.get_file_entry(how="internal")
+    lines = entry.splitlines()
+    cr = Util2d.parse_control_record(lines[0], dtype=np.int32)
+    assert (cr["type"], cr["cnstnt"]) == ("internal", 0)
+    assert [int(v) for v in " ".join(lines[1:]).split()] == [3, -1, 7]
+    rec = StringIO(entry)
+    rec.name = "rewritten.txt"
+    u2d = Util2d.load(rec, _int_model(ws), (1, 3), np.int32, "ia")
+    assert u2d.cnstnt == 0
+    np.testing.assert_array_equal(u2d.array, INT_VALUES)
+
+
+@pytest.mark.parametrize("form", ["internal", "openclose", "external", "fixed"])
+def test_util2d_int_zero_multiplier_not_applied(function_tmpdir, form):
+    u2d = _load_int_record(function_tmpdir, form, 0)
+    assert u2d.cnstnt == 0
+    np.testing.assert_array_equal(u2d.array, INT_VALUES)
+    assert u2d.array.dtype == np.int32
+    _check_int_rewrite(function_tmpdir, u2d)
+
+
+def test_util2d_int_zero_multiplier_binary(function_tmpdir):
+    u2d = _load_int_record(function_tmpdir, "binary", 0)
+    assert u2d.cnstnt == 0
+    np.testing.assert_array_equal(u2d.array, INT_VALUES)
+    _check_int_rewrite(function_tmpdir, u2d)
+
+
+@pytest.mark.parametrize("cnstnt", [1, 2, -1])
+@pytest.mark.parametrize("form", ["internal", "fixed"])
+def test_util2d_int_multiplier(function_tmpdir, form, cnstnt):
+    u2d = _load_int_record(function_tmpdir, form, cnstnt)
+    np.testing.assert_array_equal(u2d.array, np.array(INT_VALUES) * cnstnt)
+
+
+def test_util2d_int_zero_multiplier_in_memory(function_tmpdir):
+    from flopy.utils.util_array import Transient2d
+
+    m = _int_model(function_tmpdir)
+    v = np.array(INT_VALUES, dtype=np.int32)
+
+    u2d = Util2d(m, (1, 3), np.int32, v, "ia", cnstnt=0)
+    np.testing.assert_array_equal(u2d.array, v)
+    assert u2d.sum() == v.sum()
+    np.testing.assert_array_equal(u2d.unique(), np.unique(v))
+    assert u2d[2] == 7
+    assert not u2d == Util2d(m, (1, 3), np.int32, [[1, 1, 1]], "ia", cnstnt=0)
+
+    u2d = Util2d(m, (1, 3), np.int32, v, "ia", cnstnt=1)
+    u2d.cnstnt = 0
+    np.testing.assert_array_equal(u2d.array, v)
+
+    u2d = Util2d(m, (1, 3), np.int32, 5, "ia", cnstnt=0)
+    np.testing.assert_array_equal(u2d.array, [[5, 5, 5]])
+
+    u2d = Util2d(m, (1, 3), np.int32, v, "ia", cnstnt=0)
+    u2d[0, 1] = 4
+    np.testing.assert_array_equal(u2d.array, [[3, 4, 7]])
+
+    u3d = Util3d(m, (2, 1, 3), np.int32, [v, 2 * v], "ia", cnstnt=0)
+    np.testing.assert_array_equal(u3d.array, [v, 2 * v])
+
+    t2d = Transient2d(m, (1, 3), np.int32, {0: v}, "ia", cnstnt=0)
+    np.testing.assert_array_equal(t2d[0].array, v)
+
+
+@pytest.mark.parametrize("cnstnt", [0.0, 1.0, 2.0])
+def test_util2d_real_multiplier_unchanged(function_tmpdir, cnstnt):
+    v = np.array([[3.5, -1.0, 7.25]], dtype=np.float32)
+    expected = v * (cnstnt if cnstnt != 0.0 else 1.0)
+    u2d = Util2d(_int_model(function_tmpdir), (1, 3), np.float32, v, "a", cnstnt=cnstnt)
+    np.testing.assert_array_equal(u2d.array, expected)
+    rec = StringIO(f"INTERNAL {cnstnt} (FREE) -1\n3.5 -1.0 7.25\n")
+    rec.name = "rec.txt"
+    u2d = Util2d.load(rec, _int_model(function_tmpdir), (1, 3), np.float32, "a")
+    np.testing.assert_array_equal(u2d.array, expected)
+
+
+@pytest.mark.parametrize("cnstnt", [0, 1])
+def test_util2d_bool_multiplier(function_tmpdir, cnstnt):
+    # bool arrays take the integer branch: their multiplier is a bool
+    v = [True, False, True]
+    u2d = Util2d(_int_model(function_tmpdir), (3,), bool, v, "b", cnstnt=cnstnt)
+    np.testing.assert_array_equal(u2d.array, v)
+
+
+def _int_factor_dis_model(ws):
+    from flopy.modflow import Modflow, ModflowDis
+
+    m = Modflow(model_ws=str(ws))
+    ModflowDis(m, nlay=2, nrow=1, ncol=3, nper=1, top=10.0, botm=[5.0, 0.0])
+    return m
+
+
+INT_FACTOR_FILES = {
+    "bas": (
+        "# hand-written BAS6 file\n"
+        "FREE\n"
+        "INTERNAL 0 (FREE) -1  IBOUND layer 1\n"
+        "1 -1 2\n"
+        "INTERNAL 0 (FREE) -1  IBOUND layer 2\n"
+        "1 1 0\n"
+        "-999.0  HNOFLO\n"
+        "CONSTANT 10.0  STRT layer 1\n"
+        "CONSTANT 10.0  STRT layer 2\n"
+    ),
+    "rch": (
+        "# hand-written RCH file\n"
+        "2 0  NRCHOP IRCHCB\n"
+        "1 1  INRECH INIRCH\n"
+        "CONSTANT 0.001  RECH\n"
+        "INTERNAL 0 (FREE) -1  IRCH\n"
+        "2 1 2\n"
+    ),
+    "evt": (
+        "# hand-written EVT file\n"
+        "2 0  NEVTOP IEVTCB\n"
+        "1 1 1 1  INSURF INEVTR INEXDP INIEVT\n"
+        "CONSTANT 10.0  SURF\n"
+        "CONSTANT 0.001  EVTR\n"
+        "CONSTANT 1.0  EXDP\n"
+        "INTERNAL 0 (FREE) -1  IEVT\n"
+        "2 1 2\n"
+    ),
+}
+
+
+@pytest.mark.parametrize("ftype", ["bas", "rch", "evt"])
+def test_modflow_int_zero_multiplier_load(function_tmpdir, ftype):
+    from flopy.modflow import ModflowBas, ModflowEvt, ModflowRch
+
+    cls = {"bas": ModflowBas, "rch": ModflowRch, "evt": ModflowEvt}[ftype]
+    # IRCH and IEVT are kept zero-based
+    expected = {
+        "bas": [[[1, -1, 2]], [[1, 1, 0]]],
+        "rch": [[1, 0, 1]],
+        "evt": [[1, 0, 1]],
+    }[ftype]
+    hand = function_tmpdir / f"hand.{ftype}"
+    hand.write_text(INT_FACTOR_FILES[ftype])
+    pak = cls.load(str(hand), _int_factor_dis_model(function_tmpdir))
+    attr = {"bas": "ibound", "rch": "irch", "evt": "ievt"}[ftype]
+    loaded = getattr(pak, attr)
+    loaded = loaded.array if ftype == "bas" else loaded[0].array
+    np.testing.assert_array_equal(loaded, expected)
+
+    out = function_tmpdir / "out"
+    m = _int_factor_dis_model(out)
+    pak = cls.load(str(hand), m)
+    pak.write_file()
+    reread = cls.load(str(out / pak.file_name[0]), _int_factor_dis_model(out))
+    loaded = getattr(reread, attr)
+    loaded = loaded.array if ftype == "bas" else loaded[0].array
+    np.testing.assert_array_equal(loaded, expected)
