@@ -180,6 +180,17 @@ def test_b2_sd_mass_tr_scalar_ddtrsd(function_tmpdir):
     assert len(dpt.ddtrsd) == 2 and _first(dpt.ddtrsd[1]) == D3
 
 
+def test_b2_sd_mass_tr_ndarray_ddtrsd(function_tmpdir):
+    # a one-dimensional ndarray is a sequence, as for concim
+    m = _model(function_tmpdir, "sdnp", SD2)
+    dpt = MfUsgDpt(
+        m, **BASE, concim=[C1, C2], sd_mass_tr=True, ddtrsd=np.array([D1, D2])
+    )
+    assert _written(dpt)[1] == [PHIF, PRS, D1, C1, D2, C2]
+    with pytest.raises(ValueError, match="ddtrsd"):
+        MfUsgDpt(m, **BASE, concim=[C1, C2], sd_mass_tr=True, ddtrsd=np.array([D1]))
+
+
 def test_b2_sd_mass_tr_dpf_sequence(function_tmpdir):
     # with DPF: no PHIF (263), DLIM with IDISPIM (292), no DDTTR (301)
     m = _model(function_tmpdir, "sdd", SD2, dpf=True)
@@ -701,6 +712,42 @@ def test_b2_sptlrctim_immobile_load_reload(function_tmpdir, bct, values, expecte
     assert got == expected
 
 
+# ------------------------------------------ load of a hand-written file
+# SD_MASS_TR, CHAINDECAY SPATIALREACT with NPARENT = 0, 1, 2 (the immobile
+# component 3 is daughter of species 1 and 2), IADSORBIM=IZODIM=IFODIM=3.
+# Each array has its own value, so each loaded array tells where it was read.
+
+ALL_BCT = _chain([0, 1, 2], [0, [1], [1, 2]], mcomp=2, **IM1)
+ALL_SPT = [0, [0.712], [0.713, 0.723]]
+
+
+def _all_values():
+    """Hand-written values in the order of GWT2DPTU1AR: no DDTTR (301); per
+    component SPTLRCTIM (369), ADSORBIM to FODRSIM (399-586), DDTTRSD for
+    mobile species (590), CONCIM (604)."""
+    sp = _species_kw(3)
+    vals = [PHIF, PRS, BULK]
+    for k in range(3):
+        vals += ALL_SPT[k] or []
+        vals += [sp[name][k] for name in SPECIES]
+        vals += [[D1, D2][k]] if k < 2 else []
+        vals += [[C1, C2, C3][k]]
+    return vals
+
+
+def test_b2_combined_load_hand_written(function_tmpdir):
+    d = _load_reload(
+        function_tmpdir, "all", ALL_BCT, "0 0 1 3 0 3 3 SD_MASS_TR", _all_values()
+    )
+    assert d.sd_mass_tr is True
+    assert [_first(u) for u in d.ddtrsd] == [D1, D2]
+    got = [[_first(u) for u in e] if e else 0 for e in d.sptlrctim]
+    assert got == ALL_SPT
+    for name, expected in _species_kw(3).items():
+        assert [_first(u) for u in getattr(d, name)] == expected, name
+    assert [_first(u) for u in d.concim] == [C1, C2, C3]
+
+
 # ---------------------------------------------------------------- engine
 
 
@@ -978,6 +1025,37 @@ def test_b2_engine_imm_sensitivity(function_tmpdir):
     assert np.array_equal(con_a[0], con_b[0])
     assert np.array_equal(cim_a[0], cim_b[0])
     assert np.all(cim_b[1] < cim_a[1] - 1.0e-3)
+
+
+def _imm_eng_only_imm_cim_changes(a, b):
+    """CIM records (a, b) of the immobile component, after checking that
+    both CON records and the mobile CIM record are unchanged."""
+    con_a, con_b = _last(a[0], 2), _last(b[0], 2)
+    cim_a, cim_b = _last(a[1], 2), _last(b[1], 2)
+    assert np.array_equal(con_a[0], con_b[0])
+    assert np.array_equal(con_a[1], con_b[1])
+    assert np.array_equal(cim_a[0], cim_b[0])
+    return cim_a[1], cim_b[1]
+
+
+@requires_usgt
+def test_b2_engine_imm_adsorbim_sensitivity(function_tmpdir):
+    # IADSORBIM=1: a larger ADSORBIM of the immobile component keeps more of
+    # it sorbed, out of the water phase that decays with FODRWIM
+    a = _imm_eng_flopy(function_tmpdir / "a", "ads1_fod1", [0.7, 0.03])
+    b = _imm_eng_flopy(function_tmpdir / "b", "ads1_fod1", [1.4, 0.03])
+    cim_a, cim_b = _imm_eng_only_imm_cim_changes(a, b)
+    assert np.all(cim_b > cim_a + 1.0e-3)
+
+
+@requires_usgt
+def test_b2_engine_imm_zodrwim_sensitivity(function_tmpdir):
+    # IZODIM=1: a larger zero-order decay rate of the immobile component in
+    # the water phase lowers its CIM
+    a = _imm_eng_flopy(function_tmpdir / "a", "ads1_zod1", [0.7, 0.02])
+    b = _imm_eng_flopy(function_tmpdir / "b", "ads1_zod1", [0.7, 0.06])
+    cim_a, cim_b = _imm_eng_only_imm_cim_changes(a, b)
+    assert np.all(cim_b < cim_a - 1.0e-3)
 
 
 # ------------------------------------------------------ engine, BCT + DPT

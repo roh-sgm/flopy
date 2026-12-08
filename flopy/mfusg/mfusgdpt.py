@@ -597,13 +597,14 @@ class MfUsgDpt(Package):
             return [value] * n
         if isinstance(value, np.ndarray) and value.ndim == 0:
             return [value.item()] * n
-        if isinstance(value, (list, tuple)):
-            if len(value) != n:
+        if isinstance(value, (list, tuple, np.ndarray)):
+            seq = list(value)
+            if len(seq) != n:
                 raise ValueError(
-                    f"MfUsgDpt: {name} has {len(value)} entries but needs one per "
+                    f"MfUsgDpt: {name} has {len(seq)} entries but needs one per "
                     f"{what} ({n})."
                 )
-            return list(value)
+            return seq
         raise ValueError(
             f"MfUsgDpt: {name} must be a number or a sequence of {n} values; got "
             f"{type(value).__name__}."
