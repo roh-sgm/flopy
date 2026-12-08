@@ -1369,10 +1369,9 @@ class MfUsgCln(Package):
                 f"outside 0 to {nper - 1} (nper={nper})."
             )
         # IBOUND of the CLN nodes as CLN1RP changes it; TIB can change it too
-        # (GWF2TIB1RP, glo2basu1.f 2.8.1:3777-3778, 3821-3823); U1DINT does
-        # not multiply when ICNSTNT is 0 (utl7u1.f 2.8.1:1018)
-        u1d = self.ibound
-        ibound = np.ravel(u1d._array if u1d.cnstnt == 0 else u1d.array).copy()
+        # (GWF2TIB1RP, glo2basu1.f 2.8.1:3777-3778, 3821-3823); Util2d.array
+        # leaves out a 0 multiplier, as U1DINT does (utl7u1.f 2.8.1:1018)
+        ibound = np.ravel(self.ibound.array).copy()
         check_state = self.parent.get_package("TIB") is None
         for kper in range(nper):
             rec = spd.get(kper, {})
@@ -1440,9 +1439,9 @@ class MfUsgCln(Package):
                 u1d = Util2d.load(
                     f_obj, model, (nib0, 1), np.int32, "ib0", ext_unit_dict
                 )
-                # U1DINT does not multiply when ICNSTNT is 0 (utl7u1.f 2.8.1:1018)
-                # drop _array once upstream Util2d stops multiplying ints by 0
-                values = u1d._array if u1d.cnstnt == 0 else u1d.array
+                # Util2d.array leaves out a 0 multiplier, as U1DINT does
+                # (utl7u1.f 2.8.1:1018)
+                values = u1d.array
                 rec["ib0"] = [int(v) for v in np.ravel(values)]
             for key, count in (("ib1", nib1), ("ibm1", nibm1)):
                 if count > 0:
