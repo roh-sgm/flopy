@@ -96,6 +96,22 @@ class MfUsgDpt(Package):
         initial concentration in the immobile domain of each component:
         the mcomp mobile components, then the imcomp immobile components
         (USG-T order). A scalar is used for every component.
+    sd_mass_tr : bool, (default is False)
+        SD_MASS_TR option (species-dependent mass transfer rate): ddtr
+        (DDTTR) is then not written and ddtrsd (DDTTRSD) is written for each
+        mobile species, after its decay arrays (gwt2dptu1.f 2.8.1:153-154,
+        301-308, 590-600).
+    ddtrsd : float or sequence of mcomp values, (default is 0.5)
+        mass transfer coefficient of each mobile species with sd_mass_tr
+        (not read for immobile components). A scalar is used for every
+        species; each value is a float or array as for ddtr.
+    sptlrctim : sequence of mcomp + imcomp entries, (default is None)
+        with BCT CHAINDECAY and SPATIALREACT, the generation factor of each
+        component from each of its parents in the immobile domain
+        (gwt2dptu1.f 2.8.1:369-385): entry i holds nparent[i] values of the
+        BCT package (a float or array each, as for prsityim); the entry of a
+        component without parents is not used. Required when a component
+        has parents; not used without SPATIALREACT.
     extension : string,  (default is 'dpt').
     unitnumber : int, default is 158.
         File unit number.
@@ -125,11 +141,23 @@ class MfUsgDpt(Package):
     packages, for example after the DPF package was removed.
 
     Not supported yet (``NotImplementedError``, before any array is written
-    or read): heat transport (IHEAT=1), the SD_MASS_TR option, immobile
-    components (imcomp > 0) with adsorption, decay or A-W_ADSORBIM, the
-    SPATIALREACT arrays of BCT CHAINDECAY, and IZODIM/IFODIM 3 without
+    or read): heat transport (IHEAT=1), immobile components (imcomp > 0)
+    with adsorption, decay or A-W_ADSORBIM, and IZODIM/IFODIM 3 without
     adsorption or 4. These are limits of this class, not invalid USG-T
     input.
+
+    The SPTLRCTIM arrays are written and read when the BCT package has
+    CHAINDECAY and SPATIALREACT, for every component with parents (BCT
+    ``nparent``), before its other species data. ``write_file`` checks them
+    against the current BCT package (ValueError if it changed).
+
+    ``write_file`` warns (UserWarning) when it writes the SD_MASS_TR option,
+    which USG-T 2.7.0 does not read (it reads the file out of order without
+    an error), SPTLRCTIM arrays of an immobile component (USG-T 2.7.0 reads
+    only CONCIM for immobile components), or the INPUTSAT option: USG-T
+    reads SIM into an array that is not allocated yet (gwt2dptu1.f
+    2.8.1:330 against 362) and the local builds of 2.8.1 and 2.7.0 stop
+    while reading the file.
 
     ``write_file`` builds the whole file text before opening the file, so a
     rejected package leaves an existing file or a given handle untouched.
@@ -188,6 +216,9 @@ class MfUsgDpt(Package):
         unitnumber=None,
         filenames=None,
         add_package=True,
+        sd_mass_tr=False,
+        ddtrsd=0.5,
+        sptlrctim=None,
     ):
         """Constructs the MfUsgdpt object."""
         msg = (
@@ -221,6 +252,7 @@ class MfUsgDpt(Package):
         self.mobilesat = mobilesat
         self.inputsat = inputsat
         self.aw_adsorbim = bool(aw_adsorbim)
+        self.sd_mass_tr = bool(sd_mass_tr)
 
         # component counts of the model (BCT), checked again by write_file
         mcomp, iheat, imcomp = self._built_counts = self._context_counts(model)
@@ -242,6 +274,11 @@ class MfUsgDpt(Package):
                 stacklevel=2,
             )
         concim = self._normalize_concim(concim, mcomp + imcomp)
+        if self.sd_mass_tr:
+            ddtrsd = self._normalize_list(ddtrsd, mcomp, "ddtrsd", "mobile species")
+        nparent = self._sptlrctim_nparent(model)
+        if nparent is not None:
+            sptlrctim = self._normalize_sptlrctim(sptlrctim, nparent)
 
         nrow, ncol, nlay, nper = self.parent.nrow_ncol_nlay_nper
 
@@ -264,6 +301,25 @@ class MfUsgDpt(Package):
         self.dlim = Util3d(model, (nlay, nrow, ncol), np.float32, dlim, name="dlim")
 
         self.ddtr = Util3d(model, (nlay, nrow, ncol), np.float32, ddtr, name="ddtr")
+
+        # DDTTRSD of each mobile species (SD_MASS_TR)
+        if self.sd_mass_tr:
+            self.ddtrsd = [
+                Util3d(model, (nlay, nrow, ncol), np.float32, value, name="ddtrsd")
+                for value in ddtrsd
+            ]
+
+        # SPTLRCTIM of each component: one array per parent (BCT NPARENT)
+        if nparent is not None:
+            self.sptlrctim = [
+                [
+                    Util3d(model, (nlay, nrow, ncol), np.float32, v, name="sptlrctim")
+                    for v in sptlrctim[icomp]
+                ]
+                if npar > 0
+                else 0
+                for icomp, npar in enumerate(nparent)
+            ]
 
         if self.inputsat:
             self.sim = Util3d(model, (nlay, nrow, ncol), np.float32, sim, name="sim")
@@ -468,16 +524,6 @@ class MfUsgDpt(Package):
                 "these arrays for immobile components too (gwt2dptu1.f 388-391) "
                 "and USG-T 2.7.0 does not."
             )
-        bct = model.get_package("BCT")
-        if (
-            bct is not None
-            and getattr(bct, "chaindecay", None)
-            and getattr(bct, "spatialreact", None)
-        ):
-            raise NotImplementedError(
-                "MfUsgDpt: the SPTLRCTIM arrays read with BCT CHAINDECAY and "
-                "SPATIALREACT (gwt2dptu1.f 369-385) are not supported yet."
-            )
         for flag, value, kind in (
             ("IZODIM", izodim, "ZODRAWIM"),
             ("IFODIM", ifodim, "FODRAWIM"),
@@ -498,6 +544,72 @@ class MfUsgDpt(Package):
                 )
 
     @staticmethod
+    def _sptlrctim_nparent(model):
+        """NPARENT of each component (mcomp + imcomp values) when the BCT
+        package has CHAINDECAY and SPATIALREACT, so that USG-T reads SPTLRCTIM
+        (gwt2dptu1.f 2.8.1:175-177, 369-385); None otherwise."""
+        bct = model.get_package("BCT")
+        if not (
+            bct is not None
+            and getattr(bct, "chaindecay", None)
+            and getattr(bct, "spatialreact", None)
+        ):
+            return None
+        nparent = getattr(bct, "nparent", None)
+        if nparent is None:
+            raise ValueError(
+                "MfUsgDpt: the BCT package has CHAINDECAY and SPATIALREACT but "
+                "no nparent; the sptlrctim arrays cannot be sized."
+            )
+        return [int(n) for n in nparent]
+
+    @staticmethod
+    def _normalize_list(value, n, name, what):
+        """Values for n entries: a scalar is used for every entry; a sequence
+        needs n entries."""
+        if isinstance(value, (int, float, np.integer, np.floating)) and not (
+            isinstance(value, bool)
+        ):
+            return [value] * n
+        if isinstance(value, np.ndarray) and value.ndim == 0:
+            return [value.item()] * n
+        if isinstance(value, (list, tuple)):
+            if len(value) != n:
+                raise ValueError(
+                    f"MfUsgDpt: {name} has {len(value)} entries but needs one per "
+                    f"{what} ({n})."
+                )
+            return list(value)
+        raise ValueError(
+            f"MfUsgDpt: {name} must be a number or a sequence of {n} values; got "
+            f"{type(value).__name__}."
+        )
+
+    @staticmethod
+    def _normalize_sptlrctim(value, nparent):
+        """SPTLRCTIM values: one entry per component, with nparent[i] values
+        for a component with parents. With no parent at all nothing is read,
+        so None is accepted."""
+        if value is None and not any(nparent):
+            return [0] * len(nparent)
+        if not isinstance(value, (list, tuple)) or len(value) != len(nparent):
+            raise ValueError(
+                "MfUsgDpt: sptlrctim needs one entry per component "
+                f"(mcomp + imcomp = {len(nparent)}) with BCT CHAINDECAY and "
+                f"SPATIALREACT (nparent={nparent}); got {value!r}."
+            )
+        for icomp, npar in enumerate(nparent):
+            entry = value[icomp]
+            if npar > 0 and (
+                not isinstance(entry, (list, tuple)) or len(entry) != npar
+            ):
+                raise ValueError(
+                    f"MfUsgDpt: sptlrctim of component {icomp + 1} needs a list "
+                    f"of nparent={npar} values (one per parent)."
+                )
+        return list(value)
+
+    @staticmethod
     def _check_imsat(mobilesat, inputsat):
         """MOBILESAT and INPUTSAT both set IMSAT; only one may be built."""
         if mobilesat and inputsat:
@@ -510,7 +622,8 @@ class MfUsgDpt(Package):
     def _check_write_arrays(self, mcomp, imcomp, idpf):
         """Check the current A-W_ADSORBIM indices and that every array read
         for the current flags and counts is present; return the canonical
-        (IAREA_FNIM, IKAWI_FNIM), or None without A-W_ADSORBIM."""
+        (IAREA_FNIM, IKAWI_FNIM), or None without A-W_ADSORBIM, and the
+        NPARENT read for SPTLRCTIM, or None."""
         aw = None
         if self.aw_adsorbim:
             aw = (
@@ -533,7 +646,10 @@ class MfUsgDpt(Package):
             need.append(("bulkdim", None))
         if idpf and self.idispim:
             need.append(("dlim", None))
-        need.append(("ddtr", None))
+        if self.sd_mass_tr:
+            need.append(("ddtrsd", mcomp))
+        else:
+            need.append(("ddtr", None))
         if self.inputsat:
             need.append(("sim", None))
         if aw is not None:
@@ -579,7 +695,27 @@ class MfUsgDpt(Package):
                 f"component counts, got {got}; build the DPT package with "
                 "these flags (or assign the arrays) before writing."
             )
-        return aw
+        # SPTLRCTIM, as the current BCT package makes USG-T read it
+        nparent = self._sptlrctim_nparent(self.parent)
+        if nparent is not None:
+            value = getattr(self, "sptlrctim", None)
+            ok = isinstance(value, list) and len(value) == len(nparent)
+            for icomp, npar in enumerate(nparent if ok else []):
+                entry = value[icomp]
+                if npar > 0 and not (
+                    isinstance(entry, list)
+                    and len(entry) == npar
+                    and all(isinstance(v, Util3d) for v in entry)
+                ):
+                    ok = False
+            if not ok:
+                raise ValueError(
+                    "MfUsgDpt: sptlrctim must hold, for each of the "
+                    f"{len(nparent)} components, a list of nparent Util3d arrays "
+                    f"(BCT CHAINDECAY and SPATIALREACT, nparent={nparent}); build "
+                    "the DPT package again with the current BCT package."
+                )
+        return aw, nparent
 
     @staticmethod
     def _normalize_concim(value, ncomp):
@@ -742,7 +878,8 @@ class MfUsgDpt(Package):
         return int(has_dpf)
 
     def _file_text(self):
-        """Validate and build the whole DPT file text (nothing is opened)."""
+        """Validate and build the whole DPT file text (nothing is opened);
+        return the text and the warnings to emit when it is written."""
         counts = self._context_counts(self.parent)
         if counts != self._built_counts:
             raise ValueError(
@@ -764,7 +901,8 @@ class MfUsgDpt(Package):
         )
         self._check_imsat(self.mobilesat, self.inputsat)
         idpf = self._write_idpf()
-        aw = self._check_write_arrays(mcomp, imcomp, idpf)
+        aw, nparent = self._check_write_arrays(mcomp, imcomp, idpf)
+        notes = []
 
         # Item 1: IDPTCB IDPTCON IC_BNDIM_FLG IADSORBIM IDISPIM IZODIM IFODIM,
         # 10 columns each (fixed format reads options from column 71)
@@ -780,6 +918,20 @@ class MfUsgDpt(Package):
                 line += " MOBILESAT"
             if self.inputsat:
                 line += " INPUTSAT"
+                notes.append(
+                    "MfUsgDpt: INPUTSAT: USG-T reads SIM into an array that is not "
+                    "allocated yet (gwt2dptu1.f 2.8.1:330 against 362); the local "
+                    "builds of USG-T 2.8.1 and 2.7.0 stop with a segmentation fault "
+                    "while reading this file"
+                )
+        # SD_MASS_TR: read in the second option loop (153-154)
+        if self.sd_mass_tr:
+            line += " SD_MASS_TR"
+            notes.append(
+                "MfUsgDpt: SD_MASS_TR is USG-T 2.8.1 input: USG-T 2.7.0 does not "
+                "read the option and reads DDTTRSD as DDTTR and CONCIM, out of "
+                "order and without an error"
+            )
         if aw is not None:
             line += f" A-W_ADSORBIM {aw[0]} {aw[1]}"
         entries = [line + "\n"]
@@ -798,8 +950,9 @@ class MfUsgDpt(Package):
         # DLIM: IF(IDPF.NE.0.AND.IDISPIM.NE.0)
         if idpf and self.idispim:
             entries.append(self.dlim.get_file_entry())
-        # DDTTR
-        entries.append(self.ddtr.get_file_entry())
+        # DDTTR: IF(ISD_MASS_TR.EQ.0) (301)
+        if not self.sd_mass_tr:
+            entries.append(self.ddtr.get_file_entry())
         # SIM: IDPF=0 and INPUTSAT
         if self.inputsat:
             entries.append(self.sim.get_file_entry())
@@ -814,9 +967,13 @@ class MfUsgDpt(Package):
                 entries.append(self.awarea_x1im.get_file_entry())
                 entries.append(self.awarea_x0im.get_file_entry())
 
-        # mobile components: ADSORBIM, FLICHIM, ZODRWIM, ZODRSIM, FODRWIM,
-        # FODRSIM, CONCIM
+        # mobile components: SPTLRCTIM, ADSORBIM, FLICHIM, ZODRWIM, ZODRSIM,
+        # FODRWIM, FODRSIM, DDTTRSD, CONCIM
         for icomp in range(mcomp):
+            # SPTLRCTIM: one array per parent (369-385)
+            if nparent is not None and nparent[icomp] > 0:
+                for arr in self.sptlrctim[icomp]:
+                    entries.append(arr.get_file_entry())
             # A-W_ADSORBIM RP2: Langmuir A/B per species, before ADSORBIM.
             if aw is not None:
                 entries.append(self.alangawim[icomp].get_file_entry())
@@ -833,12 +990,25 @@ class MfUsgDpt(Package):
                 entries.append(self.fodrwim[icomp].get_file_entry())
             if self.iadsorbim and (self.ifodim == 2 or self.ifodim == 3):
                 entries.append(self.fodrsim[icomp].get_file_entry())
+            # DDTTRSD: IF(ISD_MASS_TR.EQ.1.AND.ICOMP.LE.MCOMPT) (590-600)
+            if self.sd_mass_tr:
+                entries.append(self.ddtrsd[icomp].get_file_entry())
             entries.append(self.concim[icomp].get_file_entry())
 
-        # immobile components: CONCIM only (no reactions, checked when built)
+        # immobile components: SPTLRCTIM and CONCIM (no reactions, checked
+        # when built)
         for icomp in range(mcomp, mcomp + imcomp):
+            if nparent is not None and nparent[icomp] > 0:
+                for arr in self.sptlrctim[icomp]:
+                    entries.append(arr.get_file_entry())
             entries.append(self.concim[icomp].get_file_entry())
-        return "".join(entries)
+        if nparent is not None and any(nparent[mcomp:]):
+            notes.append(
+                "MfUsgDpt: SPTLRCTIM of immobile components is USG-T 2.8.1 "
+                "input: USG-T 2.7.0 reads only CONCIM for an immobile component, "
+                "so it reads this file out of order and without an error"
+            )
+        return "".join(entries), notes
 
     def write_file(self, f=None):
         """
@@ -856,7 +1026,9 @@ class MfUsgDpt(Package):
         a ``ValueError`` or ``NotImplementedError`` leaves an existing file
         (or ``f``) untouched.
         """
-        text = self._file_text()
+        text, notes = self._file_text()
+        for note in notes:
+            warnings.warn(note, UserWarning, stacklevel=2)
         if f is None:
             with open(self.fn_path, "w") as f_obj:
                 f_obj.write(text)
@@ -962,12 +1134,8 @@ class MfUsgDpt(Package):
                 kwargs["mobilesat"] = int(imsat[-1] == "MOBILESAT")
                 kwargs["inputsat"] = int(imsat[-1] == "INPUTSAT")
 
-        if "SD_MASS_TR" in t:
-            raise NotImplementedError(
-                "MfUsgDpt.load: the SD_MASS_TR option (species-dependent mass "
-                "transfer rates DDTTRSD, gwt2dptu1.f 2.8.1:153-154, 590-600) is "
-                "not supported yet."
-            )
+        # SD_MASS_TR: second option loop, with or without DPF (153-154)
+        kwargs["sd_mass_tr"] = "SD_MASS_TR" in t
 
         # Immobile-domain air-water interface adsorption (A-W_ADSORBIM): the
         # keyword is followed by IAREA_FNIM and IKAWI_FNIM on the option line
@@ -1009,6 +1177,7 @@ class MfUsgDpt(Package):
             kwargs["ifodim"],
             kwargs["aw_adsorbim"],
         )
+        nparent = cls._sptlrctim_nparent(model)
 
         def read(name, dtype=np.float32):
             return cls._load_prop_arrays(f_obj, model, nlay, dtype, name, ext_unit_dict)
@@ -1026,7 +1195,9 @@ class MfUsgDpt(Package):
         # DLIM: IF(IDPF.NE.0.AND.IDISPIM.NE.0)
         if idpf and kwargs["idispim"]:
             kwargs["dlim"] = read("dlim")
-        kwargs["ddtr"] = read("ddtr")
+        # DDTTR: IF(ISD_MASS_TR.EQ.0) (301)
+        if not kwargs["sd_mass_tr"]:
+            kwargs["ddtr"] = read("ddtr")
         # SIM: IF(IDPF.EQ.0) and IMSAT=3
         if kwargs["inputsat"]:
             kwargs["sim"] = read("sim")
@@ -1045,9 +1216,18 @@ class MfUsgDpt(Package):
         species = {name: [0] * mcomp for name in names}
         alangawim = [0] * mcomp
         blangawim = [0] * mcomp
+        ddtrsd = [0] * mcomp
+        sptlrctim = [0] * (mcomp + imcomp)
         concim = []
         ads, izod, ifod = kwargs["iadsorbim"], kwargs["izodim"], kwargs["ifodim"]
+
+        def read_sptlrctim(icomp):
+            # SPTLRCTIM: one array per parent (369-385)
+            if nparent is not None and nparent[icomp] > 0:
+                sptlrctim[icomp] = [read("sptlrctim") for _ in range(nparent[icomp])]
+
         for icomp in range(mcomp):
+            read_sptlrctim(icomp)
             # A-W_ADSORBIM RP2: Langmuir A/B per species, before ADSORBIM.
             if kwargs["aw_adsorbim"]:
                 alangawim[icomp] = read("alangawim")
@@ -1064,13 +1244,21 @@ class MfUsgDpt(Package):
                 species["fodrwim"][icomp] = read("fodrwim")
             if ads and (ifod == 2 or ifod == 3):
                 species["fodrsim"][icomp] = read("fodrsim")
+            # DDTTRSD: IF(ISD_MASS_TR.EQ.1.AND.ICOMP.LE.MCOMPT) (590-600)
+            if kwargs["sd_mass_tr"]:
+                ddtrsd[icomp] = read("ddtrsd")
             concim.append(read("concim"))
-        # immobile components: CONCIM only (reactions rejected above)
-        for _ in range(imcomp):
+        # immobile components: SPTLRCTIM and CONCIM (reactions rejected above)
+        for icomp in range(mcomp, mcomp + imcomp):
+            read_sptlrctim(icomp)
             concim.append(read("concim"))
 
         kwargs.update(species)
         kwargs["concim"] = concim
+        if kwargs["sd_mass_tr"]:
+            kwargs["ddtrsd"] = ddtrsd
+        if nparent is not None:
+            kwargs["sptlrctim"] = sptlrctim
         if kwargs["aw_adsorbim"]:
             kwargs["alangawim"] = alangawim
             kwargs["blangawim"] = blangawim

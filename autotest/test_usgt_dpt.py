@@ -258,7 +258,7 @@ def test_dpt_load_handle_not_closed_cursor_after_data(function_tmpdir):
 
 def test_dpt_load_file_closed_after_error(function_tmpdir, monkeypatch):
     m = _model(function_tmpdir, "lfe", bct={})
-    f = _hand(function_tmpdir, "lfe", "0 0 1 0 0 0 0 SD_MASS_TR", [PHIF])
+    f = _hand(function_tmpdir, "lfe", "0 0 1 0 0 4 0", [PHIF])
     opened = []
     real_open = builtins.open
 
@@ -268,7 +268,7 @@ def test_dpt_load_file_closed_after_error(function_tmpdir, monkeypatch):
         return fh
 
     monkeypatch.setattr(builtins, "open", spy)
-    with pytest.raises(NotImplementedError, match="SD_MASS_TR"):
+    with pytest.raises(NotImplementedError, match="IZODIM=4"):
         MfUsgDpt.load(str(f), m)
     monkeypatch.undo()
     assert opened and all(fh.closed for fh in opened)
@@ -586,34 +586,6 @@ def test_dpt_htcondsim_default_no_warning(function_tmpdir):
         MfUsgDpt(m, **BASE)
 
 
-# ---------------------------------------------------------------- SD_MASS_TR, chain
-
-
-@pytest.mark.parametrize("opt", ["SD_MASS_TR", "sd_mass_tr"], ids=["upper", "lower"])
-def test_dpt_sd_mass_tr_load_rejected_after_header(function_tmpdir, opt):
-    # 153-154 (DDTTR omitted, DDTTRSD per mobile species 590-600)
-    m = _model(function_tmpdir, "sd", bct={})
-    head = f"0 0 1 0 0 0 0 {opt}\n"
-    buf = io.StringIO(head + f"CONSTANT {PHIF}\n")
-    with pytest.raises(NotImplementedError, match="SD_MASS_TR"):
-        MfUsgDpt.load(buf, m)
-    assert not buf.closed and buf.tell() == len(head)
-
-
-def test_dpt_chain_spatialreact_not_supported(function_tmpdir):
-    # 175-177, 369-385: SPTLRCTIM read when ICHAIN!=0 and ISPRCT!=0
-    bct = {
-        "chaindecay": True,
-        "spatialreact": True,
-        "nparent": [0],
-        "jparent": [0],
-        "stotio": [0],
-    }
-    m = _model(function_tmpdir, "ch", bct=bct)
-    with pytest.raises(NotImplementedError, match="SPTLRCTIM"):
-        MfUsgDpt(m, **BASE)
-
-
 # ---------------------------------------------------------------- decay options 3/4
 
 
@@ -743,7 +715,7 @@ def test_dpt_write_rechecks_bct_chain_spatialreact(function_tmpdir, how):
         bct.chaindecay = 1
         bct.spatialreact = 1
     assert m._transport_context() == ("bct", (1, 0, 0))
-    _assert_rejected_untouched(dpt, NotImplementedError, "SPTLRCTIM")
+    _assert_rejected_untouched(dpt, ValueError, "sptlrctim")
 
 
 @pytest.mark.parametrize(
