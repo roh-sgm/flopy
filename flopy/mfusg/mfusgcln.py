@@ -207,7 +207,11 @@ class MfUsgCln(Package):
     ends before the record of a period and for a counter or node that is
     not an integer. The inactive
     node list is always written inline (INTERNAL); one read from EXTERNAL or
-    OPEN/CLOSE is written inline too.
+    OPEN/CLOSE is written inline too. Not read as USG-T reads them: a fixed
+    control record of the inactive node list with a negative LOCAT, which
+    USG-T reads as a constant (utl7u1.f :987-991) and ``Util2d.load`` fails
+    on, and a HEAD value with an exponent without a letter, such as 1.0+1,
+    which USG-T reads with F30.0 (utl7u1.f :106) and ``load`` rejects.
 
     Examples
     --------
@@ -1365,8 +1369,10 @@ class MfUsgCln(Package):
                 f"outside 0 to {nper - 1} (nper={nper})."
             )
         # IBOUND of the CLN nodes as CLN1RP changes it; TIB can change it too
-        # (GWF2TIB1RP, glo2basu1.f 2.8.1:3777-3778, 3821-3823)
-        ibound = np.ravel(self.ibound.array).copy()
+        # (GWF2TIB1RP, glo2basu1.f 2.8.1:3777-3778, 3821-3823); U1DINT does
+        # not multiply when ICNSTNT is 0 (utl7u1.f 2.8.1:1018)
+        u1d = self.ibound
+        ibound = np.ravel(u1d._array if u1d.cnstnt == 0 else u1d.array).copy()
         check_state = self.parent.get_package("TIB") is None
         for kper in range(nper):
             rec = spd.get(kper, {})

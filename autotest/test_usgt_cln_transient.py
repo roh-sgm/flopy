@@ -419,6 +419,38 @@ def test_cln_transient_tib_skips_state_check(function_tmpdir):
         cln2.write_file()
 
 
+# CLN IBOUND read with INTERNAL ICNSTNT=0: U1DINT does not multiply
+# (utl7u1.f 2.8.1:1018-1020; CLN IBOUND, cln2basu1.f :688), all nodes active;
+# node 2 made active with no keyword in period 1, then the E1 records
+IB_F0 = "INTERNAL 0 (FREE) -1\n1 1 1\n"
+IB_F0_RECORDS = "0 1 0\n2\n" + E1_HAND_FREE[len("0 0 0\n") :]
+
+
+def _ibound_f0_text(ws, hd=False):
+    flow = _flow_text(ws, hd=hd)
+    ib = [ln for ln in flow.splitlines(keepends=True) if "#ibound" in ln]
+    assert len(ib) == 1
+    return flow.replace(ib[0], IB_F0) + IB_F0_RECORDS
+
+
+def test_cln_transient_ibound_factor0_load_rewrite(function_tmpdir):
+    """A CLN IBOUND read with INTERNAL and factor 0 is the values as read:
+    the inactive-node check passes and the IBOUND is rewritten with factor 0
+    and the same values, which USG-T reads the same."""
+    path = function_tmpdir / "hand.cln"
+    path.write_text(_ibound_f0_text(function_tmpdir))
+    cln = _load(path)
+    expected = {0: {"ib1": [(2, None)]}, **_norm(E1)}
+    assert cln.transient_ibound == expected
+    lines = _write(cln).splitlines()
+    i = [n for n, ln in enumerate(lines) if "#ibound" in ln]
+    assert len(i) == 1
+    assert lines[i[0]].split()[:4] == ["INTERNAL", "0", "(FREE)", "-1"]
+    assert [ln.strip() for ln in lines[i[0] + 1 : i[0] + 4]] == ["1", "1", "1"]
+    again = _load(cln.fn_path, ws=function_tmpdir / "again")
+    assert again.transient_ibound == expected
+
+
 CONSTRUCT_ERRORS = {
     "not_a_dict": ([{"ib0": [1]}], "dict"),
     "period_not_dict": ({0: [1]}, "dict"),
@@ -450,6 +482,12 @@ LOAD_ERRORS = {
     "not_integer": (True, "0 0 x\n" + "0 0 0\n" * 5, "integer"),
     "comment_as_counters": (True, "# comment\n" + "0 0 0\n" * 6, "integer"),
     "eof_in_node_lines": (True, "0 0 0\n" * 5 + "0 2 0\n1 HEAD 1.0\n", "6"),
+    # URDCOM skips a line only with '#' in column 1 (utl7u1.f 2.8.1:338)
+    "comment_not_in_column_1": (
+        True,
+        "0 1 0\n  # not a comment\n2 HEAD 7.5\n" + "0 0 0\n" * 5,
+        "integer",
+    ),
     # fixed format: '2 HEAD 7.0' is not an I10 node field
     "fixed_free_node_line": (
         False,
@@ -510,6 +548,27 @@ def test_cln_transient_head_without_value(function_tmpdir):
     records = "0 1 0\n1 HEAD\n" + "0 0 0\n" * 5
     path.write_text(_flow_text(function_tmpdir) + records)
     assert _load(path).transient_ibound == {0: {"ib1": [(1, 0.0)]}}
+
+
+@pytest.mark.parametrize(
+    "control, value", [("INTERNAL 2", "1"), ("INTERNAL -1", "-2")], ids=["2", "-1"]
+)
+def test_cln_transient_nib0_factor(function_tmpdir, control, value):
+    """U1DINT multiplies the inactive node list by a factor other than 0
+    (utl7u1.f 2.8.1:1018-1020): node 2 in both cases."""
+    path = function_tmpdir / "hand.cln"
+    records = f"1 0 0\n{control} (FREE) -1\n{value}\n" + "0 0 0\n" * 5
+    path.write_text(_flow_text(function_tmpdir) + records)
+    assert _load(path).transient_ibound == {0: {"ib0": [2]}}
+
+
+def test_cln_transient_counters_extra_words(function_tmpdir):
+    """Free format: words after the three counters are not read (URWORD
+    reads three words)."""
+    path = function_tmpdir / "hand.cln"
+    records = "0 1 0 these words are not read\n2 HEAD 7.5\n" + "0 0 0\n" * 5
+    path.write_text(_flow_text(function_tmpdir) + records)
+    assert _load(path).transient_ibound == {0: {"ib1": [(2, 7.5)]}}
 
 
 def test_cln_transient_open_close_written_inline(function_tmpdir):
@@ -660,3 +719,23 @@ def test_cln_transient_engine_sensitivity(function_tmpdir):
     assert not np.allclose(gw[1], gw_s[1]) and not np.allclose(cln[1], cln_s[1])
     assert cln_s[2][1] == pytest.approx(HNOFLO)
     np.testing.assert_array_equal(gw[0], gw_s[0])
+
+
+@requires_usgt
+def test_cln_transient_engine_ibound_factor0(function_tmpdir):
+    """A hand-written file with the CLN IBOUND read with INTERNAL and factor
+    0 runs; the file FloPy loads (with the name file, which keeps the CLN
+    head unit) and rewrites gives the same heads."""
+    ml = _model(function_tmpdir / "hand", exe=USGT_EXE)
+    _cln(ml, hd=True)
+    text = _ibound_f0_text(function_tmpdir / "hand", hd=True)
+    cln_h, gw_h = _run(ml, cln_text=text)
+    m2 = MfUsg.load("m.nam", model_ws=str(function_tmpdir / "hand"), check=False)
+    m2.change_model_ws(str(function_tmpdir / "load"))
+    rewritten = _write(m2.get_package("CLN"))
+    ml2 = _model(function_tmpdir / "flopy", exe=USGT_EXE)
+    _cln(ml2, hd=True)
+    cln, gw = _run(ml2, cln_text=rewritten)
+    for a, b in zip(cln + gw, cln_h + gw_h):
+        np.testing.assert_array_equal(a, b)
+    assert cln[1][1] == pytest.approx(HNOFLO)
