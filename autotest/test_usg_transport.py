@@ -15592,7 +15592,8 @@ def test_mfusg_rch_seepelev_load_write(function_tmpdir, grid):
     assert [p[1] for p in periods] == [
         {"rech": r1, "selev": s1},
         {"rech": r2, "selev": s1},
-        {"rech": r2, "selev": s3},
+        # INRECH -1 in period 3 is kept: RECH is reused, not written again
+        {"selev": s3},
     ]
 
 
