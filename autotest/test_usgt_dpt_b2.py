@@ -410,6 +410,297 @@ def test_b2_inputsat_warns(function_tmpdir):
     assert head[7:] == ["INPUTSAT"] and vals == [PHIF, PRS, DDTR, SIM, C1]
 
 
+# ================================================================ part B
+# ------------------------------------------------- immobile components
+# 364-634: the species loop runs over every component, immobile components
+# included, and reads ADSORBIM (399-410), FLICHIM (412-424), ZODRWIM and
+# ZODRSIM (428-471), FODRWIM and FODRSIM (507-552) with the same flags as for
+# the mobile species; DDTTRSD only for ICOMP <= MCOMPT (590). Values: 3.0k
+# ADSORBIM, 4.0k FLICHIM, 5.0k ZODRWIM, 6.0k ZODRSIM, 7.0k FODRWIM, 8.0k
+# FODRSIM of component k.
+
+IM_2_70 = "immobile components is USG-T 2.8.1 input"
+IM1 = {"imcomp": 1, "imconc": 2.0}
+IM2 = {"imcomp": 2, "imconc": [2.0, 3.0]}
+SPECIES = ("adsorbim", "flichim", "zodrwim", "zodrsim", "fodrwim", "fodrsim")
+
+
+def _species_kw(ncomp):
+    """The six per-species lists, one distinct value per component."""
+    return {
+        name: [round(base + (k + 1) / 100, 6) for k in range(ncomp)]
+        for name, base in zip(SPECIES, (3.0, 4.0, 5.0, 6.0, 7.0, 8.0))
+    }
+
+
+IMM_CASES = {
+    # id: (iadsorbim, izodim, ifodim, immobile BCT, expected sequence)
+    "ads1_im1": (1, 0, 0, IM1, [PHIF, PRS, BULK, DDTR, 3.01, C1, 3.02, C2]),
+    "ads2_im1": (
+        2,
+        0,
+        0,
+        IM1,
+        [PHIF, PRS, BULK, DDTR, 3.01, 4.01, C1, 3.02, 4.02, C2],
+    ),
+    "ads3_im1": (
+        3,
+        0,
+        0,
+        IM1,
+        [PHIF, PRS, BULK, DDTR, 3.01, 4.01, C1, 3.02, 4.02, C2],
+    ),
+    "zod1_im1": (0, 1, 0, IM1, [PHIF, PRS, DDTR, 5.01, C1, 5.02, C2]),
+    "zod2_im1": (
+        1,
+        2,
+        0,
+        IM1,
+        [PHIF, PRS, BULK, DDTR, 3.01, 6.01, C1, 3.02, 6.02, C2],
+    ),
+    "zod3_im1": (
+        1,
+        3,
+        0,
+        IM1,
+        [PHIF, PRS, BULK, DDTR, 3.01, 5.01, 6.01, C1, 3.02, 5.02, 6.02, C2],
+    ),
+    "fod1_im1": (0, 0, 1, IM1, [PHIF, PRS, DDTR, 7.01, C1, 7.02, C2]),
+    "fod2_im1": (
+        1,
+        0,
+        2,
+        IM1,
+        [PHIF, PRS, BULK, DDTR, 3.01, 8.01, C1, 3.02, 8.02, C2],
+    ),
+    "fod3_im1": (
+        1,
+        0,
+        3,
+        IM1,
+        [PHIF, PRS, BULK, DDTR, 3.01, 7.01, 8.01, C1, 3.02, 7.02, 8.02, C2],
+    ),
+    "all1_im2": (
+        1,
+        1,
+        1,
+        IM2,
+        [PHIF, PRS, BULK, DDTR]
+        + [3.01, 5.01, 7.01, C1, 3.02, 5.02, 7.02, C2, 3.03, 5.03, 7.03, C3],
+    ),
+    "all3_im2": (
+        3,
+        3,
+        3,
+        IM2,
+        [PHIF, PRS, BULK, DDTR]
+        + [3.01, 4.01, 5.01, 6.01, 7.01, 8.01, C1]
+        + [3.02, 4.02, 5.02, 6.02, 7.02, 8.02, C2]
+        + [3.03, 4.03, 5.03, 6.03, 7.03, 8.03, C3],
+    ),
+}
+
+
+def _imm_dpt(ws, name, case):
+    ads, izod, ifod, bct, _ = IMM_CASES[case]
+    ncomp = 1 + bct["imcomp"]
+    m = _model(ws, name, bct)
+    dpt = MfUsgDpt(
+        m,
+        **BASE,
+        iadsorbim=ads,
+        izodim=izod,
+        ifodim=ifod,
+        **_species_kw(ncomp),
+        concim=[C1, C2, C3][:ncomp],
+    )
+    return dpt
+
+
+@pytest.mark.parametrize("case", list(IMM_CASES))
+def test_b2_imm_sequence(function_tmpdir, case):
+    dpt = _imm_dpt(function_tmpdir, "ims", case)
+    assert _written(dpt)[1] == IMM_CASES[case][4]
+
+
+@pytest.mark.parametrize("case", list(IMM_CASES))
+def test_b2_imm_load_reload(function_tmpdir, case):
+    ads, izod, ifod, bct, values = IMM_CASES[case]
+    ncomp = 1 + bct["imcomp"]
+    d = _load_reload(
+        function_tmpdir, "iml", bct, f"0 0 1 {ads} 0 {izod} {ifod}", values
+    )
+    for name in SPECIES:
+        assert len(getattr(d, name)) == ncomp, name
+    if ads:
+        assert [_first(u) for u in d.adsorbim] == _species_kw(ncomp)["adsorbim"]
+
+
+def test_b2_imm_lists_have_one_entry_per_component(function_tmpdir):
+    # without reactions the six lists hold mcomp + imcomp zeros
+    m = _model(function_tmpdir, "imz", IM2)
+    dpt = MfUsgDpt(m, **BASE, concim=[C1, C2, C3])
+    for name in SPECIES:
+        assert getattr(dpt, name) == [0, 0, 0], name
+    assert _written(dpt)[1] == [PHIF, PRS, DDTR, C1, C2, C3]
+
+
+@pytest.mark.parametrize(
+    "kw",
+    [
+        {"iadsorbim": 1, "adsorbim": [3.01, 3.02]},
+        {"izodim": 1, "zodrwim": [5.01, 5.02]},
+        {"ifodim": 1, "fodrwim": [7.01, 7.02]},
+    ],
+    ids=["adsorption", "zero_order", "first_order"],
+)
+def test_b2_imm_data_warns_2_7_0(function_tmpdir, kw):
+    # 2.7.0 reads only CONCIM for an immobile component (probe P4)
+    m = _model(function_tmpdir, "imw", IM1)
+    dpt = MfUsgDpt(m, **BASE, **kw, concim=[C1, C2])
+    with pytest.warns(UserWarning, match=IM_2_70):
+        dpt.write_file()
+
+
+@pytest.mark.parametrize(
+    "bct, kw",
+    [
+        (IM1, {}),
+        (IM1, {"izodim": 2, "zodrsim": [6.01, 6.02]}),
+        ({}, {"iadsorbim": 1, "ifodim": 1, "adsorbim": 3.01, "fodrwim": 7.01}),
+    ],
+    ids=["concim_only", "zod2_without_adsorption", "no_immobile"],
+)
+def test_b2_imm_no_data_no_warning(function_tmpdir, bct, kw):
+    # IZODIM=2 without adsorption reads nothing (428-471)
+    m = _model(function_tmpdir, "imnw", bct)
+    dpt = MfUsgDpt(m, **BASE, **kw, concim=C1)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        dpt.write_file()
+
+
+@pytest.mark.parametrize(
+    "kw, name",
+    [
+        ({"iadsorbim": 1, "adsorbim": [3.01]}, "adsorbim"),
+        ({"iadsorbim": 2, "flichim": [4.01]}, "flichim"),
+        ({"izodim": 1, "zodrwim": [5.01]}, "zodrwim"),
+        ({"iadsorbim": 1, "izodim": 2, "zodrsim": [6.01]}, "zodrsim"),
+        ({"ifodim": 1, "fodrwim": [7.01]}, "fodrwim"),
+        ({"iadsorbim": 1, "ifodim": 2, "fodrsim": [8.01]}, "fodrsim"),
+    ],
+    ids=list(SPECIES),
+)
+def test_b2_imm_short_list_rejected(function_tmpdir, kw, name):
+    # one value per mobile species is not enough when the array is read
+    m = _model(function_tmpdir, "imsl", IM1)
+    with pytest.raises(ValueError, match=name):
+        MfUsgDpt(m, **BASE, **kw, concim=[C1, C2])
+
+
+def test_b2_imm_short_list_not_read_accepted(function_tmpdir):
+    m = _model(function_tmpdir, "imsn", IM1)
+    dpt = MfUsgDpt(m, **BASE, adsorbim=[3.01], concim=[C1, C2])
+    assert _written(dpt)[1] == [PHIF, PRS, DDTR, C1, C2]
+
+
+def test_b2_imm_long_list_without_immobile_accepted(function_tmpdir):
+    m = _model(function_tmpdir, "imll", {})
+    dpt = MfUsgDpt(m, **BASE, iadsorbim=1, adsorbim=[3.01, 3.02], concim=C1)
+    assert _written(dpt)[1] == [PHIF, PRS, BULK, DDTR, 3.01, C1]
+
+
+@pytest.mark.parametrize("how", ["list_cut", "flag_set"])
+def test_b2_imm_mutation_rejected(function_tmpdir, how):
+    m = _model(function_tmpdir, f"imm_{how}", IM1)
+    if how == "list_cut":
+        dpt = MfUsgDpt(m, **BASE, iadsorbim=1, adsorbim=[3.01, 3.02], concim=C1)
+        dpt.adsorbim = dpt.adsorbim[:1]
+        name = "adsorbim"
+    else:
+        dpt = MfUsgDpt(m, **BASE, concim=C1)
+        dpt.ifodim = 1
+        name = "fodrwim"
+    _assert_rejected_untouched(dpt, ValueError, name)
+
+
+def test_b2_imm_aw_still_rejected(function_tmpdir):
+    # dpt2aw_adsorb.f 60, 278: ALANGAWIM and BLANGAWIM are sized for MCOMP
+    m = _model(function_tmpdir, "imaw", IM1)
+    with pytest.raises(NotImplementedError, match=r"IMCOMP.*dpt2aw_adsorb\.f"):
+        MfUsgDpt(m, **BASE, aw_adsorbim=True, concim=C1)
+
+
+# ---------------------------------------- SPTLRCTIM and immobile components
+
+# immobile daughter of the mobile species; mobile species 2 with the
+# immobile component 3 as parent (JPARENT holds component numbers 1..NTCOMP)
+IM_DAUGHTER = _chain([0, 1], [0, [1]], mcomp=1, **IM1)
+IM_PARENT = _chain([0, 1, 0], [0, [3], 0], mcomp=2, **IM1)
+
+
+def test_b2_sptlrctim_immobile_daughter_sequence(function_tmpdir):
+    m = _model(function_tmpdir, "spid", IM_DAUGHTER)
+    dpt = MfUsgDpt(m, **BASE, concim=[C1, C2], sptlrctim=[0, [S1]])
+    with pytest.warns(UserWarning, match=IM_2_70):
+        dpt.write_file()
+    assert _values(Path(dpt.fn_path).read_text())[1] == [
+        PHIF,
+        PRS,
+        DDTR,
+        C1,
+        S1,
+        C2,
+    ]
+
+
+def test_b2_sptlrctim_immobile_parent_sequence(function_tmpdir):
+    # the immobile parent itself reads only CONCIM: no warning
+    m = _model(function_tmpdir, "spip", IM_PARENT)
+    dpt = MfUsgDpt(m, **BASE, concim=[C1, C2, C3], sptlrctim=[0, [S1], 0])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        dpt.write_file()
+    assert _values(Path(dpt.fn_path).read_text())[1] == [
+        PHIF,
+        PRS,
+        DDTR,
+        C1,
+        S1,
+        C2,
+        C3,
+    ]
+
+
+def test_b2_sptlrctim_immobile_daughter_with_decay_sequence(function_tmpdir):
+    # 369-385 before 507-523 for the immobile component too
+    m = _model(function_tmpdir, "spidd", IM_DAUGHTER)
+    dpt = MfUsgDpt(
+        m,
+        **BASE,
+        ifodim=1,
+        fodrwim=[7.01, 7.02],
+        concim=[C1, C2],
+        sptlrctim=[0, [S1]],
+    )
+    assert _written(dpt)[1] == [PHIF, PRS, DDTR, 7.01, C1, S1, 7.02, C2]
+
+
+@pytest.mark.parametrize(
+    "bct, values, expected",
+    [
+        (IM_DAUGHTER, [PHIF, PRS, DDTR, C1, S1, C2], [[], [S1]]),
+        (IM_PARENT, [PHIF, PRS, DDTR, C1, S1, C2, C3], [[], [S1], []]),
+    ],
+    ids=["immobile_daughter", "immobile_parent"],
+)
+def test_b2_sptlrctim_immobile_load_reload(function_tmpdir, bct, values, expected):
+    d = _load_reload(function_tmpdir, "spil", bct, "0 0 1 0 0 0 0", values)
+    got = [[_first(u) for u in e] if e else [] for e in d.sptlrctim]
+    assert got == expected
+
+
 # ---------------------------------------------------------------- engine
 
 
@@ -451,23 +742,31 @@ def _eng_model(ws, bct_kw):
     return ml
 
 
-def _eng_run(ml, hand=None):
-    """Write (the DPT by hand if given) and run; return (CON bytes, CIM bytes,
-    engine version (major, minor))."""
+def _eng_run(ml, hand=None, hand_bct=None, only_281=None):
+    """Write (the DPT and the BCT by hand if given) and run; return (CON
+    bytes, CIM bytes, engine version (major, minor)). With only_281 (the
+    reason), skip under an engine before 2.8 once its version is known."""
     ml.add_output_file(77, fname="m.cim", binflag=True, package="DPT")
+    by_hand = {"DPT": hand, "BCT": hand_bct}
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
-        if hand is None:
+        if hand is None and hand_bct is None:
             ml.write_input()
         else:
             ml.write_input(
-                SelPackList=[p.name[0] for p in ml.packagelist if p.name[0] != "DPT"]
+                SelPackList=[
+                    p.name[0] for p in ml.packagelist if by_hand.get(p.name[0]) is None
+                ]
             )
-            Path(ml.get_package("DPT").fn_path).write_text(hand)
+            for name, text in by_hand.items():
+                if text is not None:
+                    Path(ml.get_package(name).fn_path).write_text(text)
     success, buff = ml.run_model(silent=True, report=True)
     ws = Path(ml.model_ws)
     lst = (ws / "m.list").read_text(errors="replace")
     major, minor = re.search(r"USG-TRANSPORT VERSION\s+(\d+)\.(\d+)", lst).groups()
+    if only_281 and (int(major), int(minor)) < (2, 8):
+        pytest.skip(f"{only_281}: USG-T 2.7.0 reads it out of order (probe P4)")
     assert success and any("normal termination" in b.lower() for b in buff), buff[-5:]
     return (
         (ws / "m.con").read_bytes(),
@@ -596,3 +895,168 @@ def test_b2_engine_sptlrctim_sensitivity(function_tmpdir):
     cim_a, cim_b = _last(a[1], 2), _last(b[1], 2)
     assert np.array_equal(cim_a[0], cim_b[0])  # the parent is unchanged
     assert np.all(cim_b[1] > cim_a[1] + 1.0e-3)  # more of the parent generated
+
+
+# ------------------------------------------- engine, immobile components
+# 2.8.1 only (probe P4: 2.7.0 reads only CONCIM for an immobile component).
+# Hand-written values per component in the order of the species loop.
+
+IMM_2_81 = "per-species data of immobile components"
+IMM_ENG_BCT = {"mcomp": 1, "imcomp": 1, "imconc": 2.0}
+IMM_ENG_HEAD = [0.4, 0.2, 1.6, 0.05]  # PHIF, PRSITYIM, BULKDIM, DDTTR
+IMM_ENG = {
+    # id: (flags, arrays in read order, mobile values, immobile values)
+    "ads1_fod1": (
+        {"iadsorbim": 1, "ifodim": 1},
+        ("adsorbim", "fodrwim"),
+        [0.5, 0.05],
+        [0.7, 0.03],
+    ),
+    "ads1_zod1": (
+        {"iadsorbim": 1, "izodim": 1},
+        ("adsorbim", "zodrwim"),
+        [0.5, 0.01],
+        [0.7, 0.02],
+    ),
+    "ads2_zod2_fod2": (
+        {"iadsorbim": 2, "izodim": 2, "ifodim": 2},
+        ("adsorbim", "flichim", "zodrsim", "fodrsim"),
+        [0.5, 0.9, 0.01, 0.05],
+        [0.7, 0.8, 0.02, 0.03],
+    ),
+    "ads3_zod3_fod3": (
+        {"iadsorbim": 3, "izodim": 3, "ifodim": 3},
+        ("adsorbim", "flichim", "zodrwim", "zodrsim", "fodrwim", "fodrsim"),
+        [0.5, 0.1, 0.01, 0.01, 0.05, 0.05],
+        [0.7, 0.2, 0.02, 0.02, 0.03, 0.03],
+    ),
+}
+
+
+def _imm_eng_flopy(ws, case, imm=None):
+    flags, names, mob, im = IMM_ENG[case]
+    im = imm or im
+    ml = _eng_model(ws, IMM_ENG_BCT)
+    MfUsgDpt(
+        ml,
+        idptcon=77,
+        unitnumber=158,
+        **ENG,
+        bulkdim=1.6,
+        **flags,
+        **{name: [mob[j], im[j]] for j, name in enumerate(names)},
+        concim=[0.0, 5.0],
+    )
+    return _eng_run(ml, only_281=IMM_2_81)
+
+
+def _imm_eng_header(flags):
+    ads, izod, ifod = (flags.get(k, 0) for k in ("iadsorbim", "izodim", "ifodim"))
+    return f"0 77 1 {ads} 0 {izod} {ifod}"
+
+
+@requires_usgt
+@pytest.mark.parametrize("case", list(IMM_ENG))
+def test_b2_engine_imm_flopy_equals_hand(function_tmpdir, case):
+    flags, _, mob, im = IMM_ENG[case]
+    ml = _eng_model(function_tmpdir / "hand", IMM_ENG_BCT)
+    MfUsgDpt(ml, filenames="manual.dpt", concim=0.0)
+    values = IMM_ENG_HEAD + mob + [0.0] + im + [5.0]
+    hand = _eng_run(ml, _hand_text(_imm_eng_header(flags), values), only_281=IMM_2_81)
+    flopy = _imm_eng_flopy(function_tmpdir / "flopy", case)
+    assert flopy[:2] == hand[:2]
+    assert np.all(_last(hand[1], 2)[1] < 5.0 - 1.0e-3)  # the immobile CIM moves
+
+
+@requires_usgt
+def test_b2_engine_imm_sensitivity(function_tmpdir):
+    # FODRWIM of the immobile component changes its CIM only (probe P4)
+    a = _imm_eng_flopy(function_tmpdir / "a", "ads1_fod1", [0.7, 0.03])
+    b = _imm_eng_flopy(function_tmpdir / "b", "ads1_fod1", [0.7, 0.09])
+    con_a, con_b = _last(a[0], 2), _last(b[0], 2)
+    cim_a, cim_b = _last(a[1], 2), _last(b[1], 2)
+    assert np.array_equal(con_a[0], con_b[0])
+    assert np.array_equal(cim_a[0], cim_b[0])
+    assert np.all(cim_b[1] < cim_a[1] - 1.0e-3)
+
+
+# ------------------------------------------------------ engine, BCT + DPT
+# Both packages written by FloPy against both written by hand: IMCOMP=1 with
+# ADSORB/FODRW in BCT and ADSORBIM/FODRWIM in DPT for both components, and
+# CHAINDECAY SPATIALREACT with the immobile component as daughter of the
+# mobile species (SPTLRCT in BCT, SPTLRCTIM in DPT).
+
+JOINT_BCT = {
+    "imcomp": 1,
+    "imconc": 5.0,
+    "iadsorb": 1,
+    "bulkd": 1.6,
+    "adsorb": [0.5, 0.7],
+    "ifod": 1,
+    "fodrw": [0.05, 0.03],
+    "chaindecay": True,
+    "spatialreact": True,
+    "nparent": [0, 1],
+    "jparent": [0, [1]],
+    "sptlrct": [0, [0.8]],
+}
+
+
+def _joint_bct_hand():
+    # ITRNSP IPAKCB MCOMP ICBNDFLG ITVD IADSORB ICT CINACT CICLOSE IDISP IXDISP
+    # DIFFNC IZOD IFOD IFMBC IHEAT IMCOMP IDISPCLN NSEQITR + options
+    head = (
+        " 1 0 1 1 1 1 0 -999.0 1.0e-6 1 0 0.0 0 1 0 0 1 0 0 CHAINDECAY SPATIALREACT\n"
+    )
+    grid = _hand_text("", [0.2, 1.6, 0.0, 0.0, 0.0])[1:]  # PRSITY BULKD ANGLEX DL DT
+    mobile = " 0\n" + _hand_text("", [0.5, 0.05, 10.0])[1:]  # NPARENT ADSORB FODRW CONC
+    # NPARENT, JPARENT, SPTLRCT, ADSORB, FODRW, IMCONC
+    immobile = " 1\n" + _hand_text("", [1, 0.8, 0.7, 0.03, 5.0])[1:]
+    return head + grid + mobile + immobile
+
+
+def _joint_dpt_kw(fodrwim):
+    return {
+        **ENG,
+        "bulkdim": 1.6,
+        "iadsorbim": 1,
+        "ifodim": 1,
+        "adsorbim": [0.5, 0.4],
+        "fodrwim": [0.05, fodrwim],
+        "sptlrctim": [0, [0.6]],
+        "concim": [0.0, 5.0],
+    }
+
+
+def _joint_flopy(ws, fodrwim):
+    ml = _eng_model(ws, JOINT_BCT)
+    MfUsgDpt(ml, idptcon=77, unitnumber=158, **_joint_dpt_kw(fodrwim))
+    return _eng_run(ml, only_281=IMM_2_81)
+
+
+@requires_usgt
+def test_b2_engine_joint_bct_dpt_flopy_equals_hand(function_tmpdir):
+    ml = _eng_model(function_tmpdir / "hand", JOINT_BCT)
+    MfUsgDpt(ml, filenames="manual.dpt", concim=0.0, sptlrctim=[0, [0.0]])
+    values = [0.4, 0.2, 1.6, 0.05, 0.5, 0.05, 0.0, 0.6, 0.4, 0.03, 5.0]
+    hand = _eng_run(
+        ml,
+        _hand_text("0 77 1 1 0 0 1", values),
+        hand_bct="# hand-written BCT\n" + _joint_bct_hand(),
+        only_281=IMM_2_81,
+    )
+    flopy = _joint_flopy(function_tmpdir / "flopy", 0.03)
+    assert flopy[:2] == hand[:2]
+
+
+@requires_usgt
+def test_b2_engine_joint_bct_dpt_sensitivity(function_tmpdir):
+    # FODRWIM (DPT) of the immobile daughter: its CIM changes, the mobile
+    # parent does not
+    a = _joint_flopy(function_tmpdir / "a", 0.03)
+    b = _joint_flopy(function_tmpdir / "b", 0.09)
+    con_a, con_b = _last(a[0], 2), _last(b[0], 2)
+    cim_a, cim_b = _last(a[1], 2), _last(b[1], 2)
+    assert np.array_equal(con_a[0], con_b[0])
+    assert np.array_equal(cim_a[0], cim_b[0])
+    assert np.all(cim_b[1] < cim_a[1] - 1.0e-3)

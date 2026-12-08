@@ -521,13 +521,9 @@ def test_dpt_imcomp_load(function_tmpdir):
     assert buf.tell() == len(body)
 
 
-@pytest.mark.parametrize(
-    "kw",
-    [{"iadsorbim": 1}, {"izodim": 1}, {"ifodim": 1}, {"aw_adsorbim": True}],
-    ids=["ads", "zod", "fod", "aw"],
-)
+@pytest.mark.parametrize("kw", [{"aw_adsorbim": True}], ids=["aw"])
 def test_dpt_imcomp_reactions_not_supported(function_tmpdir, kw):
-    # 388-391 vs (376): 2.8.1 reads reaction arrays for immobile components
+    # dpt2aw_adsorb.f 60, 278: the A-W arrays are sized for the mobile species
     m = _model(function_tmpdir, "imr", bct=IMCOMP_BCT)
     with pytest.raises(NotImplementedError, match="IMCOMP"):
         MfUsgDpt(m, **kw, **BASE)
@@ -535,7 +531,7 @@ def test_dpt_imcomp_reactions_not_supported(function_tmpdir, kw):
 
 def test_dpt_imcomp_reactions_load_rejected_after_header(function_tmpdir):
     m = _model(function_tmpdir, "imrl", bct=IMCOMP_BCT)
-    head = "0 0 1 1 0 0 0\n"
+    head = "0 0 1 0 0 0 0 A-W_ADSORBIM 1 1\n"
     buf = io.StringIO(head + f"CONSTANT {PHIF}\n")
     with pytest.raises(NotImplementedError, match="IMCOMP"):
         MfUsgDpt.load(buf, m)
@@ -690,17 +686,22 @@ def test_dpt_write_rechecks_mutations(function_tmpdir, built, mutation, exc, mat
 
 
 @pytest.mark.parametrize(
-    "mutation",
-    [{"iadsorbim": 1}, {"izodim": 1}, AW],
+    "mutation, exc, match",
+    [
+        ({"iadsorbim": 1}, ValueError, "bulkdim"),
+        ({"izodim": 1}, ValueError, "zodrwim"),
+        (AW, NotImplementedError, "IMCOMP"),
+    ],
     ids=["adsorption", "decay", "aw"],
 )
-def test_dpt_write_rechecks_imcomp_reactions(function_tmpdir, mutation):
-    # 388-391 (2.8.1) against 2.7.0:376, as at construction
+def test_dpt_write_rechecks_imcomp_reactions(function_tmpdir, mutation, exc, match):
+    # 388-391: the arrays read for the current flags, immobile components
+    # included; A-W_ADSORBIM with IMCOMP>0 stays rejected, as at construction
     m = _model(function_tmpdir, "wi", bct=IMCOMP_BCT)
     dpt = MfUsgDpt(m, **BASE)
     for key, value in mutation.items():
         setattr(dpt, key, value)
-    _assert_rejected_untouched(dpt, NotImplementedError, "IMCOMP")
+    _assert_rejected_untouched(dpt, exc, match)
 
 
 @pytest.mark.parametrize("how", ["replaced", "modified"])

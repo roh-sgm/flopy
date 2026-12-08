@@ -141,10 +141,17 @@ class MfUsgDpt(Package):
     packages, for example after the DPF package was removed.
 
     Not supported yet (``NotImplementedError``, before any array is written
-    or read): heat transport (IHEAT=1), immobile components (imcomp > 0)
-    with adsorption, decay or A-W_ADSORBIM, and IZODIM/IFODIM 3 without
-    adsorption or 4. These are limits of this class, not invalid USG-T
-    input.
+    or read): heat transport (IHEAT=1), A-W_ADSORBIM with immobile
+    components (imcomp > 0), and IZODIM/IFODIM 3 without adsorption or 4.
+    These are limits of this class, not invalid USG-T input.
+
+    The per-species data (``adsorbim``, ``flichim``, ``zodrwim``,
+    ``zodrsim``, ``fodrwim``, ``fodrsim``) hold one entry per component, as
+    in BCT: the mcomp mobile species, then the imcomp immobile components
+    (USG-T 2.8.1 reads them for immobile components too, gwt2dptu1.f
+    364-634). A scalar is used for every component; a list of an array that
+    is read needs mcomp + imcomp values. An entry is a Util3d where USG-T
+    reads the array and 0 where it does not.
 
     The SPTLRCTIM arrays are written and read when the BCT package has
     CHAINDECAY and SPATIALREACT, for every component with parents (BCT
@@ -153,8 +160,9 @@ class MfUsgDpt(Package):
 
     ``write_file`` warns (UserWarning) when it writes the SD_MASS_TR option,
     which USG-T 2.7.0 does not read (it reads the file out of order without
-    an error), SPTLRCTIM arrays of an immobile component (USG-T 2.7.0 reads
-    only CONCIM for immobile components), or the INPUTSAT option: USG-T
+    an error), per-species data of an immobile component (SPTLRCTIM,
+    ADSORBIM, FLICHIM or decay arrays: USG-T 2.7.0 reads only CONCIM for
+    immobile components), or the INPUTSAT option: USG-T
     reads SIM into an array that is not allocated yet (gwt2dptu1.f
     2.8.1:330 against 362) and the local builds of 2.8.1 and 2.7.0 stop
     while reading the file.
@@ -324,27 +332,42 @@ class MfUsgDpt(Package):
         if self.inputsat:
             self.sim = Util3d(model, (nlay, nrow, ncol), np.float32, sim, name="sim")
 
+        # per-species data of every component, mobile then immobile
+        # (GWT2DPTU1AR species loop ICOMP = 1..NTCOMP)
+        nspec = mcomp + imcomp
         if isinstance(adsorbim, (int, float)):
-            adsorbim = [adsorbim] * mcomp
+            adsorbim = [adsorbim] * nspec
         if isinstance(flichim, (int, float)):
-            flichim = [flichim] * mcomp
+            flichim = [flichim] * nspec
         if isinstance(zodrwim, (int, float)):
-            zodrwim = [zodrwim] * mcomp
+            zodrwim = [zodrwim] * nspec
         if isinstance(zodrsim, (int, float)):
-            zodrsim = [zodrsim] * mcomp
+            zodrsim = [zodrsim] * nspec
         if isinstance(fodrwim, (int, float)):
-            fodrwim = [fodrwim] * mcomp
+            fodrwim = [fodrwim] * nspec
         if isinstance(fodrsim, (int, float)):
-            fodrsim = [fodrsim] * mcomp
+            fodrsim = [fodrsim] * nspec
+        self._check_species_lengths(
+            nspec,
+            self.iadsorbim,
+            self.izodim,
+            self.ifodim,
+            adsorbim=adsorbim,
+            flichim=flichim,
+            zodrwim=zodrwim,
+            zodrsim=zodrsim,
+            fodrwim=fodrwim,
+            fodrsim=fodrsim,
+        )
 
-        self.adsorbim = [0] * mcomp
-        self.flichim = [0] * mcomp
-        self.zodrwim = [0] * mcomp
-        self.zodrsim = [0] * mcomp
-        self.fodrwim = [0] * mcomp
-        self.fodrsim = [0] * mcomp
+        self.adsorbim = [0] * nspec
+        self.flichim = [0] * nspec
+        self.zodrwim = [0] * nspec
+        self.zodrsim = [0] * nspec
+        self.fodrwim = [0] * nspec
+        self.fodrsim = [0] * nspec
 
-        for icomp in range(mcomp):
+        for icomp in range(nspec):
             if self.iadsorbim:
                 self.adsorbim[icomp] = Util3d(
                     model,
@@ -517,12 +540,13 @@ class MfUsgDpt(Package):
                 "reads BULKDIM, a SOIL HEAT CAPACITY array and a TEMPERATURE "
                 "array for DPT (gwt2dptu1.f 282, 340-353, 604-606)."
             )
-        if imcomp > 0 and (iadsorbim or izodim or ifodim or aw):
+        if imcomp > 0 and aw:
             raise NotImplementedError(
-                "MfUsgDpt: immobile components (IMCOMP>0) are supported only "
-                "without adsorption, decay and A-W_ADSORBIM: USG-T 2.8.1 reads "
-                "these arrays for immobile components too (gwt2dptu1.f 388-391) "
-                "and USG-T 2.7.0 does not."
+                "MfUsgDpt: A-W_ADSORBIM with immobile components (IMCOMP>0) is "
+                "not supported: USG-T 2.8.1 reads ALANGAWIM and BLANGAWIM of the "
+                "immobile components into arrays sized for the mobile species "
+                "(dpt2aw_adsorb.f 60, 278), and the results of the mobile "
+                "species change."
             )
         for flag, value, kind in (
             ("IZODIM", izodim, "ZODRAWIM"),
@@ -584,6 +608,27 @@ class MfUsgDpt(Package):
             f"MfUsgDpt: {name} must be a number or a sequence of {n} values; got "
             f"{type(value).__name__}."
         )
+
+    @staticmethod
+    def _check_species_lengths(nspec, iadsorbim, izodim, ifodim, **values):
+        """A per-species list of an array that USG-T reads needs a value for
+        each of the nspec = mcomp + imcomp components (mobile first); a longer
+        list is accepted."""
+        read = {
+            "adsorbim": bool(iadsorbim),
+            "flichim": iadsorbim in (2, 3),
+            "zodrwim": izodim in (1, 3),
+            "zodrsim": bool(iadsorbim) and izodim in (2, 3),
+            "fodrwim": ifodim in (1, 3),
+            "fodrsim": bool(iadsorbim) and ifodim in (2, 3),
+        }
+        for name, value in values.items():
+            if read[name] and len(value) < nspec:
+                raise ValueError(
+                    f"MfUsgDpt: {name} has {len(value)} values but needs one per "
+                    f"component (mcomp + imcomp = {nspec}): mobile species first, "
+                    "then immobile components."
+                )
 
     @staticmethod
     def _normalize_sptlrctim(value, nparent):
@@ -661,17 +706,17 @@ class MfUsgDpt(Package):
                 ]
             need += [("alangawim", mcomp), ("blangawim", mcomp)]
         if self.iadsorbim:
-            need.append(("adsorbim", mcomp))
+            need.append(("adsorbim", mcomp + imcomp))
         if self.iadsorbim == 2 or self.iadsorbim == 3:
-            need.append(("flichim", mcomp))
+            need.append(("flichim", mcomp + imcomp))
         if self.izodim == 1 or self.izodim == 3:
-            need.append(("zodrwim", mcomp))
+            need.append(("zodrwim", mcomp + imcomp))
         if self.iadsorbim and (self.izodim == 2 or self.izodim == 3):
-            need.append(("zodrsim", mcomp))
+            need.append(("zodrsim", mcomp + imcomp))
         if self.ifodim == 1 or self.ifodim == 3:
-            need.append(("fodrwim", mcomp))
+            need.append(("fodrwim", mcomp + imcomp))
         if self.iadsorbim and (self.ifodim == 2 or self.ifodim == 3):
-            need.append(("fodrsim", mcomp))
+            need.append(("fodrsim", mcomp + imcomp))
         need.append(("concim", mcomp + imcomp))
         for name, n in need:
             value = getattr(self, name, None)
@@ -967,14 +1012,18 @@ class MfUsgDpt(Package):
                 entries.append(self.awarea_x1im.get_file_entry())
                 entries.append(self.awarea_x0im.get_file_entry())
 
-        # mobile components: SPTLRCTIM, ADSORBIM, FLICHIM, ZODRWIM, ZODRSIM,
-        # FODRWIM, FODRSIM, DDTTRSD, CONCIM
-        for icomp in range(mcomp):
+        # species loop over every component, mobile then immobile (364-634):
+        # SPTLRCTIM, ADSORBIM, FLICHIM, ZODRWIM, ZODRSIM, FODRWIM, FODRSIM,
+        # DDTTRSD (mobile only), CONCIM
+        immobile_data = False
+        for icomp in range(mcomp + imcomp):
+            n_entries = len(entries)
             # SPTLRCTIM: one array per parent (369-385)
             if nparent is not None and nparent[icomp] > 0:
                 for arr in self.sptlrctim[icomp]:
                     entries.append(arr.get_file_entry())
-            # A-W_ADSORBIM RP2: Langmuir A/B per species, before ADSORBIM.
+            # A-W_ADSORBIM RP2: Langmuir A/B per species, before ADSORBIM
+            # (only without immobile components, checked above).
             if aw is not None:
                 entries.append(self.alangawim[icomp].get_file_entry())
                 entries.append(self.blangawim[icomp].get_file_entry())
@@ -991,22 +1040,17 @@ class MfUsgDpt(Package):
             if self.iadsorbim and (self.ifodim == 2 or self.ifodim == 3):
                 entries.append(self.fodrsim[icomp].get_file_entry())
             # DDTTRSD: IF(ISD_MASS_TR.EQ.1.AND.ICOMP.LE.MCOMPT) (590-600)
-            if self.sd_mass_tr:
+            if self.sd_mass_tr and icomp < mcomp:
                 entries.append(self.ddtrsd[icomp].get_file_entry())
+            if icomp >= mcomp and len(entries) > n_entries:
+                immobile_data = True
             entries.append(self.concim[icomp].get_file_entry())
-
-        # immobile components: SPTLRCTIM and CONCIM (no reactions, checked
-        # when built)
-        for icomp in range(mcomp, mcomp + imcomp):
-            if nparent is not None and nparent[icomp] > 0:
-                for arr in self.sptlrctim[icomp]:
-                    entries.append(arr.get_file_entry())
-            entries.append(self.concim[icomp].get_file_entry())
-        if nparent is not None and any(nparent[mcomp:]):
+        if immobile_data:
             notes.append(
-                "MfUsgDpt: SPTLRCTIM of immobile components is USG-T 2.8.1 "
-                "input: USG-T 2.7.0 reads only CONCIM for an immobile component, "
-                "so it reads this file out of order and without an error"
+                "MfUsgDpt: the per-species data (SPTLRCTIM, ADSORBIM, FLICHIM or "
+                "decay arrays) of immobile components is USG-T 2.8.1 input: USG-T "
+                "2.7.0 reads only CONCIM for an immobile component, so it reads "
+                "this file out of order and without an error"
             )
         return "".join(entries), notes
 
@@ -1211,9 +1255,9 @@ class MfUsgDpt(Package):
                 kwargs["awarea_x1im"] = read("awarea_x1im")
                 kwargs["awarea_x0im"] = read("awarea_x0im")
 
-        # species loop, mobile components
+        # species loop over every component, mobile then immobile (364-634)
         names = ("adsorbim", "flichim", "zodrwim", "zodrsim", "fodrwim", "fodrsim")
-        species = {name: [0] * mcomp for name in names}
+        species = {name: [0] * (mcomp + imcomp) for name in names}
         alangawim = [0] * mcomp
         blangawim = [0] * mcomp
         ddtrsd = [0] * mcomp
@@ -1226,9 +1270,10 @@ class MfUsgDpt(Package):
             if nparent is not None and nparent[icomp] > 0:
                 sptlrctim[icomp] = [read("sptlrctim") for _ in range(nparent[icomp])]
 
-        for icomp in range(mcomp):
+        for icomp in range(mcomp + imcomp):
             read_sptlrctim(icomp)
-            # A-W_ADSORBIM RP2: Langmuir A/B per species, before ADSORBIM.
+            # A-W_ADSORBIM RP2: Langmuir A/B per species, before ADSORBIM
+            # (only without immobile components, rejected above).
             if kwargs["aw_adsorbim"]:
                 alangawim[icomp] = read("alangawim")
                 blangawim[icomp] = read("blangawim")
@@ -1245,12 +1290,8 @@ class MfUsgDpt(Package):
             if ads and (ifod == 2 or ifod == 3):
                 species["fodrsim"][icomp] = read("fodrsim")
             # DDTTRSD: IF(ISD_MASS_TR.EQ.1.AND.ICOMP.LE.MCOMPT) (590-600)
-            if kwargs["sd_mass_tr"]:
+            if kwargs["sd_mass_tr"] and icomp < mcomp:
                 ddtrsd[icomp] = read("ddtrsd")
-            concim.append(read("concim"))
-        # immobile components: SPTLRCTIM and CONCIM (reactions rejected above)
-        for icomp in range(mcomp, mcomp + imcomp):
-            read_sptlrctim(icomp)
             concim.append(read("concim"))
 
         kwargs.update(species)
