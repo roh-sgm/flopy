@@ -1015,7 +1015,7 @@ def _joint_bct_hand():
     return head + grid + mobile + immobile
 
 
-def _joint_dpt_kw(fodrwim):
+def _joint_dpt_kw(fodrwim, factor=0.6):
     return {
         **ENG,
         "bulkdim": 1.6,
@@ -1023,14 +1023,14 @@ def _joint_dpt_kw(fodrwim):
         "ifodim": 1,
         "adsorbim": [0.5, 0.4],
         "fodrwim": [0.05, fodrwim],
-        "sptlrctim": [0, [0.6]],
+        "sptlrctim": [0, [factor]],
         "concim": [0.0, 5.0],
     }
 
 
-def _joint_flopy(ws, fodrwim):
+def _joint_flopy(ws, fodrwim, factor=0.6):
     ml = _eng_model(ws, JOINT_BCT)
-    MfUsgDpt(ml, idptcon=77, unitnumber=158, **_joint_dpt_kw(fodrwim))
+    MfUsgDpt(ml, idptcon=77, unitnumber=158, **_joint_dpt_kw(fodrwim, factor))
     return _eng_run(ml, only_281=IMM_2_81)
 
 
@@ -1060,3 +1060,92 @@ def test_b2_engine_joint_bct_dpt_sensitivity(function_tmpdir):
     assert np.array_equal(con_a[0], con_b[0])
     assert np.array_equal(cim_a[0], cim_b[0])
     assert np.all(cim_b[1] < cim_a[1] - 1.0e-3)
+
+
+@requires_usgt
+def test_b2_engine_joint_bct_dpt_sptlrctim_sensitivity(function_tmpdir):
+    # SPTLRCTIM (DPT) of the immobile daughter changes the CON record of the
+    # immobile component (more of the parent generated), not its CIM record
+    # (observed with 2.8.1); the mobile parent does not change
+    a = _joint_flopy(function_tmpdir / "a", 0.03, 0.6)
+    b = _joint_flopy(function_tmpdir / "b", 0.03, 0.9)
+    con_a, con_b = _last(a[0], 2), _last(b[0], 2)
+    cim_a, cim_b = _last(a[1], 2), _last(b[1], 2)
+    assert np.array_equal(con_a[0], con_b[0])
+    assert np.array_equal(cim_a[0], cim_b[0])
+    assert np.all(con_b[1] > con_a[1] + 1.0e-3)
+
+
+# --------------------------------------- engine, immobile parent (probe P8b)
+# The mobile species is the daughter of the immobile component (JPARENT 2 =
+# MCOMP + 1), with first-order decay of the parent in BCT and in DPT, so that
+# the mobile species reads one SPTLRCTIM array (369-385) and the immobile
+# parent reads FODRWIM (507-523) before its CONCIM.
+
+IMM_PARENT_BCT = {
+    "conc": 0.0,
+    "imcomp": 1,
+    "imconc": 5.0,
+    "ifod": 1,
+    "fodrw": [0.0, 0.05],
+    "chaindecay": True,
+    "spatialreact": True,
+    "nparent": [1, 0],
+    "jparent": [[2], 0],
+    "sptlrct": [[0.8], 0],
+}
+
+
+def _imm_parent_bct_hand():
+    # ITRNSP IPAKCB MCOMP ICBNDFLG ITVD IADSORB ICT CINACT CICLOSE IDISP IXDISP
+    # DIFFNC IZOD IFOD IFMBC IHEAT IMCOMP IDISPCLN NSEQITR + options
+    head = (
+        " 1 0 1 1 1 0 0 -999.0 1.0e-6 1 0 0.0 0 1 0 0 1 0 0 CHAINDECAY SPATIALREACT\n"
+    )
+    grid = _hand_text("", [0.2, 0.0, 0.0, 0.0])[1:]  # PRSITY ANGLEX DL DT
+    # NPARENT, JPARENT, SPTLRCT, FODRW, CONC
+    mobile = " 1\n" + _hand_text("", [2, 0.8, 0.0, 0.0])[1:]
+    immobile = " 0\n" + _hand_text("", [0.05, 5.0])[1:]  # NPARENT FODRW IMCONC
+    return head + grid + mobile + immobile
+
+
+def _imm_parent_flopy(ws, factor):
+    ml = _eng_model(ws, IMM_PARENT_BCT)
+    MfUsgDpt(
+        ml,
+        idptcon=77,
+        unitnumber=158,
+        **ENG,
+        ifodim=1,
+        fodrwim=[0.0, 0.05],
+        concim=[0.0, 5.0],
+        sptlrctim=[[factor], 0],
+    )
+    return _eng_run(ml, only_281=IMM_2_81)
+
+
+@requires_usgt
+def test_b2_engine_imm_parent_flopy_equals_hand(function_tmpdir):
+    ml = _eng_model(function_tmpdir / "hand", IMM_PARENT_BCT)
+    MfUsgDpt(ml, filenames="manual.dpt", concim=0.0, sptlrctim=[[0.0], 0])
+    # PHIF PRSITYIM DDTTR; mobile: SPTLRCTIM FODRWIM CONCIM; immobile: FODRWIM
+    # CONCIM
+    values = [0.4, 0.2, 0.05, 0.5, 0.0, 0.0, 0.05, 5.0]
+    hand = _eng_run(
+        ml,
+        _hand_text("0 77 1 0 0 0 1", values),
+        hand_bct="# hand-written BCT\n" + _imm_parent_bct_hand(),
+        only_281=IMM_2_81,
+    )
+    flopy = _imm_parent_flopy(function_tmpdir / "flopy", 0.5)
+    assert flopy[:2] == hand[:2]
+    assert np.all(_last(hand[1], 2)[0] > 1.0)  # generated from the parent
+
+
+@requires_usgt
+def test_b2_engine_imm_parent_sensitivity(function_tmpdir):
+    a = _imm_parent_flopy(function_tmpdir / "a", 0.5)
+    b = _imm_parent_flopy(function_tmpdir / "b", 0.9)
+    cim_a, cim_b = _last(a[1], 2), _last(b[1], 2)
+    assert np.all(cim_b[0] > cim_a[0] + 1.0e-3)  # more of the parent generated
+    assert np.array_equal(cim_a[1], cim_b[1])  # the parent itself is unchanged
