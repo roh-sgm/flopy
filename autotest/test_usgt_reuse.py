@@ -6,8 +6,10 @@ USG-T 2.8.1 (2.7.0 runs the same files):
   RECH read is multiplied by AREA (:390-397) and, with RTS, RECHSV = RECH and
   RECH = RECHSV + RTS rate (:429-442), so reading RECH again in a period
   that reused it changes the flow. RECH(MXNDRCH) is allocated without a
-  value (:151): on DISU, a period that reuses RECH with more IRCH nodes than
-  the last RECH read uses positions never read.
+  value and a read sets positions 1..NIRCH only (:151, :318): on DISU, a
+  period that reuses RECH takes each position from the last RECH that had
+  it, and with more IRCH nodes than any RECH read so far uses positions
+  never read.
 - EVT RP: INIEVT is read only with NEVTOP=2 (gwf2evt8u1.f :228-246); INSURF,
   INEVTR, INEXDP and INIEVT < 0 reuse SURF, EVTR, EXDP and IEVT (:250-254,
   :273-277, :336-340, :361-365). On a structured grid the flow uses
@@ -20,9 +22,10 @@ USG-T 2.8.1 (2.7.0 runs the same files):
   IETS has no EVT/ETS transport term, and a structured count below
   NROW*NCOL leaves the other cells without it.
 - gwf2ets8u1.f :192-193 does not take NLAY from GLOBAL, so on a structured
-  grid the IETS layer check (:357) stops the 2.8.1 engine with NETSOP=2:
-  ETS on DIS runs here with NETSOP=1 only, NETSOP=2 on DIS is checked by
-  input and output only.
+  grid the IETS layer check (:357) uses an NLAY without a value; with
+  NETSOP=2 it stopped the 2.8.1 and 2.7.0 builds tested: ETS on DIS runs
+  here with NETSOP=1 only, NETSOP=2 on DIS is checked by input and output
+  only.
 """
 
 import re
@@ -567,6 +570,63 @@ def test_rch_disu_rech_reuse_irch_grows_rejected(function_tmpdir):
     assert not (function_tmpdir / "w.rch").exists()
 
 
+def _sg3_text(mode="flow", p1=(4.0e-3, 5.0e-3)):
+    """DISU NRCHOP 2: periods 1 and 2 read RECH and IRCH of 5 and 3 nodes,
+    period 3 reads IRCH of 5 nodes and reuses RECH (-1 5): USG-T takes RECH
+    positions 1-3 from period 2 and 4-5 from period 1 (gwf2rch8u1.f :151,
+    :318). p1: RECH of nodes 4 and 5 in period 1. mode conc: CONC, MCOMP 1
+    and INCONC in every period; rts: RTS with 2 zones read in period 1."""
+    head = {"flow": " 2 50\n", "conc": " 2 50 CONC\n", "rts": " 2 50 RTS 2\n"}
+    text = "# RCH\n" + head[mode] + f" {N}\n" + (" 1\n" if mode == "conc" else "")
+    inconc = " INCONC" if mode == "conc" else ""
+    text += f" 0 {N}" + (" INRCHZONES 2" if mode == "rts" else "") + inconc
+    text += "\n" + _blk([1.0e-3, 2.0e-3, 3.0e-3, *p1]) + _iblk(range(1, N + 1))
+    text += _iblk(_ZN) if mode == "rts" else ""
+    text += _blk([2.0] * N) if mode == "conc" else ""
+    text += f" 0 3{inconc}\n" + _blk([6.0e-3, 7.0e-3, 8.0e-3]) + _iblk([1, 2, 3])
+    text += _blk([3.0] * 3) if mode == "conc" else ""
+    text += f" -1 {N}{inconc}\n" + _iblk(range(1, N + 1))
+    return text + (_blk([4.0] * N) if mode == "conc" else "")
+
+
+@pytest.mark.parametrize("mode", ["flow", "conc", "rts"])
+def test_rch_disu_rech_reuse_earlier_positions(function_tmpdir, mode):
+    """H1: IRCH of 5, 3 and 5 nodes with RECH read in periods 1 (5 values)
+    and 2 (3 values) and reused in period 3, where USG-T takes RECH
+    positions 4 and 5 from period 1: FloPy writes the same records and the
+    reloaded package has the same RECH and IRCH."""
+    mcomp = 1 if mode == "conc" else 0
+    ml = _model(function_tmpdir / "a", "disu", mcomp=mcomp)
+    (function_tmpdir / "a" / "t.rch").write_text(_sg3_text(mode))
+    rch = _load(MfUsgRch, function_tmpdir / "a" / "t.rch", ml)
+    out, _ = _write(rch, function_tmpdir / "a" / "w.rch")
+    assert [_norm(r, 1)[:2] for r in _written_records(out)] == [
+        ["R", 5],
+        ["R", 3],
+        ["U", 5],
+    ]
+    ml2 = _model(function_tmpdir / "b", "disu", mcomp=mcomp)
+    (function_tmpdir / "b" / "t.rch").write_text(out)
+    rch2 = _load(MfUsgRch, function_tmpdir / "b" / "t.rch", ml2)
+    _same_arrays(_arrays(rch, ["rech", "irch"]), _arrays(rch2, ["rech", "irch"]))
+    assert sorted(rch2.rech.transient_2ds) == [0, 1]
+
+
+def test_rch_disu_rech_reuse_positions_never_read_rejected(function_tmpdir):
+    """RECH read with 4 values and then 3, IRCH of 5 nodes with RECH reused:
+    no RECH read set position 5 (gwf2rch8u1.f :151, :318); ValueError,
+    with the most values read, before the file is opened."""
+    ml = _model(function_tmpdir, "disu")
+    text = "# RCH\n 2 50\n 5\n 0 4\n" + _blk([1.0e-3] * 4) + _iblk([1, 2, 3, 4])
+    text += " 0 3\n" + _blk([2.0e-3] * 3) + _iblk([1, 2, 3])
+    (function_tmpdir / "t.rch").write_text(text + " -1 5\n" + _iblk(range(1, 6)))
+    rch = _load(MfUsgRch, function_tmpdir / "t.rch", ml)
+    rch.fn_path = str(function_tmpdir / "w.rch")
+    with pytest.raises(ValueError, match=r"5 nodes but RECH is reused with 4 "):
+        rch.write_file(check=False)
+    assert not (function_tmpdir / "w.rch").exists()
+
+
 # ------------------------- N6 (R-001): what the upstream classes load
 def _r001_case(p, form, grid):
     """Package text, extra files and name-file lines of a flow-only file
@@ -876,3 +936,42 @@ def test_usgt_exe_rch_disu_rech_reuse_irch_shrinks(function_tmpdir):
     rh = _run(function_tmpdir / "h")
     assert _run(function_tmpdir / "w") == rh
     assert _run(function_tmpdir / "x")["hds"] != rh["hds"]
+
+
+def _rch_rates(ws):
+    """Recharge rate in (listing) at the end of each time step, by stress
+    period."""
+    rates, kper = {}, None
+    for ln in (Path(ws) / "t.list").read_text().splitlines():
+        if "VOLUMETRIC BUDGET FOR ENTIRE MODEL" in ln:
+            kper = int(ln.split()[-1])
+        elif kper and "RECHARGE =" in ln:
+            rates.setdefault(kper, []).append(float(ln.split()[-1]))
+            kper = None
+    return rates
+
+
+@requires_usgt
+@pytest.mark.parametrize("mode", ["flow", "conc", "rts"])
+def test_usgt_exe_rch_disu_rech_reuse_earlier_positions(function_tmpdir, mode):
+    """H1: IRCH of 5, 3 and 5 nodes, RECH read in periods 1 and 2 and reused
+    in period 3: the file FloPy writes gives the result of the hand file,
+    and the recharge of period 3 changes with the RECH of nodes 4 and 5
+    read in period 1 while the one of period 2 does not."""
+    kw = {"mcomp": 1 if mode == "conc" else 0, "rts": mode == "rts"}
+    other = _sg3_text(mode, (9.0e-3, 1.0e-2))
+    _case_dir(function_tmpdir / "h", "rch", "disu", _sg3_text(mode), **kw)
+    _flopy_dir(function_tmpdir / "w", "rch", "disu", _sg3_text(mode), **kw)
+    _case_dir(function_tmpdir / "x", "rch", "disu", other, **kw)
+    rh = _run(function_tmpdir / "h")
+    assert _run(function_tmpdir / "w") == rh
+    _run(function_tmpdir / "x")
+    qh = _rch_rates(function_tmpdir / "h")
+    qx = _rch_rates(function_tmpdir / "x")
+    assert qx[2] == qh[2]
+    assert qx[3] != qh[3]
+    if mode != "rts":
+        # node 1 is CHD (no recharge): 1.5 from positions 2-3 of period 2,
+        # and in period 3 also 0.9 from positions 4-5 of period 1
+        np.testing.assert_allclose(qh[2], 1.5)
+        np.testing.assert_allclose(qh[3], 2.4)

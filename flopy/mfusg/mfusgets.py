@@ -123,11 +123,11 @@ class MfUsgEts(Package):
         structured value below NROW*NCOL, gives a warning at write time. A
         negative value in a period with ievt data, a value >= 0 in a period
         without it, or, with transport, a value above NROW*NCOL raises
-        ValueError at write time. USG-T 2.8.1 stops on a structured grid
-        with netsop=2 when it checks the IETS layers: the reader does not
-        take NLAY from the grid (gwf2ets8u1.f :192-193, :357); FloPy writes
-        the file but such a model does not run with that engine (default is
-        None).
+        ValueError at write time. On a structured grid with netsop=2 the
+        IETS layer check of USG-T (gwf2ets8u1.f :357) uses an NLAY that the
+        reader does not take from the grid (:192-193); the 2.8.1 and 2.7.0
+        builds tested stop there, so FloPy writes the file but such a model
+        did not run with them (default is None).
 
     parameters : flopy.modflow.ModflowParBc or dict or None
         ETS array-parameter definitions. Set by :meth:`load` as a parsed

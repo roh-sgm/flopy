@@ -284,6 +284,7 @@ def _disu_irch_plan(
     plan = []
     reuse = []
     nirch = None
+    nread = 0
     for kper in range(nper):
         u2d = irch.transient_2ds.get(kper)
         if u2d is not None:
@@ -324,13 +325,16 @@ def _disu_irch_plan(
                 f"rech of stress period {kper + 1} has {rech[kper].array.size} "
                 f"values; IRCH has {nirch} nodes"
             )
-        # RECH(MXNDRCH) has no value before it is read (gwf2rch8u1.f :151):
-        # a reuse with fewer IRCH nodes takes the first positions of the
-        # RECH read, one with more takes positions that RECH did not set
-        if inrech < 0 and nirch > rech[kper].array.size:
+        # RECH(MXNDRCH) has no value before it is read and a read sets
+        # positions 1..NIRCH only (gwf2rch8u1.f :151, :318): a reuse takes
+        # the first NIRCH positions as the reads left them, so one with more
+        # IRCH nodes than any RECH read so far takes positions never set
+        if inrech >= 0:
+            nread = max(nread, rech[kper].array.size)
+        elif nirch > nread:
             raise ValueError(
                 f"IRCH of stress period {kper + 1} has {nirch} nodes but RECH is "
-                f"reused with {rech[kper].array.size} values: USG-T would take "
+                f"reused with {nread} values: USG-T would take "
                 "the recharge of the other nodes from RECH positions never "
                 "read (gwf2rch8u1.f :151); give rech for that period"
             )
@@ -469,10 +473,11 @@ class MfUsgRch(ModflowRch):
         RTS this matters: USG-T applies the current RTS record to every IRCH
         cell when it reads RECH (:429-442), not when it reuses it. On an
         unstructured grid with nrchop=2, a period that reuses RECH with an
-        irch of more nodes than the last rech raises ValueError at write
-        time (USG-T would take the recharge of the other nodes from RECH
-        positions never read, :151); with fewer nodes it takes the first
-        values of the last rech. USG-T multiplies RECH by the area of the
+        irch of more nodes than any rech read so far has values raises
+        ValueError at write time (USG-T would take the recharge of the other
+        nodes from RECH positions never read, :151); otherwise it takes each
+        position from the last rech that had it (a read sets positions
+        1..NIRCH only, :318). USG-T multiplies RECH by the area of the
         IRCH node when it reads it, not when it reuses it (:390-397), so a
         reuse with other nodes applies, by position, the volumetric rate
         computed with the nodes of the period in which RECH was read.
