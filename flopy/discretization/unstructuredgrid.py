@@ -1404,6 +1404,17 @@ class UnstructuredGrid(Grid):
         Returns
         -------
             An UnstructuredGrid
+
+        Notes
+        -----
+        A grid specification file can list the vertices of each cell as a
+        three-dimensional element, for example the four vertices of the cell
+        top followed by the four vertices of the cell bottom. The cell
+        vertices (``iverts``) of the returned grid keep the first vertex
+        listed at each (x, y) position, in the order of the file, and skip
+        any later vertex at the same position. Positions are compared for
+        exact equality. A cell whose listed vertices all have different
+        (x, y) positions keeps all of them.
         """
 
         with open(file_path) as file:
@@ -1459,7 +1470,14 @@ class UnstructuredGrid(Grid):
                 xcenters.append(xc)
                 ycenters.append(yc)
                 layers.append(lay)
-                iverts.append(verts)
+                plan = []
+                seen = set()
+                for vert in verts:
+                    xy = tuple(vertices[vert][1:])
+                    if xy not in seen:
+                        seen.add(xy)
+                        plan.append(vert)
+                iverts.append(plan)
                 top.append(max(elevs))
                 bot.append(min(elevs))
 
