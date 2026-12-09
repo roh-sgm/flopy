@@ -63,12 +63,31 @@ upstream flopy. They live here while testing continues.
   data of every period; they are not changed here. The upstream tests
   `test_usg_rch_evt_models*` now rewrite period 2 as a reuse, as in their input
   files.
-- Found in the shared FloPy code and not changed here: `Util2d.array` multiplies
-  an integer array by its factor also when the factor is 0, while USG-T does not
-  multiply an integer array by a 0 factor. An IRCH array read with `INTERNAL 0` is
-  loaded as zeros and written with factor 1; in the case run with a local USG-T
-  2.8.1 build (DISU, NRCHOP=2) the rewritten model had no recharge. The same
-  reading is used for IEVT and IETS.
+- Shared FloPy code changed (U-6): `Util2d.array` no longer multiplies an integer
+  (or bool) array by a 0 factor, as the MODFLOW-2005 and USG-T integer readers do
+  not (U2DINT `IF(ICONST.EQ.0)`, `utl7.f` :735; USG-T 2.8.1 `utl7u1.f` :1018 for
+  U1DINT and :1174 for U2DINT). An IRCH, IEVT or IETS array read with `INTERNAL 0`
+  (or OPEN/CLOSE, EXTERNAL, a fixed control record or binary data with factor 0)
+  now loads as the values in the file and is written with them and factor 1.
+  Before, it was loaded as zeros; in the case run with a local USG-T 2.8.1 build
+  (IRCH, DISU, NRCHOP=2) the rewritten model had no recharge. A CLN IBOUND read
+  with a 0 factor in INTERNAL, OPEN/CLOSE, EXTERNAL or fixed form is also loaded
+  as the values in the file; it has no binary form (U1DINT sets the array to the
+  constant when the unit is 0 or less, `utl7u1.f` :987-991). Run with local USG-T
+  2.8.1 and 2.7.0 builds (`test_usgt_int_factor.py`: hand-written file = file
+  FloPy loads and writes again, in every control record form, plus sensitivity,
+  on DISU, and on DIS for IRCH and IEVT). IETS on DIS is tested in load and write
+  only (the local 2.8.1 and 2.7.0 builds stop on any IETS there, see ETS). Load
+  and write tests with factor 0 also cover the other integer arrays of the USG
+  packages (BAS IBOUND, DISU NODLAY/IAC/JA/IVC, CLN NNDCLN/IA/JA/IB0/ICBUND, BCT
+  ICBUND/JPARENT/IAWIZONMAP, DPF, DPT, MDT, TABRICH, LAK, RCH IZNRCH).
+- Not read as USG-T reads them (shared FloPy code, not changed): a 1-D integer
+  array (U1DINT) read with a negative unit, which USG-T sets to the constant
+  (`utl7u1.f` :987-991) and FloPy reads as binary data; a fixed control record
+  with a blank factor field, which USG-T reads as 0 and `Util2d.load` rejects; an
+  integer binary array, which FloPy writes with a header and `Util2d.load_bin`
+  reads without one (not run with USG-T). `Util2d.__setitem__` applies a factor
+  other than 0 and 1 twice.
 - Run with local USG-T 2.8.1 and 2.7.0 builds (`test_usgt_reuse.py`: FloPy file =
   hand-written file, plus sensitivity): NRCHOP 1 to 3 with CONC and RTS, NEVTOP 1
   to 3 and NETSOP 1 to 3 on DISU; NRCHOP 2, NEVTOP 2 and NETSOP 1 on one-layer
@@ -170,9 +189,10 @@ upstream flopy. They live here while testing continues.
   :987-991) and `Util2d.load` fails on; a HEAD value with an exponent without a
   letter (`1.0+1`), which USG-T reads with F30.0 (`utl7u1.f` :106) and `load`
   rejects. A CLN IBOUND with a 0 factor read with OPEN/CLOSE, EXTERNAL or a fixed
-  control record has no test.
-- `Util2d.array` multiplies an integer array by a 0 factor (shared FloPy code);
-  the CLN reader and the check work around it and do not change `Util2d`.
+  control record is run with the engine (`test_usgt_exe_cln_ibound_factor0_forms`
+  in `test_usgt_int_factor.py`).
+- The CLN reader and the check read `Util2d.array` again, which no longer applies
+  a 0 factor to an integer array (U-6, see RCH above).
 - Run with local USG-T 2.8.1 and 2.7.0 builds (`test_usgt_cln_transient.py`): the
   FloPy file and a hand-written file in free and fixed format give the same
   heads, a changed record changes the result, and a file whose CLN IBOUND is read
