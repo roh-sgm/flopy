@@ -1414,7 +1414,13 @@ class UnstructuredGrid(Grid):
         listed at each (x, y) position, in the order of the file, and skip
         any later vertex at the same position. Positions are compared for
         exact equality. A cell whose listed vertices all have different
-        (x, y) positions keeps all of them.
+        (x, y) positions keeps all of them. The first vertex listed at each
+        position is assumed to go around the cell outline in order.
+
+        The top and bottom of each cell are the highest and lowest elevation
+        of its listed vertices. Where the layer surfaces are not flat, the
+        elevation ranges of cells in adjacent layers can overlap, and
+        ``intersect`` with ``z`` can return the cell of the layer above.
         """
 
         with open(file_path) as file:

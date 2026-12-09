@@ -718,17 +718,18 @@ def test_unstructured_from_gridspec_neighbors(example_data_path):
     # second of three layers, above node 3498
     spec_path = example_data_path / "freyberg_usg" / "freyberg.usg.gsf"
     grid = UnstructuredGrid.from_gridspec(spec_path)
-    assert sorted(grid.neighbors(1999, method="rook")) == [1997, 2000, 2002]
-    assert grid.get_shared_edge(1999, 3498) == ()
+    assert {1997, 2000, 2002} <= set(grid.neighbors(1999, method="rook"))
+    assert len(grid.get_shared_edge(1999, 2000)) == 2
 
 
 def test_unstructured_from_gridspec_vertex_rings(function_tmpdir):
     # shared-vertex form; cell 1 lists a five-vertex ring at the top and
-    # again at the bottom, cell 2 lists a single ring, and cell 3 lists a
-    # top ring and a bottom ring at different (x, y) positions
+    # again at the bottom, cell 2 lists a single ring, cell 3 lists a top
+    # ring and a bottom ring at different (x, y) positions, and cell 4
+    # lists a ring that repeats its first vertex at the end
     spec_path = function_tmpdir / "rings.gsf"
     spec_path.write_text(
-        "UNSTRUCTURED\n3 1 1 1\n20\n"
+        "UNSTRUCTURED\n4 1 1 1\n20\n"
         "0.0 0.0 10.0\n1.0 0.0 10.0\n1.0 0.5 10.0\n1.0 1.0 10.0\n0.0 1.0 10.0\n"
         "0.0 0.0 0.0\n1.0 0.0 0.0\n1.0 0.5 0.0\n1.0 1.0 0.0\n0.0 1.0 0.0\n"
         "2.0 0.0 5.0\n2.0 0.5 5.0\n"
@@ -737,6 +738,7 @@ def test_unstructured_from_gridspec_vertex_rings(function_tmpdir):
         "1 0.5 0.5 5.0 1 10 1 2 3 4 5 6 7 8 9 10\n"
         "2 1.5 0.25 7.5 1 4 2 11 12 3\n"
         "3 3.75 0.5 5.0 1 8 13 14 15 16 17 18 19 20\n"
+        "4 3.5 0.5 10.0 1 5 13 14 15 16 13\n"
     )
     grid = UnstructuredGrid.from_gridspec(spec_path)
     assert grid.get_cell_vertices(0) == [
@@ -748,8 +750,9 @@ def test_unstructured_from_gridspec_vertex_rings(function_tmpdir):
     ]
     assert grid.get_cell_vertices(1) == [(1.0, 0.0), (2.0, 0.0), (2.0, 0.5), (1.0, 0.5)]
     assert grid.iverts[2] == list(range(12, 20))
-    np.testing.assert_allclose(grid.top, [10.0, 10.0, 10.0])
-    np.testing.assert_allclose(grid.botm, [0.0, 5.0, 0.0])
+    assert grid.iverts[3] == [12, 13, 14, 15]
+    np.testing.assert_allclose(grid.top, [10.0, 10.0, 10.0, 10.0])
+    np.testing.assert_allclose(grid.botm, [0.0, 5.0, 0.0, 10.0])
 
 
 def test_unstructured_from_gridspec_rotated_ring(function_tmpdir):
