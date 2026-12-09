@@ -1396,6 +1396,13 @@ class UnstructuredGrid(Grid):
         """
         Create an UnstructuredGrid from a grid specification file.
 
+        The top and bottom of each cell are set to the highest and lowest
+        elevation among the vertices that the file lists for that cell.
+        These values can differ from the cell top and bottom elevations
+        used by the model, which are defined in its discretization input
+        (for example the ``top`` and ``bot`` arrays of a MODFLOW-USG DISU
+        package).
+
         Parameters
         ----------
         file_path : str or PathLike
