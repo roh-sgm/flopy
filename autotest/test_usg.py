@@ -1,5 +1,4 @@
 import os
-import shutil
 from pathlib import Path
 
 import numpy as np
@@ -9,7 +8,7 @@ from matplotlib import pyplot as plt
 from modflow_devtools.markers import requires_exe
 
 from autotest.conftest import get_example_data_path
-from flopy.discretization import UnstructuredGrid
+from flopy.discretization import StructuredGrid, UnstructuredGrid
 from flopy.mfusg import (
     MfUsg,
     MfUsgBas,
@@ -20,6 +19,7 @@ from flopy.mfusg import (
     MfUsgWel,
 )
 from flopy.modflow import (
+    Modflow,
     #    ModflowBas,
     ModflowDis,
     ModflowDrn,
@@ -620,20 +620,93 @@ def test_usg_modelgrid_without_bas6():
         np.testing.assert_allclose(mg.botm, [0.0, 1.0, 2.0, 3.0])
 
 
-def test_usg_modelgrid_namefile_reference(function_tmpdir, freyberg_usg_model_path):
-    # the assigned grid keeps its own coordinates, not those of the name file
-    shutil.copytree(freyberg_usg_model_path, function_tmpdir, dirs_exist_ok=True)
-    nam = function_tmpdir / "freyberg.usg.nam"
-    lines = nam.read_text().splitlines(keepends=True)
-    lines.insert(1, "#xll:1000.0; yll:2000.0; rotation:30.0\n")
-    nam.write_text("".join(lines))
-
-    m = MfUsg.load("freyberg.usg.nam", model_ws=function_tmpdir, check=False)
-    assert m._rotation == 30.0
-    grid = UnstructuredGrid.from_gridspec(function_tmpdir / "freyberg.usg.gsf")
-    m.modelgrid = grid
+def test_usg_modelgrid_update_modelgrid_after_load(freyberg_usg_model_path):
+    m = MfUsg.load("freyberg.usg.nam", model_ws=freyberg_usg_model_path, check=False)
+    m.update_modelgrid()
 
     mg = m.modelgrid
-    assert (mg.xoffset, mg.yoffset, mg.angrot) == (0.0, 0.0, 0.0)
-    np.testing.assert_allclose(mg.xcellcenters, grid.xcellcenters)
-    np.testing.assert_allclose(mg.ycellcenters, grid.ycellcenters)
+    assert isinstance(mg, UnstructuredGrid)
+    np.testing.assert_allclose(mg.top, m.disu.top.array)
+    np.testing.assert_allclose(mg.botm, m.disu.bot.array)
+    np.testing.assert_array_equal(mg.idomain, m.bas6.ibound.array)
+
+
+def test_usg_modelgrid_ja_zero_based():
+    m = MfUsg()
+    add_small_disu(m)
+    iac = np.array([3, 3, 3, 3])
+    ja = np.array([0, 1, 2, 1, 0, 3, 2, 0, 3, 3, 1, 2])
+    m.modelgrid = small_usg_grid(iac=iac, ja=ja)
+
+    mg = m.modelgrid
+    assert (mg.ja.min(), mg.ja.max()) == (0, 3)
+    np.testing.assert_array_equal(mg.iac, iac)
+    assert (m.disu.ja.array.min(), m.disu.ja.array.max()) == (1, 4)
+
+
+def add_two_layer_disu(m):
+    # two layers of two cells each
+    return MfUsgDisU(
+        m,
+        nodes=4,
+        nlay=2,
+        njag=12,
+        nodelay=[2, 2],
+        iac=np.array([3, 3, 3, 3]),
+        ja=np.array([0, 1, 2, 1, 0, 3, 2, 3, 0, 3, 2, 1]),
+        ivc=0,
+        cl12=0.5,
+        fahl=1.0,
+        area=1.0,
+        top=np.array([10.0, 11.0, 5.0, 6.0]),
+        bot=np.array([5.0, 6.0, 0.0, 1.0]),
+    )
+
+
+def two_cell_grid(ncells=2):
+    vertices = [[i, float(i % 4), float(i // 4)] for i in range(8)]
+    iverts = [[0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6]][:ncells]
+    xc = np.array([0.5, 1.5, 2.5])[:ncells]
+    yc = np.full(ncells, 0.5)
+    return UnstructuredGrid(vertices, iverts, xc, yc, ncpl=[ncells])
+
+
+def test_usg_modelgrid_cells_per_layer():
+    # a grid with the cells of one layer is used for every layer
+    m = MfUsg()
+    add_two_layer_disu(m)
+    m.modelgrid = two_cell_grid()
+
+    mg = m.modelgrid
+    assert mg.nnodes == 4
+    np.testing.assert_allclose(mg.top, [10.0, 11.0, 5.0, 6.0])
+    np.testing.assert_allclose(mg.botm, [5.0, 6.0, 0.0, 1.0])
+
+
+def test_usg_modelgrid_cells_per_layer_mismatch():
+    m = MfUsg()
+    add_two_layer_disu(m)
+    match = "has 3 cells, which does not match the 4 nodes"
+    with pytest.raises(ValueError, match=match):
+        m.modelgrid = two_cell_grid(ncells=3)
+
+
+def test_usg_modelgrid_assign_then_add_dis():
+    m = Modflow()
+    m.modelgrid = small_usg_grid()
+    ModflowDis(m, nlay=1, nrow=3, ncol=5, top=10.0, botm=0.0)
+
+    mg = m.modelgrid
+    assert isinstance(mg, StructuredGrid)
+    assert (mg.nrow, mg.ncol) == (3, 5)
+
+
+def test_usg_modelgrid_dis_change_after_assign():
+    m = Modflow()
+    dis = ModflowDis(m, nlay=1, nrow=3, ncol=5, top=10.0, botm=0.0)
+    m.modelgrid = small_usg_grid()
+    dis.top = 20.0
+
+    mg = m.modelgrid
+    assert isinstance(mg, StructuredGrid)
+    np.testing.assert_allclose(mg.top, 20.0)

@@ -274,7 +274,8 @@ class Modflow(BaseModel):
         DISU input does not contain. The model grid then takes the cell
         vertices, cell centers and coordinate reference of the assigned grid,
         and the cell elevations, idomain and connectivity of the DISU and
-        BAS6 packages. The assigned grid is not modified. If the grid is
+        BAS6 packages, with the ja array as zero-based node numbers. The
+        assigned grid is not modified. If the grid is
         assigned before the DISU package is added, the DISU package is used
         once it is added. A ValueError is raised if the number of cells of
         the assigned grid does not match the DISU package. Any other grid is
@@ -284,7 +285,11 @@ class Modflow(BaseModel):
             return self._modelgrid
 
         disu = self.get_package("disu")
-        if disu is None and isinstance(self._modelgrid, UnstructuredGrid):
+        if (
+            disu is None
+            and self.get_package("dis") is None
+            and isinstance(self._modelgrid, UnstructuredGrid)
+        ):
             # an assigned unstructured grid waits for the DISU package
             return self._modelgrid
 
@@ -320,7 +325,8 @@ class Modflow(BaseModel):
                 idomain=ibound,
                 lenuni=self.disu.lenuni,
                 iac=self.disu.iac.array,
-                ja=self.disu.ja.array,
+                # zero-based copy of the one-based DISU ja
+                ja=self.disu.ja.array - 1,
                 **common_kwargs,
             )
         else:
