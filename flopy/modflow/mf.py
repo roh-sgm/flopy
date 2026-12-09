@@ -280,6 +280,12 @@ class Modflow(BaseModel):
         once it is added. A ValueError is raised if the number of cells of
         the assigned grid does not match the DISU package. Any other grid is
         used as assigned.
+
+        When the model grid is built from a DISU package, its idomain is
+        taken from the BAS6 package and not from an assigned grid, so
+        without a BAS6 package the model grid has no idomain. After a change
+        to the DISU or BAS6 package, call update_modelgrid() so that the
+        model grid is rebuilt from the packages.
         """
         if not self._mg_resync:
             return self._modelgrid

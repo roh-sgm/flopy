@@ -710,3 +710,54 @@ def test_usg_modelgrid_dis_change_after_assign():
     mg = m.modelgrid
     assert isinstance(mg, StructuredGrid)
     np.testing.assert_allclose(mg.top, 20.0)
+
+
+def test_usg_modelgrid_lenuni():
+    m = MfUsg()
+    disu = add_small_disu(m)
+    m.modelgrid = small_usg_grid()
+
+    assert m.modelgrid.lenuni == disu.lenuni == 2
+
+
+def test_usg_modelgrid_assign_invalid_grid():
+    # a grid without cell vertices is used as assigned
+    m = MfUsg()
+    add_small_disu(m)
+    grid = UnstructuredGrid(
+        xcenters=np.array([0.5, 1.5, 0.5, 1.5]),
+        ycenters=np.array([0.5, 0.5, 1.5, 1.5]),
+        ncpl=[4],
+        top=np.full(4, 100.0),
+        botm=np.full(4, -100.0),
+    )
+    assert not grid.is_valid
+    m.modelgrid = grid
+
+    assert m.modelgrid is grid
+
+
+def test_usg_modelgrid_assign_with_dis():
+    # with a DIS package, an assigned unstructured grid is used as assigned
+    m = Modflow()
+    ModflowDis(m, nlay=1, nrow=3, ncol=5, top=10.0, botm=0.0)
+    grid = small_usg_grid()
+    m.modelgrid = grid
+
+    assert m.modelgrid is grid
+
+
+def test_usg_modelgrid_update_modelgrid_with_bas6():
+    m = MfUsg()
+    add_small_disu(m)
+    MfUsgBas(m, ibound=1, strt=5.0)
+    m.modelgrid = small_usg_grid()
+    np.testing.assert_allclose(m.modelgrid.top, [10.0, 11.0, 12.0, 13.0])
+
+    m.disu.top = np.array([20.0, 21.0, 22.0, 23.0])
+    m.update_modelgrid()
+    np.testing.assert_allclose(m.modelgrid.top, [20.0, 21.0, 22.0, 23.0])
+
+    m.bas6.ibound = np.array([1, 0, 1, 1])
+    m.update_modelgrid()
+    np.testing.assert_array_equal(np.ravel(m.modelgrid.idomain), [1, 0, 1, 1])
