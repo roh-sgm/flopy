@@ -530,7 +530,7 @@ def _load_int_record(ws, form, cnstnt):
         lines = f"EXTERNAL 50 {cnstnt} (FREE) -1\n"
     elif form == "fixed":
         # LOCAT is the unit of the file being read, so the data follow
-        lines = f"{11:10d}{cnstnt:10d}{'(FREE)':>20s}{-1:10d}\n{text}"
+        lines = f"{11:10d}{cnstnt:10d}{'(FREE)':20s}{-1:10d}\n{text}"
     elif form == "binary":
         data = np.array(INT_VALUES, dtype=np.int32).tobytes()
         (ws / "a.bin").write_bytes(data)
