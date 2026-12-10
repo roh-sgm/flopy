@@ -262,9 +262,10 @@ class MfUsgCln(Package):
     (utl7u1.f :692, :757, :830, :894). With BAS DPIN or DPIO, strt and
     conc are float64. Arrays read from a binary file are written as text.
 
-    A comma or a tab inside a fixed format field raises ValueError. USG-T
-    ends a field at a comma, so later fields may get other values, and
-    stops at a tab.
+    A comma or a tab inside a fixed format field raises ValueError. For a
+    comma this is a limit of FloPy, which does not implement the Fortran rule
+    that a comma ends a fixed format field. USG-T ends a field at a comma, so
+    later fields may get other values, and stops at a tab.
 
     Examples
     --------
@@ -1904,6 +1905,19 @@ def _fixed_fields(line, layout, name):
     values = []
     for i, kind in enumerate(layout):
         field = line[10 * i : 10 * i + 10]
+        if "," in field:
+            raise ValueError(
+                f"MfUsgCln: {name}: field {i + 1} {field!r} has a comma: FloPy "
+                "does not implement the Fortran rule that a comma ends a fixed "
+                "format field; write the record in 10-column fields or use BAS "
+                "FREE"
+            )
+        if "\t" in field:
+            raise ValueError(
+                f"MfUsgCln: {name}: field {i + 1} {field!r} has a tab: FloPy "
+                "does not read a tab in a fixed format field; write the record in "
+                "10-column fields or use BAS FREE"
+            )
         text = field.replace(" ", "")
         if kind == "I":
             try:

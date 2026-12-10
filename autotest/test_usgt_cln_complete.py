@@ -827,6 +827,34 @@ def test_cln_fixed_field_rejected(field, kind):
         _fixed_fields(field, kind, "probe")
 
 
+@pytest.mark.parametrize(
+    "field, kind, match",
+    [
+        ("    1,    ", "I", "has a comma: FloPy does not implement"),
+        ("   5.0,   ", "F", "has a comma: FloPy does not implement"),
+        ("\t        5", "I", "has a tab"),
+        ("   5.0\t   ", "F", "has a tab"),
+    ],
+    ids=["comma_i", "comma_f", "tab_i", "tab_f"],
+)
+def test_cln_fixed_field_comma_or_tab_rejected(field, kind, match):
+    """A comma ends a fixed format field in Fortran; FloPy does not
+    implement that rule and rejects the record, also with a tab."""
+    from flopy.mfusg.mfusgcln import _fixed_fields
+
+    with pytest.raises(ValueError, match=f"probe: field 1 '.*' {match}"):
+        _fixed_fields(field, kind, "probe")
+
+
+def test_cln_fixed_record_with_comma_rejected(function_tmpdir):
+    """A comma in the FLENGW field of a fixed format CLN-GW record."""
+    record = _fixed_gwc(GWC_Y[0])
+    assert Y_HAND_FIXED.count(record) == 1
+    text = Y_HAND_FIXED.replace(record, record[:40] + "   10.0,  " + record[50:])
+    with pytest.raises(ValueError, match=r"property record: field 5 .* has a comma"):
+        _load(text, function_tmpdir, free=False)
+
+
 # fixed format CLN as USG-T reads it: GRAVITY after column 80, FLENG and
 # FELEV of node 2 without a blank between them, FELEV of node 3 and FRAD
 # without a decimal point, FSKIN and FLENG of connection 2 joined
