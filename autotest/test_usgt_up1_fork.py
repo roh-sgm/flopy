@@ -8,7 +8,9 @@ IBOUND array of the model grid come from the DISU and BAS6 input
 (gwf2basu1.f, SDIS2GLO8AR and SGWF2DIS8UR).
 """
 
+import gc
 import inspect
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -17,8 +19,8 @@ import pytest
 from autotest.usgt_exe import USGT_EXE, requires_usgt
 from flopy.discretization import UnstructuredGrid
 from flopy.mbase import run_model
-from flopy.mfusg import MfUsg, MfUsgGsf, MfUsgLpf, MfUsgOc, MfUsgSms
-from flopy.modflow import ModflowDis
+from flopy.mfusg import MfUsg, MfUsgDisU, MfUsgGsf, MfUsgLpf, MfUsgOc, MfUsgSms
+from flopy.modflow import ModflowBas, ModflowDis
 from flopy.utils import HeadUFile
 
 # name: (GSF text, expected iverts, {split_vertices: (top, botm)})
@@ -289,3 +291,62 @@ def test_usgt_exe_modelgrid_assigned_disu_run(function_tmpdir):
     flow_model(nam6, ws_out=function_tmpdir / "grid6", grid=grid)
     heads6 = run_heads(function_tmpdir / "grid6")
     np.testing.assert_allclose(heads6, [10.0, 8.0, 8.0, 6.0], atol=1e-6)
+
+
+def disu_model(ws, grid=None):
+    """Model with the 4-node DISU package; grid, if given, is assigned before
+    the DISU package is created, so it is not checked against it."""
+    m = MfUsg(modelname="m", model_ws=str(ws))
+    if grid is not None:
+        m.modelgrid = grid
+    MfUsgDisU(
+        m,
+        nodes=4,
+        nlay=1,
+        njag=12,
+        ivsd=0,
+        iac=[3, 3, 3, 3],
+        ja=np.array([0, 1, 2, 1, 0, 3, 2, 0, 3, 3, 1, 2]),
+        cl12=0.5,
+        fahl=1.0,
+        nodelay=[4],
+        top=[10.0, 11.0, 12.0, 13.0],
+        bot=[0.0, 1.0, 2.0, 3.0],
+        area=1.0,
+        lenuni=2,
+    )
+    ModflowBas(m, ibound=[-1, 1, 1, -1], strt=10.0)
+    return m
+
+
+def write_and_collect(m, match):
+    """Write the model, expect a ValueError and return the ResourceWarnings."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with pytest.raises(ValueError, match=match):
+            m.write_input()
+        gc.collect()
+    return [str(w.message) for w in caught if issubclass(w.category, ResourceWarning)]
+
+
+def test_usgt_write_unmatched_grid_no_name_file(function_tmpdir):
+    # 2 grid cells against 4 DISU nodes: the error comes before the name file
+    # is opened
+    src = function_tmpdir / "two_quads.gsf"
+    src.write_text(TWO_QUADS_GSF)
+    m = disu_model(function_tmpdir, grid=UnstructuredGrid.from_gridspec(src))
+    leaks = write_and_collect(m, "2 cells, which does not match the 4 nodes")
+    assert leaks == []
+    assert not (function_tmpdir / "m.nam").exists()
+
+
+def test_usgt_write_name_file_error_closes_file(function_tmpdir, monkeypatch):
+    # an error after the name file is opened does not leave it open
+    m = disu_model(function_tmpdir)
+
+    def fail():
+        raise ValueError("name file entries")
+
+    monkeypatch.setattr(m, "get_name_file_entries", fail)
+    leaks = write_and_collect(m, "name file entries")
+    assert leaks == []
