@@ -1423,6 +1423,9 @@ class UnstructuredGrid(Grid):
             representative top/bottom elevation.  This corrects the apparent
             layer thickness for cells on tilted layers.  Default is False
             (original behaviour: max/min of all vertex z-values).
+            When True, this mean replaces the highest and lowest elevation
+            described above; the cell vertices (``iverts``) are the same for
+            both values.
 
         Returns
         -------
