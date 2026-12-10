@@ -509,6 +509,18 @@ def test_cln_comment_lines_and_options_blanks(function_tmpdir):
     np.testing.assert_array_equal(cln.cln_gen[0][2], [[0, 0, 0, 0], [1, 2, 3, 4]])
 
 
+def test_cln_options_separated_by_commas(function_tmpdir):
+    """URWORD also separates the OPTIONS words at commas
+    ("OPTIONS,PRINTIAJA", utl7u1.f :52-54)."""
+    head = "# CLN network written by hand\n"
+    assert Y_HAND_FREE.startswith(head)
+    text = Y_HAND_FREE.replace(head, head + "OPTIONS,PRINTIAJA\n")
+    cln = _load(text, function_tmpdir)
+    assert cln.printiaja and not cln.transient and not cln.processccf
+    assert cln.clncon == Y_CLNCON
+    assert _rewrite(cln).splitlines()[1].split() == ["OPTIONS", "PRINTIAJA"]
+
+
 def test_cln_gravity_viscosity_precision(function_tmpdir):
     """GRAVITY and VISCOSITY are written with nine significant digits: the
     single precision value USG-T keeps (REAL GRAV, VISK, gmodules.f :195,
@@ -1555,6 +1567,25 @@ def test_cln_engine_printiaja(function_tmpdir, option):
     assert len(heads) == 1
     assert [int(v) for v in lines[heads[0] + 1].split()] == [1, 3, 7, 9, 11]
     assert lines[heads[0] + 2].split()[-1] == "10"  # NJA_CLN
+
+
+@requires_usgt
+def test_cln_engine_options_separated_by_commas(function_tmpdir):
+    """OPTIONS,PRINTIAJA: USG-T prints IA_CLN; FloPy reads PRINTIAJA and
+    the file it writes gives the same heads and prints the same IA_CLN."""
+    ws = Path(function_tmpdir) / "hand"
+    ml = _disu(ws, exe=USGT_EXE)
+    _network(ml)
+    ml.write_input()
+    head = "# CLN network written by hand\n"
+    (ws / "m.cln").write_text(Y_HAND_FREE.replace(head, head + "OPTIONS,PRINTIAJA\n"))
+    hand, flopy_out, m = _engine_hand_vs_flopy(ws)
+    assert m.cln.printiaja and flopy_out == hand
+    for d in (ws, ws / "flopy"):
+        lines = (d / "m.list").read_text().splitlines()
+        heads = [k for k, ln in enumerate(lines) if "IA_CLN IS BELOW" in ln]
+        assert len(heads) == 1
+        assert [int(v) for v in lines[heads[0] + 1].split()] == [1, 3, 7, 9, 11]
 
 
 @requires_usgt

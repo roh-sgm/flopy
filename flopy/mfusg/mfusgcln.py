@@ -228,7 +228,8 @@ class MfUsgCln(Package):
     is not read, as USG-T 2.8.1 does (U1DINT, utl7u1.f :957-958, :973,
     :987-994); ``load`` warns (UserWarning) and they are written as
     CONSTANT. Comment lines are lines with a "#" in column 1 (URDCOM,
-    utl7u1.f :335-348); OPTIONS may follow blanks.
+    utl7u1.f :335-348); OPTIONS may follow blanks, and its words are
+    separated at blanks and commas (URWORD).
 
     Not supported (NotImplementedError on write, a guard, not support): a
     RECTANGULAR section in fixed format (BAS without FREE), which USG-T
@@ -1210,8 +1211,9 @@ class MfUsgCln(Package):
         processccf = False
         iclngwcb = 0
         line = MfUsgCln._urdcom(f_obj).upper()
-        if line.split()[:1] == ["OPTIONS"]:
-            line_text = line.strip().split()
+        # URWORD separates words by blanks, commas and tabs (utl7u1.f :52-54)
+        if line.replace(",", " ").split()[:1] == ["OPTIONS"]:
+            line_text = line.replace(",", " ").split()
             transient = bool("TRANSIENT" in line_text)
             printiaja = bool("PRINTIAJA" in line_text)
             processccf = bool("PROCESSCCF" in line_text)
