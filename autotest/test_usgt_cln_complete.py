@@ -1856,3 +1856,37 @@ def test_cln_engine_strt_binary_sensitivity(function_tmpdir):
         _engine_hand_vs_flopy(ws)
         heads.append(_clnhd(ws / "m.clnhd"))
     assert heads[1][0] == 8.0 and not np.allclose(heads[0], heads[1])
+
+
+def test_cln_and_dpf_with_classic_bas(function_tmpdir):
+    """MfUsgCln and MfUsgDpf with the classic ModflowBas, which has no
+    double_prec or double_io: single precision, written and read again."""
+    from flopy.mfusg import MfUsgBcf, MfUsgDpf
+    from flopy.modflow import ModflowBas
+
+    ml = MfUsg(modelname="cb", model_ws=function_tmpdir, structured=True)
+    ModflowDis(ml, nlay=1, nrow=10, ncol=10, top=0.0, botm=-10.0)
+    ModflowBas(ml, ibound=1, strt=10.0)
+    MfUsgBcf(ml)
+    MfUsgDpf(ml)
+    MfUsgCln(
+        ml,
+        ncln=1,
+        iclnnds=-1,
+        nndcln=2,
+        nclngwc=2,
+        node_prop=[
+            [1, 1, 0, 10.0, 0.0, 1.57, 0, 0],
+            [2, 1, 0, 10.0, -20.0, 1.57, 0, 0],
+        ],
+        cln_gwc=[[1, 1, 5, 5, 0, 0, 10.0, 1.0, 0], [2, 1, 5, 6, 0, 0, 10.0, 1.0, 0]],
+        cln_circ=[[1, 0.5, 3.23e10]],
+        strt=[10.0, 30.0],
+    )
+    assert MfUsgDpf._hnewim_dtype(ml) == np.float32
+    ml.write_input()
+
+    m2 = MfUsg.load("cb.nam", model_ws=function_tmpdir, check=False)
+    cln = m2.get_package("CLN")
+    assert cln is not None and cln.strt.array.dtype == np.float32
+    np.testing.assert_allclose(cln.strt.array.ravel(), [10.0, 30.0])

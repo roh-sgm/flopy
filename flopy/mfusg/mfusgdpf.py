@@ -671,7 +671,9 @@ class MfUsgDpf(Package):
         """
         bas = model.get_package("BAS6")
         if bas is not None:
-            double = bas.double_prec or bas.double_io
+            double = getattr(bas, "double_prec", False) or getattr(
+                bas, "double_io", False
+            )
         else:
             opts = []
             for item in (ext_unit_dict or {}).values():
