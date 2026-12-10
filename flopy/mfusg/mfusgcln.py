@@ -30,6 +30,7 @@ from ..utils.utils_def import get_open_file_object
 from ._usgt_returnflow import write_u1dint_list
 from .cln_dtypes import MfUsgClnDtypes
 from .mfusg import MfUsg, fmt_string
+from .mfusgdpf import MfUsgDpf
 
 
 class MfUsgCln(Package):
@@ -249,11 +250,17 @@ class MfUsgCln(Package):
     Fixed format records are written with three significant digits
     (%10.2e).
 
+    Real arrays (strt, dll, dlm, sptlrct, zodrw, fodrw and conc) read with
+    a negative unit (EXTERNAL or a fixed format LOCAT) are read as USG-T
+    reads them: binary data with a header, without the multiplier (``load``
+    warns when it is not 1), REAL*8 for strt and conc with BAS DPIN or DPIO
+    (U1DREL and U1DREL8, utl7u1.f :714-733, :852-871; cln2basu1.f
+    :690-705); binary data through OPEN/CLOSE or a positive unit raises
+    ValueError. With BAS DPIN or DPIO, strt and conc are float64. Arrays
+    read from a binary file are written as text.
+
     Not read as USG-T reads them: a comma or a tab inside a fixed format
-    field (not checked); real arrays read with a negative unit,
-    which USG-T reads as binary with a header (U1DREL and U1DREL8, utl7u1.f
-    :714-733, :852-869); and strt with BAS DPIN, read as double precision
-    (cln2basu1.f :690-711) and kept as float32.
+    field (not checked).
 
     Examples
     --------
@@ -445,10 +452,13 @@ class MfUsgCln(Package):
             locat=self.unit_number[0],
         )
 
+        # strt and conc are read with U1DREL8 with BAS DPIN or DPIO (IDPIN=1,
+        # cln2basu1.f :690-705, glo2btnu1.f :2147-2154); a Util2d keeps its own
+        real8 = MfUsgDpf._hnewim_dtype(model)
         self.strt = Util2d(
             model,
             (self.nclnnds,),
-            np.float32,
+            real8,
             strt,
             name="strt",
             locat=self.unit_number[0],
@@ -550,7 +560,7 @@ class MfUsgCln(Package):
                 self.conc[icomp] = Util2d(
                     model,
                     (self.nclnnds,),
-                    np.float32,
+                    real8,
                     conc[icomp],
                     name="conc",
                     locat=self.unit_number[0],
@@ -1095,7 +1105,7 @@ class MfUsgCln(Package):
 
         if model.verbose:
             print("   Reading strt...")
-        strt = Util2d.load(f, model, (nclnnds, 1), np.float32, "strt", ext_unit_dict)
+        strt = cls._load_real(f, model, nclnnds, "strt", ext_unit_dict, real8=True)
 
         if layout is not None:
             if model.verbose:
@@ -1391,12 +1401,8 @@ class MfUsgCln(Package):
         dll = None
         dlm = None
         if read_disp:
-            dll = Util2d.load(
-                f_obj, model, (nclnnds, 1), np.float32, "dll", ext_unit_dict
-            )
-            dlm = Util2d.load(
-                f_obj, model, (nclnnds, 1), np.float32, "dlm", ext_unit_dict
-            )
+            dll = MfUsgCln._load_real(f_obj, model, nclnnds, "dll", ext_unit_dict)
+            dlm = MfUsgCln._load_real(f_obj, model, nclnnds, "dlm", ext_unit_dict)
 
         sptlrct = [0] * ntcomp
         zodrw = [0] * mcomp
@@ -1406,22 +1412,20 @@ class MfUsgCln(Package):
         for icomp in range(ntcomp):
             if read_sptlrct:
                 sptlrct[icomp] = [
-                    Util2d.load(
-                        f_obj, model, (nclnnds, 1), np.float32, "sptlrct", ext_unit_dict
-                    )
+                    MfUsgCln._load_real(f_obj, model, nclnnds, "sptlrct", ext_unit_dict)
                     for _ in range(mcomp)
                 ]
             # no decay data for the temperature and immobile components
             if read_zod and icomp < mcomp:
-                zodrw[icomp] = Util2d.load(
-                    f_obj, model, (nclnnds, 1), np.float32, "zodrw", ext_unit_dict
+                zodrw[icomp] = MfUsgCln._load_real(
+                    f_obj, model, nclnnds, "zodrw", ext_unit_dict
                 )
             if read_fod and icomp < mcomp:
-                fodrw[icomp] = Util2d.load(
-                    f_obj, model, (nclnnds, 1), np.float32, "fodrw", ext_unit_dict
+                fodrw[icomp] = MfUsgCln._load_real(
+                    f_obj, model, nclnnds, "fodrw", ext_unit_dict
                 )
-            conc[icomp] = Util2d.load(
-                f_obj, model, (nclnnds, 1), np.float32, "conc", ext_unit_dict
+            conc[icomp] = MfUsgCln._load_real(
+                f_obj, model, nclnnds, "conc", ext_unit_dict, real8=True
             )
 
         return icbund, dll, dlm, sptlrct, zodrw, fodrw, conc
@@ -1697,6 +1701,24 @@ class MfUsgCln(Package):
             return Util2d(model, shape, np.int32, value, name=name)
         return Util2d.load(
             _LineBack(f_obj, line), model, shape, np.int32, name, ext_unit_dict
+        )
+
+    @staticmethod
+    def _load_real(f_obj, model, nclnnds, name, ext_unit_dict, real8=False):
+        """A real CLN array as U1DREL (or U1DREL8 with real8 and BAS DPIN or
+        DPIO) reads it: binary data only through a negative unit, with a
+        header of REAL (REAL*8) times, and without CNSTNT (utl7u1.f
+        :714-733, :852-871)."""
+        dtype = MfUsgDpf._hnewim_dtype(model, ext_unit_dict) if real8 else np.float32
+        return Util2d.load(
+            f_obj,
+            model,
+            (nclnnds, 1),
+            dtype,
+            name,
+            ext_unit_dict,
+            binary_multiplier=False,
+            binary_negative_unit_only=True,
         )
 
     @staticmethod

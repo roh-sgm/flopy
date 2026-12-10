@@ -1043,6 +1043,179 @@ def test_cln_fixed_examples_columns_equal_words(example_data_path, rel):
     np.testing.assert_allclose([list(r)[:3] for r in c.cln_circ.tolist()], circ)
 
 
+# ----------------------------------------- binary and DPIN real arrays (B2)
+
+STRT_B2 = [7.123456789012, 6.5, 4.75]
+B2_TRANSPORT = {"dll": 0.0, "dlm": 0.0, "conc": [5.0, 60.0]}
+
+
+def _write_bin(path, values, double=False):
+    """U1DREL / U1DREL8 binary input: header KSTP KPER PERTIM TOTIM TEXT
+    NSTRT NNDLAY ILAY (times REAL*8 with double) and the values."""
+    prec = np.float64 if double else np.float32
+    head = np.dtype(
+        [
+            ("kstp", "<i4"),
+            ("kper", "<i4"),
+            ("pertim", prec),
+            ("totim", prec),
+            ("text", "S16"),
+            ("nstrt", "<i4"),
+            ("nndlay", "<i4"),
+            ("ilay", "<i4"),
+        ]
+    )
+    with open(path, "wb") as f:
+        np.array(
+            [(1, 1, 0.0, 0.0, b"            HEAD", 1, len(values), 1)], head
+        ).tofile(f)
+        np.asarray(values, dtype=prec).tofile(f)
+
+
+def _b2_text(arrays, free=True):
+    """NCLN = 1, 3 nodes; arrays are the records from IBOUND on."""
+    if free:
+        head = (
+            "1 -1 0 72 0 0 3 1\nCONSTANT 3\n"
+            + _free(*NODE3)
+            + _free(*GWC3)
+            + "1 0.5 1000.0\n"
+        )
+    else:
+        head = (
+            _i10(1, -1, 0, 72, 0, 0, 3, 1)
+            + "CONSTANT 3\n"
+            + "".join(_fixed_node(r) for r in NODE3)
+            + "".join(_fixed_gwc(r) for r in GWC3)
+            + _i10(1)[:-1]
+            + _f10(0.5, 1000.0)
+            + "\n"
+        )
+    return head + arrays
+
+
+def _b2_model(ws, arrays, bins=(), free=True, dpin=False, heat=False):
+    """Model files with a hand CLN file; bins are (unit, values, double)
+    written as DATA(BINARY) files of the name file."""
+    ws = Path(ws)
+    ml = _disu(ws, free=free, heat=heat)
+    ml.bas6.double_prec = dpin
+    _ncln0(ml, **(B2_TRANSPORT if heat else {}))
+    ml.write_input()
+    (ws / "m.cln").write_text(_b2_text(arrays, free))
+    with open(ws / "m.nam", "a") as f:
+        for unit, values, double in bins:
+            _write_bin(ws / f"b{unit}.bin", values, double)
+            f.write(f"DATA(BINARY)  {unit}  b{unit}.bin\n")
+
+
+def _b2_load(ws):
+    """Only the packages the CLN load needs (BCT for the transport data)."""
+    nam = (Path(ws) / "m.nam").read_text().upper().split()
+    load_only = [p for p in ("disu", "bas6", "bct", "cln") if p.upper() in nam]
+    return MfUsg.load("m.nam", model_ws=str(ws), check=False, load_only=load_only)
+
+
+def _b2_reload(m, ws):
+    """Rewrite in ws and load again: arrays read from a binary file are
+    written as text."""
+    m.change_model_ws(str(ws))
+    m.write_input()
+    text = (Path(ws) / "m.cln").read_text()
+    assert "-80" not in text and "EXTERNAL" not in text.upper()
+    return _b2_load(ws)
+
+
+@pytest.mark.parametrize(
+    "free, record",
+    [(True, "EXTERNAL -80 1.0\n"), (False, "       -80       1.0(FREE)    -1\n")],
+    ids=["external", "fixed_locat"],
+)
+def test_cln_strt_binary_negative_unit(function_tmpdir, free, record):
+    """U1DREL with a negative unit: binary REAL with a header."""
+    _b2_model(
+        function_tmpdir, "CONSTANT 1\n" + record, [(80, STRT_B2, False)], free=free
+    )
+    m = _b2_load(function_tmpdir)
+    assert m.cln.strt.dtype == np.float32
+    np.testing.assert_array_equal(m.cln.strt.array.ravel(), np.float32(STRT_B2))
+    again = _b2_reload(m, function_tmpdir / "again")
+    np.testing.assert_array_equal(again.cln.strt.array.ravel(), np.float32(STRT_B2))
+
+
+def test_cln_strt_binary_multiplier_not_applied(function_tmpdir):
+    """U1DREL returns after the binary data: CNSTNT 3 is not applied."""
+    _b2_model(function_tmpdir, "CONSTANT 1\nEXTERNAL -80 3.0\n", [(80, STRT_B2, False)])
+    with pytest.warns(UserWarning, match="multiplier 3.0 is not applied"):
+        m = _b2_load(function_tmpdir)
+    np.testing.assert_array_equal(m.cln.strt.array.ravel(), np.float32(STRT_B2))
+
+
+@pytest.mark.parametrize("binary", [True, False], ids=["binary", "text"])
+def test_cln_strt_dpin_double_precision(function_tmpdir, binary):
+    """U1DREL8 with BAS DPIN: REAL*8 binary (header with REAL*8 times) or
+    text, kept as float64 and written with 17 digits."""
+    if binary:
+        arrays, bins = "CONSTANT 1\nEXTERNAL -80 1.0\n", [(80, STRT_B2, True)]
+    else:
+        arrays = "CONSTANT 1\nINTERNAL 1.0 (FREE) -1\n 7.123456789012 6.5 4.75\n"
+        bins = []
+    _b2_model(function_tmpdir, arrays, bins, dpin=True)
+    m = _b2_load(function_tmpdir)
+    assert m.bas6.double_prec and m.cln.strt.dtype == np.float64
+    np.testing.assert_array_equal(m.cln.strt.array.ravel(), STRT_B2)
+    again = _b2_reload(m, function_tmpdir / "again")
+    np.testing.assert_array_equal(again.cln.strt.array.ravel(), STRT_B2)
+
+
+@pytest.mark.parametrize(
+    "record, match",
+    [
+        ("OPEN/CLOSE b80.bin 1.0 (BINARY) -1\n", "OPEN/CLOSE"),
+        ("EXTERNAL 80 1.0 (BINARY) -1\n", "positive unit"),
+    ],
+    ids=["open_close", "positive_unit"],
+)
+def test_cln_strt_binary_without_negative_unit_rejected(function_tmpdir, record, match):
+    """U1DREL reads binary data only through a negative unit."""
+    _b2_model(function_tmpdir, "CONSTANT 1\n" + record, [(80, STRT_B2, False)])
+    with pytest.raises(ValueError, match=match):
+        _b2_load(function_tmpdir)
+
+
+def test_cln_transport_arrays_binary_dpin(function_tmpdir):
+    """DLX (U1DREL, REAL) and CONC (U1DREL8 with DPIN) from binary files."""
+    dll = [0.1, 0.2, 0.3]
+    conc = [1.000000000001, 2.5, 3.25]
+    arrays = (
+        "CONSTANT 1\nCONSTANT 5.0\n"
+        "EXTERNAL -81 1.0\nCONSTANT 0.0\nEXTERNAL -82 1.0\nCONSTANT 60.0\n"
+    )
+    _b2_model(
+        function_tmpdir,
+        arrays,
+        [(81, dll, False), (82, conc, True)],
+        dpin=True,
+        heat=True,
+    )
+    m = _b2_load(function_tmpdir)
+    np.testing.assert_array_equal(m.cln.dll.array.ravel(), np.float32(dll))
+    assert m.cln.conc[0].dtype == np.float64 and m.cln.conc[1].dtype == np.float64
+    np.testing.assert_array_equal(m.cln.conc[0].array.ravel(), conc)
+    np.testing.assert_array_equal(m.cln.conc[1].array.ravel(), 60.0)
+
+
+@pytest.mark.parametrize("dpin", [True, False], ids=["dpin", "single"])
+def test_cln_strt_conc_precision_follows_bas(function_tmpdir, dpin):
+    """Built after BAS: strt and conc are REAL*8 input with DPIN."""
+    ml = _disu(function_tmpdir, heat=True)
+    ml.bas6.double_prec = dpin
+    cln = _ncln0(ml, **B2_TRANSPORT)
+    dtype = np.float64 if dpin else np.float32
+    assert cln.strt.dtype == dtype and cln.conc[0].dtype == dtype
+    assert cln.dll.dtype == np.float32
+
+
 # ------------------------------------------------------ engine (requires_usgt)
 
 
