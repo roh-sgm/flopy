@@ -282,6 +282,8 @@ class MfUsgCln(Package):
 
         # checked before the model is changed
         layout = self._transport_layout(model)
+        if ncln is not None and ncln > 0 and iclnnds is not None and iclnnds > 0:
+            clncon = self._check_clncon(ncln, iclnnds, nndcln, clncon)
 
         # set default unit number of one is not specified
         if unitnumber is None:
@@ -557,8 +559,7 @@ class MfUsgCln(Package):
             # Node number provided for each segment to simulate CLN networks
             elif self.iclnnds > 0:
                 self.nclnnds = self.iclnnds
-                # can be jagged
-                self.nodeno = np.asarray(set(self.clncon), dtype=object) + 1
+                self.nodeno = np.array(range(self.nclnnds), dtype=int) + 1
             else:
                 raise Exception("mfcln: Node number = 0")
 
@@ -596,6 +597,42 @@ class MfUsgCln(Package):
                 name="ja_cln",
                 locat=self.unit_number[0],
             )
+
+    @staticmethod
+    def _check_clncon(ncln, iclnnds, nndcln, clncon):
+        """CLNCON of a CLN network (NCLN > 0, ICLNNDS > 0) as a list of NCLN
+        lists of node numbers; ValueError if it is not what USG-T reads
+        (cln2basu1.f 2.8.1:255-265)."""
+        if clncon is None:
+            raise ValueError(
+                "MfUsgCln: clncon must be given for a CLN network (ncln > 0 and "
+                "iclnnds > 0): the CLN node numbers of each segment."
+            )
+        if len(clncon) != ncln:
+            raise ValueError(
+                f"MfUsgCln: clncon has {len(clncon)} segments; ncln is {ncln}."
+            )
+        if nndcln is None:
+            return clncon
+        counts = np.ravel(nndcln.array if isinstance(nndcln, Util2d) else nndcln)
+        if counts.size == 1:
+            counts = np.repeat(counts, ncln)
+        out = []
+        for icln, (seg, count) in enumerate(zip(clncon, counts)):
+            seg = [int(node) for node in np.ravel(seg)]
+            if len(seg) != count:
+                raise ValueError(
+                    f"MfUsgCln: clncon segment {icln + 1} has {len(seg)} nodes; "
+                    f"nndcln gives {count}."
+                )
+            for node in seg:
+                if not 1 <= node <= iclnnds:
+                    raise ValueError(
+                        f"MfUsgCln: clncon segment {icln + 1} node {node} is not "
+                        f"between 1 and iclnnds ({iclnnds})."
+                    )
+            out.append(seg)
+        return out
 
     def _define_cln_geometries(self):
         """Initialises CLN geometry types."""
@@ -672,8 +709,11 @@ class MfUsgCln(Package):
         if self.ncln > 0:
             f_cln.write(self.nndcln.get_file_entry())
             if self.iclnnds > 0:
-                for icln in range(self.ncln):
-                    f_cln.write(self.clncon[icln])
+                # (200I10) for each segment (cln2basu1.f 2.8.1:260)
+                for seg in self.clncon:
+                    for i in range(0, len(seg), 200):
+                        f_cln.write("".join(f"{v:10d}" for v in seg[i : i + 200]))
+                        f_cln.write("\n")
         elif self.ncln == 0:
             f_cln.write(f" {self.nja_cln:9d}\n")
             f_cln.write(self.iac_cln.get_file_entry())
@@ -738,9 +778,9 @@ class MfUsgCln(Package):
         if self.iclnmb != 0:
             f_cln.write(f" SAVECLNMAS {self.iclnmb:d}")
         if self.grav is not None:
-            f_cln.write(f" GRAVITY {self.grav:f}")
+            f_cln.write(f" GRAVITY {self.grav:.9G}")
         if self.visk is not None:
-            f_cln.write(f" VISCOSITY {self.visk:f}")
+            f_cln.write(f" VISCOSITY {self.visk:.9G}")
         f_cln.write("\n")
 
     def _write_transport(self, f_cln, layout):
@@ -1067,10 +1107,8 @@ class MfUsgCln(Package):
         printiaja = False
         processccf = False
         iclngwcb = 0
-        line = f_obj.readline().upper()
-        while line.find("#") >= 0:
-            line = f_obj.readline().upper()
-        if line.startswith("OPTIONS"):
+        line = MfUsgCln._urdcom(f_obj).upper()
+        if line.split()[:1] == ["OPTIONS"]:
             line_text = line.strip().split()
             transient = bool("TRANSIENT" in line_text)
             printiaja = bool("PRINTIAJA" in line_text)
@@ -1078,7 +1116,7 @@ class MfUsgCln(Package):
             if processccf:
                 idx = line_text.index("PROCESSCCF")
                 iclngwcb = int(line_text[idx + 1])
-            line = f_obj.readline().upper()
+            line = MfUsgCln._urdcom(f_obj).upper()
 
         line_text = line.strip().split()
 
@@ -1180,14 +1218,9 @@ class MfUsgCln(Package):
                 if model.verbose:
                     print("   Reading clncon...")
                 nclnnds = iclnnds
-                clncon = []
-                for icln in range(ncln):
-                    line = f_obj.readline()
-                    line_text = line.strip().split()
-                    iclncon = []
-                    for idx in range(nndcln[icln]):
-                        iclncon.append(line_text[idx])
-                    clncon.append(iclncon)
+                clncon = MfUsgCln._read_clncon(
+                    f_obj, np.ravel(nndcln.array), model.free_format_input
+                )
         elif ncln == 0:
             if model.verbose:
                 print("   Reading nja_cln...")
@@ -1211,6 +1244,42 @@ class MfUsgCln(Package):
             raise Exception("mfcln: negative number of CLN segments")
 
         return nndcln, clncon, nja_cln, iac_cln, ja_cln, nclnnds
+
+    @staticmethod
+    def _read_clncon(f_obj, counts, free):
+        """CLNCON as USG-T 2.8.1 reads it for each segment (cln2basu1.f
+        :258-264): a list-directed READ in free format (values across lines,
+        separated by blanks or commas; the rest of the last line is not
+        read) or (200I10) in fixed format (a short record is padded with
+        blanks, read as 0)."""
+        clncon = []
+        for icln, count in enumerate(counts):
+            words = []
+            while len(words) < count:
+                line = f_obj.readline()
+                if not line:
+                    raise ValueError(
+                        "MfUsgCln: the CLN file ends in the clncon records of "
+                        f"segment {icln + 1}."
+                    )
+                line = line.rstrip("\r\n")
+                if free:
+                    words += line.replace(",", " ").split()
+                else:
+                    # blanks are ignored (BLANK=NULL): a blank field is 0
+                    nfield = min(200, count - len(words))
+                    words += [
+                        line[10 * i : 10 * i + 10].replace(" ", "") or "0"
+                        for i in range(nfield)
+                    ]
+            try:
+                clncon.append([int(word) for word in words[:count]])
+            except ValueError:
+                raise ValueError(
+                    f"MfUsgCln: clncon of segment {icln + 1} is not a list of "
+                    f"integers: {words[:count]!r}."
+                ) from None
+        return clncon
 
     def _load_transport(f_obj, model, nclnnds, layout, ext_unit_dict):
         """Loads cln items 3, or 4,5,6 from filehandle f."""
@@ -1511,6 +1580,15 @@ class MfUsgCln(Package):
         return node, head
 
     @staticmethod
+    def _urdcom(f_obj):
+        """The next line that is not a comment: only a "#" in column 1 starts
+        a comment line (URDCOM, utl7u1.f 2.8.1:335-348)."""
+        line = f_obj.readline()
+        while line.startswith("#"):
+            line = f_obj.readline()
+        return line
+
+    @staticmethod
     def _ftype():
         return "CLN"
 
@@ -1616,7 +1694,7 @@ class MfUsgCln(Package):
         ptemp = []
 
         for _ in range(nrec):
-            line = f_obj.readline()
+            line = cls._urdcom(f_obj)
             line_text = line.strip().split()
             prop = [float(item) for item in line_text if cls._is_float(item)]
             ptemp.append(prop)
