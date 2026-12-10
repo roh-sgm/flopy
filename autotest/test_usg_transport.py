@@ -2156,12 +2156,14 @@ def test_mfusgwel_programmatic_cln_itmpcln_roundtrip(function_tmpdir):
     assert t[0] == "3"
     assert np.isclose(float(t[1]), -10.0)
     assert np.isclose(float(t[2]), 0.20)
-    assert lines[4].split()[:3] == ["0", "0", "1"]
+    # GWF wells of period 1 reused (ITMP = -1), new CLN list
+    assert lines[4].split()[:3] == ["-1", "0", "1"]
     t = lines[5].split()
     assert t[0] == "4"
     assert np.isclose(float(t[1]), -20.0)
     assert np.isclose(float(t[2]), 0.30)
-    assert lines[6].split()[:3] == ["0", "0", "0"]
+    # GWF and CLN wells of period 2 reused
+    assert lines[6].split()[:3] == ["-1", "0", "-1"]
 
     ml2 = MfUsg(structured=False)
     ModflowDis(ml2, nlay=1, nrow=1, ncol=1, nper=3)
