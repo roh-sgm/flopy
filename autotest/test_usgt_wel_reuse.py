@@ -469,33 +469,38 @@ def _records(path, ws, ncol):
     return out
 
 
-# Groundwater and CLN lists of each case (nper 3), and whether both are
-# written in the same stress period (the external files then collide).
+# Groundwater and CLN lists of each case (nper 3), and the stress periods
+# (1-based) that write both lists to a file, where the external files
+# collide; None when no period does. In gwf_int0 period 2 gives ITMP = 0
+# (no groundwater list written), so only period 1 collides.
 _SHARED_FILES = {
-    "gwf_only": ({0: [[2, -1.0]], 2: [[2, -1.0], [4, -2.0]]}, {}, False),
-    "cln_only": ({}, {0: [[0, -4.0]], 2: [[1, -8.0]]}, False),
-    "same_period": ({0: [[2, -1.0]]}, {0: [[0, -4.0]]}, True),
-    "different_periods": ({0: [[2, -1.0]]}, {1: [[0, -4.0]]}, False),
+    "gwf_only": ({0: [[2, -1.0]], 2: [[2, -1.0], [4, -2.0]]}, {}, None),
+    "cln_only": ({}, {0: [[0, -4.0]], 2: [[1, -8.0]]}, None),
+    "same_period": ({0: [[2, -1.0]]}, {0: [[0, -4.0]]}, "1"),
+    "different_periods": ({0: [[2, -1.0]]}, {1: [[0, -4.0]]}, None),
     "cln_rewritten": (
         {1: [[2, -1.0]], 2: [[2, -1.0], [4, -2.0]]},
         {0: [[0, -4.0]]},
-        False,
+        None,
     ),
     "count_change": (
         {0: [[2, -1.0]], 2: [[2, -1.0], [4, -2.0]]},
         {0: [[0, -4.0]]},
-        True,
+        "1",
     ),
+    "gwf_int0": ({0: [[2, -1.0]], 1: 0}, {0: [[0, -4.0]], 1: [[1, -8.0]]}, "1"),
 }
 
 
-@pytest.mark.parametrize("mode", ["internal", "external", "binary"])
+@pytest.mark.parametrize("mode", ["internal", "external", "binary", "fixed"])
 @pytest.mark.parametrize("case", list(_SHARED_FILES))
 def test_wel_shared_list_files_warning(function_tmpdir, case, mode):
-    """With external or binary lists, a UserWarning is given exactly when a
-    stress period writes both lists to a file: the files then differ from
-    the internal lists (the CLN list overwrites the groundwater one). The
-    written file is the same with or without the warning."""
+    """With external or binary lists, a UserWarning naming the stress
+    periods is given exactly when a period writes both lists to a file: the
+    files then differ from the internal lists (the CLN list overwrites the
+    groundwater one). The written file is the same with or without the
+    warning. With fixed format and an external_path the lists stay in the
+    WEL file and there is no warning."""
     gwf, cln, shared = _SHARED_FILES[case]
     ml = _disu_model(function_tmpdir / "internal", nper=3)
     ref = MfUsgWel(
@@ -503,7 +508,10 @@ def test_wel_shared_list_files_warning(function_tmpdir, case, mode):
     )
     ref.write_file()
     ws = function_tmpdir / mode
-    ml = _disu_model(ws, nper=3, external_path="ext" if mode == "external" else None)
+    ext = "ext" if mode in ("external", "fixed") else None
+    ml = _disu_model(ws, nper=3, external_path=ext)
+    if mode == "fixed":
+        ml.array_free_format = False
     wel = MfUsgWel(
         ml,
         stress_period_data=gwf or None,
@@ -514,11 +522,13 @@ def test_wel_shared_list_files_warning(function_tmpdir, case, mode):
         warnings.simplefilter("always")
         wel.write_file()
     warned = [w for w in caught if "share the same file name" in str(w.message)]
-    expected = shared and mode != "internal"
+    expected = shared is not None and mode in ("external", "binary")
     assert len(warned) == int(expected)
     if expected:
         assert issubclass(warned[0].category, UserWarning)
-        assert "stress periods 1 share" in str(warned[0].message)
+        assert f"stress periods {shared} share" in str(warned[0].message)
+    if mode == "fixed":
+        assert "open/close" not in Path(wel.fn_path).read_text()
     assert _headers(wel.fn_path) == _headers(ref.fn_path)
     ncol = len(wel.stress_period_data.dtype.names)
     same = _records(wel.fn_path, ws, ncol) == _records(
