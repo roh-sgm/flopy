@@ -37,7 +37,6 @@ from flopy.mfusg import (
     MfUsgOc,
     MfUsgSms,
 )
-from flopy.mfusg.mfusgcln import _fixed_fields
 from flopy.modflow import ModflowChd, ModflowDis
 from flopy.utils import HeadFile
 
@@ -802,12 +801,16 @@ def test_cln_sharp_ddf_rejected_zetanode(function_tmpdir):
     ],
 )
 def test_cln_fixed_field_rules(field, kind, value):
+    from flopy.mfusg.mfusgcln import _fixed_fields
+
     values, rest = _fixed_fields(field, kind, "probe")
     assert values == [pytest.approx(value, rel=1e-15)] and rest == ""
 
 
 @pytest.mark.parametrize("field, kind", [("  1.5     ", "I"), ("    abc   ", "F")])
 def test_cln_fixed_field_rejected(field, kind):
+    from flopy.mfusg.mfusgcln import _fixed_fields
+
     with pytest.raises(ValueError, match="probe: field 1"):
         _fixed_fields(field, kind, "probe")
 
