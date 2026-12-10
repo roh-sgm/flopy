@@ -1425,7 +1425,9 @@ class UnstructuredGrid(Grid):
             (original behaviour: max/min of all vertex z-values).
             When True, this mean replaces the highest and lowest elevation
             described above; the cell vertices (``iverts``) are the same for
-            both values.
+            both values. The file must list, for each cell, the vertices of
+            the cell top first and then the same number of vertices of the
+            cell bottom; otherwise the resulting top and botm are wrong.
 
         Returns
         -------
