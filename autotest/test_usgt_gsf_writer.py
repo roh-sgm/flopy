@@ -3,7 +3,7 @@ polygons, with the elevations of every node.
 
 USG-T does not read a GSF (in the 2.8.1 source "GSF" only appears as
 GSFLOW). The format is the one PLPROC reads with read_mf_usg_grid_specs()
-(PLPROC manual, plproc-2 edition, pages 247-249): line 1 UNSTRUCTURED [GWF],
+(PLPROC manual of April 2023, pages 247-249): line 1 UNSTRUCTURED [GWF],
 line 2 NNODE NLAY IZ IC (both 1), line 3 NVERTEX, one "x y z" line per
 vertex, then one line per node, "inode x y z lay m ivertex(1..m)", nodes
 numbered from 1 in increasing order. Each node gets its own vertices: the
