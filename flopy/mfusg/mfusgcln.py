@@ -19,6 +19,8 @@ volume finite-difference formulation: U.S. Geological Survey Techniques and
 Methods, book 6, chap. A45, 66 p.
 """
 
+import warnings
+
 import numpy as np
 
 from ..pakbase import Package
@@ -64,7 +66,11 @@ class MfUsgCln(Package):
         The CLN-node numbers associated with each CLN segment. Only read
         if NCLN > 0 and ICLNNDS > 0. It is read NCLN times, once for each CLN
         segment. The number of entries for each sublist is the number of CLN
-        cells (NNDCLN) associated with each CLN segment
+        cells (NNDCLN) associated with each CLN segment. Node numbers are
+        1-based, between 1 and ICLNNDS (ValueError otherwise). Each segment
+        is written with (200I10), as USG-T reads it in fixed format; in free
+        format USG-T reads the values of a segment across lines
+        (cln2basu1.f 2.8.1:255-265).
     nja_cln : int, optional
         The total number of connections of the CLN domain. NJA_CLN is used
         to dimension the sparse matrix in a compressed row storage format.
@@ -131,7 +137,10 @@ class MfUsgCln(Package):
     cln_rect : rectangular fracture properties, optional
         [IRECTYP FLENGTH FHEIGHT CONDUITK TCOND TTHK TCFLUID TCONV]
         Read for each rectangular conduit.  Total rows of the table equals
-        nrectyp. Last 4 fields only needed for heat transport simulation.
+        nrectyp. The last 4 fields are written with BHEDETAIL, but USG-T
+        2.8.1 does not read them (cln2props1.f :103-129): with BHEDETAIL and
+        heat it uses the cln_circ row of the node type number for every
+        node, whatever its shape (glo2btnu1.f :5487, :5519, :5547-5550).
     bhe : bool, default False
         A flag indicating that bhe details are also included in a heat transport
         model. Specifically, the thermal conductance and bhe tube thickness are
@@ -207,11 +216,34 @@ class MfUsgCln(Package):
     ends before the record of a period and for a counter or node that is
     not an integer. The inactive
     node list is always written inline (INTERNAL); one read from EXTERNAL or
-    OPEN/CLOSE is written inline too. Not read as USG-T reads them: a fixed
-    control record of the inactive node list with a negative LOCAT, which
-    USG-T reads as a constant (utl7u1.f :987-991) and ``Util2d.load`` fails
-    on, and a HEAD value with an exponent without a letter, such as 1.0+1,
-    which USG-T reads with F30.0 (utl7u1.f :106) and ``load`` rejects.
+    OPEN/CLOSE is written inline too. Not read as USG-T reads it: a HEAD
+    value with an exponent without a letter, such as 1.0+1, which USG-T
+    reads with F30.0 (utl7u1.f :106) and ``load`` rejects.
+
+    Integer arrays (nndcln, iac_cln, ja_cln, ibound, icbund and the inactive
+    node list) read with a fixed control record with a negative LOCAT, or
+    with EXTERNAL and a negative unit, are the constant ICNSTNT and the unit
+    is not read, as USG-T 2.8.1 does (U1DINT, utl7u1.f :957-958, :973,
+    :987-994); ``load`` warns (UserWarning) and they are written as
+    CONSTANT. Comment lines are lines with a "#" in column 1 (URDCOM,
+    utl7u1.f :335-348); OPTIONS may follow blanks.
+
+    Not supported (NotImplementedError on write, a guard, not support): a
+    RECTANGULAR section in fixed format (BAS without FREE), which USG-T
+    2.8.1 does not read (cln2props1.f :106, :114, :121: FWIDTH is not set),
+    and, with BHEDETAIL and BCT heat (IHEAT=1), a rectangular or general
+    section node with a type above nconduityp (BHE data read outside the
+    array, see cln_rect). Such files load.
+
+    Not read as USG-T reads them: fixed format records are read as words,
+    not by columns, so an F10.3 field without a decimal point (USG-T reads
+    10 as 0.010) or fields without blanks between them differ (item 1
+    (8I10), cln2basu1.f :87-101; nodes :333-397; CLN-GW connections
+    :549-660; NJA_CLN (I10) :283-287; conduit and rectangular types,
+    cln2props1.f :33-79, :103-129); real arrays read with a negative unit,
+    which USG-T reads as binary with a header (U1DREL and U1DREL8, utl7u1.f
+    :714-733, :852-869); and strt with BAS DPIN, read as double precision
+    (cln2basu1.f :690-711) and kept as float32.
 
     Examples
     --------
@@ -694,6 +726,7 @@ class MfUsgCln(Package):
                 "BCT package."
             )
         self._check_transient_ibound()
+        self._check_sections(layout)
         if f is None:
             f = self.fn_path
         f_cln = get_open_file_object(f, "w")
@@ -748,6 +781,35 @@ class MfUsgCln(Package):
         self._write_transient_ibound(f_cln)
 
         f_cln.close()
+
+    def _check_sections(self, layout):
+        """NotImplementedError (a guard, not support) for CLN sections that
+        USG-T 2.8.1 does not read or use as given."""
+        if self.nrectyp > 0 and not self.parent.free_format_input:
+            raise NotImplementedError(
+                "MfUsgCln: a RECTANGULAR section is not supported in fixed "
+                "format (BAS without FREE): USG-T 2.8.1 reads FLENGTH but does "
+                "not set FWIDTH in fixed format (cln2props1.f :106, :114, :121); "
+                "the 2.8.1 and 2.7.0 builds tested stop. Use BAS FREE "
+                "(model.free_format_input = True)."
+            )
+        if not (self.bhe and layout is not None and layout[1] == 1):
+            return
+        if "ishape" not in self.node_prop.dtype.names:
+            return
+        other = self.node_prop["ishape"] != 1
+        above = other & (self.node_prop["iftyp"] > self.nconduityp)
+        if above.any():
+            nodes = self.node_prop["ifno"][above].tolist()
+            raise NotImplementedError(
+                "MfUsgCln: BHEDETAIL with heat (BCT IHEAT=1) is not supported "
+                "for rectangular or general-section nodes with a type above "
+                f"nconduityp ({self.nconduityp}), nodes {nodes}: USG-T 2.8.1 "
+                "reads the BHE data of the circular conduit type with the "
+                "number of the node type, whatever its shape (BHEPROP, "
+                "glo2btnu1.f :5487, :5519, :5547-5550), outside the array "
+                "for these nodes."
+            )
 
     def _write_items_0_1(self, f_cln):
         """Writes cln items 0 and 1."""
@@ -1005,7 +1067,7 @@ class MfUsgCln(Package):
 
         if model.verbose:
             print("   Reading ibound...")
-        ibound = Util2d.load(f, model, (nclnnds, 1), np.int32, "ibound", ext_unit_dict)
+        ibound = cls._load_int(f, model, (nclnnds, 1), "ibound", ext_unit_dict)
 
         if model.verbose:
             print("   Reading strt...")
@@ -1210,8 +1272,8 @@ class MfUsgCln(Package):
         if ncln > 0:
             if model.verbose:
                 print("   Reading nndcln...")
-            nndcln = Util2d.load(
-                f_obj, model, (ncln, 1), np.int32, "nndcln", ext_unit_dict
+            nndcln = MfUsgCln._load_int(
+                f_obj, model, (ncln, 1), "nndcln", ext_unit_dict
             )
             nclnnds = nndcln.array.sum()
             if iclnnds > 0:
@@ -1231,14 +1293,14 @@ class MfUsgCln(Package):
             if model.verbose:
                 print("   Reading iac_cln...")
             nclnnds = abs(iclnnds)
-            iac_cln = Util2d.load(
-                f_obj, model, (nclnnds, 1), np.int32, "iac_cln", ext_unit_dict
+            iac_cln = MfUsgCln._load_int(
+                f_obj, model, (nclnnds, 1), "iac_cln", ext_unit_dict
             )
 
             if model.verbose:
                 print("   Reading ja_cln...")
-            ja_cln = Util2d.load(
-                f_obj, model, (nja_cln, 1), np.int32, "ja_cln", ext_unit_dict
+            ja_cln = MfUsgCln._load_int(
+                f_obj, model, (nja_cln, 1), "ja_cln", ext_unit_dict
             )
         else:
             raise Exception("mfcln: negative number of CLN segments")
@@ -1288,8 +1350,8 @@ class MfUsgCln(Package):
 
         icbund = None
         if read_icbund:
-            icbund = Util2d.load(
-                f_obj, model, (nclnnds, 1), np.int32, "icbund", ext_unit_dict
+            icbund = MfUsgCln._load_int(
+                f_obj, model, (nclnnds, 1), "icbund", ext_unit_dict
             )
 
         dll = None
@@ -1505,9 +1567,7 @@ class MfUsgCln(Package):
             nib0, nib1, nibm1 = MfUsgCln._counters(line, free, kper)
             rec = {}
             if nib0 > 0:
-                u1d = Util2d.load(
-                    f_obj, model, (nib0, 1), np.int32, "ib0", ext_unit_dict
-                )
+                u1d = MfUsgCln._load_int(f_obj, model, (nib0, 1), "ib0", ext_unit_dict)
                 # Util2d.array leaves out a 0 multiplier, as U1DINT does
                 # (utl7u1.f 2.8.1:1018)
                 values = u1d.array
@@ -1578,6 +1638,32 @@ class MfUsgCln(Package):
                 f"node: {line!r}."
             ) from None
         return node, head
+
+    @staticmethod
+    def _load_int(f_obj, model, shape, name, ext_unit_dict):
+        """An integer array read as U1DINT does (utl7u1.f 2.8.1:957-958,
+        973, 987-994): a fixed control record with a negative LOCAT, or
+        EXTERNAL with a negative unit, gives the constant ICNSTNT and the
+        unit is not read. FloPy does the same, with a UserWarning; the
+        array is written as CONSTANT. Other records go to Util2d.load."""
+        line = f_obj.readline()
+        try:
+            cr_dict = Util2d.parse_control_record(line, dtype=np.int32)
+        except (ValueError, IndexError):
+            cr_dict = None  # Util2d.load reports it
+        if cr_dict is not None and cr_dict["negative_unit"]:
+            value = cr_dict["cnstnt"]
+            warnings.warn(
+                f"MfUsgCln: {name} is read with a negative unit "
+                f"({-cr_dict['nunit']}): USG-T reads it as the constant {value} "
+                "and does not read the unit (U1DINT, utl7u1.f 2.8.1:957-958, "
+                "973, 987-994); it is loaded and written as CONSTANT.",
+                UserWarning,
+            )
+            return Util2d(model, shape, np.int32, value, name=name)
+        return Util2d.load(
+            _LineBack(f_obj, line), model, shape, np.int32, name, ext_unit_dict
+        )
 
     @staticmethod
     def _urdcom(f_obj):
@@ -1700,3 +1786,21 @@ class MfUsgCln(Package):
             ptemp.append(prop)
 
         return ptemp
+
+
+class _LineBack:
+    """A file object that gives back one line already read, then reads on
+    from the file: no tell or seek is needed."""
+
+    def __init__(self, f_obj, line):
+        self._f_obj = f_obj
+        self._line = line
+
+    def readline(self, *args):
+        if self._line is None:
+            return self._f_obj.readline(*args)
+        line, self._line = self._line, None
+        return line
+
+    def __getattr__(self, name):
+        return getattr(self._f_obj, name)
