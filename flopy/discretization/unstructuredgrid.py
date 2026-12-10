@@ -1427,6 +1427,23 @@ class UnstructuredGrid(Grid):
         Returns
         -------
             An UnstructuredGrid
+
+        Notes
+        -----
+        A grid specification file can list the vertices of each cell as a
+        three-dimensional element, for example the four vertices of the cell
+        top followed by the four vertices of the cell bottom. The cell
+        vertices (``iverts``) of the returned grid keep the first vertex
+        listed at each (x, y) position, in the order of the file, and skip
+        any later vertex at the same position. Positions are compared for
+        exact equality. A cell whose listed vertices all have different
+        (x, y) positions keeps all of them. The first vertex listed at each
+        position is assumed to go around the cell outline in order.
+
+        The top and bottom of each cell are the highest and lowest elevation
+        of its listed vertices. Where the layer surfaces are not flat, the
+        elevation ranges of cells in adjacent layers can overlap, and
+        ``intersect`` with ``z`` can return the cell of the layer above.
         """
 
         with open(file_path) as file:
@@ -1483,7 +1500,14 @@ class UnstructuredGrid(Grid):
                 xcenters.append(xc)
                 ycenters.append(yc)
                 layers.append(lay)
-                iverts.append(verts)
+                plan = []
+                seen = set()
+                for vert in verts:
+                    xy = tuple(vertices[vert][1:])
+                    if xy not in seen:
+                        seen.add(xy)
+                        plan.append(vert)
+                iverts.append(plan)
 
                 if split_vertices and verts_declared % 2 == 0:
                     # USG-T convention: first N/2 vertices = top surface,
