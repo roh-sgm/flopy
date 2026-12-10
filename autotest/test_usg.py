@@ -715,9 +715,10 @@ def test_usg_modelgrid_dis_change_after_assign():
 def test_usg_modelgrid_lenuni():
     m = MfUsg()
     disu = add_small_disu(m)
+    disu.lenuni = 1
     m.modelgrid = small_usg_grid()
 
-    assert m.modelgrid.lenuni == disu.lenuni == 2
+    assert m.modelgrid.lenuni == disu.lenuni == 1
 
 
 def test_usg_modelgrid_assign_invalid_grid():

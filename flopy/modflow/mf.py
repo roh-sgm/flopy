@@ -271,21 +271,23 @@ class Modflow(BaseModel):
 
         For a model with a DISU package, an UnstructuredGrid with cell
         vertices can be assigned to supply the plan view geometry, which the
-        DISU input does not contain. The model grid then takes the cell
-        vertices, cell centers and coordinate reference of the assigned grid,
-        and the cell elevations, idomain and connectivity of the DISU and
-        BAS6 packages, with the ja array as zero-based node numbers. The
-        assigned grid is not modified. If the grid is
-        assigned before the DISU package is added, the DISU package is used
-        once it is added. A ValueError is raised if the number of cells of
-        the assigned grid does not match the DISU package. Any other grid is
-        used as assigned.
+        DISU input does not contain. The model grid takes the cell vertices,
+        the plan view cell centers, the offsets, the rotation and the
+        coordinate reference system of the assigned grid. The cell
+        elevations, the connectivity (iac, and ja as zero-based node
+        numbers) and the length units (lenuni) are taken from the DISU
+        package, and the idomain from the BAS6 package, so without a BAS6
+        package the model grid has no idomain. No other attribute of the
+        assigned grid is kept, for example its ihc, and the assigned grid is
+        not modified.
 
-        When the model grid is built from a DISU package, its idomain is
-        taken from the BAS6 package and not from an assigned grid, so
-        without a BAS6 package the model grid has no idomain. After a change
-        to the DISU or BAS6 package, call update_modelgrid() so that the
-        model grid is rebuilt from the packages.
+        If the grid is assigned before the DISU package is added, the DISU
+        package is used once it is added. A ValueError is raised if the
+        number of cells of the assigned grid does not match the DISU
+        package. Any other grid is used as assigned.
+
+        After a change to the DISU or BAS6 package, call update_modelgrid()
+        so that the model grid is rebuilt from the packages.
         """
         if not self._mg_resync:
             return self._modelgrid
@@ -391,10 +393,8 @@ class Modflow(BaseModel):
         Rebuild the model grid from the model packages when it is next used.
 
         If the model has no DIS package and its grid is an UnstructuredGrid,
-        the cell vertices, cell centers and coordinate reference of the grid
-        are kept, and the cell elevations, idomain and connectivity are taken
-        again from the DISU and BAS6 packages. Otherwise only the coordinate
-        reference of the grid is kept.
+        the model grid is rebuilt as described for the modelgrid property.
+        Otherwise only the coordinate reference of the grid is kept.
         """
         if (
             isinstance(self._modelgrid, UnstructuredGrid)
