@@ -362,6 +362,14 @@ def test_freyburg_usg_external(function_tmpdir, freyberg_usg_model_path):
     assert success
 
 
+def test_usg_modelgrid_without_vertices(freyberg_usg_model_path):
+    # the DISU file has no cell vertices, so the loaded model grid has none
+    m = MfUsg.load("freyberg.usg.nam", model_ws=freyberg_usg_model_path, check=False)
+    with pytest.raises(TypeError, match="UnstructuredGrid has no cell vertices"):
+        m.disu.plot()
+    plt.close("all")
+
+
 @requires_exe("mfusg")
 def test_flat_array_to_util3d_usg(function_tmpdir, freyberg_usg_model_path):
     # test mfusg model package constructor with flat arrays
