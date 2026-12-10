@@ -75,9 +75,11 @@ class MfUsgWel(ModflowWel):
         periods, then the last list of wells will apply until the end of the
         simulation. A stress period without a list reuses the wells of the
         previous period (ITMP = -1); before the first list there are no wells
-        (ITMP = 0). Full details of all options to specify stress_period_data
-        can be found in the flopy3 boundaries Notebook in the basic
-        subdirectory of the examples directory
+        (ITMP = 0). This is a change from earlier versions of FloPy, which
+        wrote 0 (no wells) for a period without a list, here and in
+        cln_stress_period_data. Full details of all options to specify
+        stress_period_data can be found in the flopy3 boundaries Notebook in
+        the basic subdirectory of the examples directory
     cln_stress_period_data : list of boundaries, or recarray of boundaries, or
         dictionary of boundaries
         Stress period data of wells simulated as Connected Linear Network (CLN)
@@ -112,6 +114,10 @@ class MfUsgWel(ModflowWel):
         groundwater wells changes in that period: FloPy then writes the
         previous CLN list again, and an ITMPCLN of -1 given in
         cln_stress_period_data is written the same way with a UserWarning.
+        Limitation: with external (external_path) or binary lists, the
+        groundwater and CLN lists of the same stress period get the same
+        file name and are not written correctly; use internal lists when
+        there are CLN wells.
     dtype : custom datatype of stress_period_data.
         If None the default well datatype will be applied (default is None).
     cln_dtype : custom datatype of cln_stress_period_data.
