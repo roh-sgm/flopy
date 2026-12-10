@@ -234,11 +234,11 @@ class MfUsgCln(Package):
     separated at blanks and commas (URWORD).
 
     Not supported (NotImplementedError on write, a guard, not support): a
-    RECTANGULAR section in fixed format (BAS without FREE), which USG-T
-    2.8.1 does not read (cln2props1.f :106, :114, :121: FWIDTH is not set),
-    and, with BHEDETAIL and BCT heat (IHEAT=1), a rectangular or general
-    section node with a type above nconduityp (BHE data read outside the
-    array, see cln_rect). Such files load.
+    RECTANGULAR section in fixed format (BAS without FREE), with which
+    USG-T 2.8.1 and 2.7.0 stopped in the probes (cln2props1.f :106, :114,
+    :121), and, with BHEDETAIL and BCT heat (IHEAT=1), a rectangular or
+    general section node with a type above nconduityp (the CLN temperatures
+    changed from run to run in the probes). Such files load.
 
     In fixed format (BAS without FREE) ``load`` reads the records by
     columns, as USG-T does: item 1 (8I10, keywords after column 80), NJA_CLN
@@ -260,14 +260,15 @@ class MfUsgCln(Package):
     warns when it is not 1), REAL*8 for strt and conc with BAS DPIN or DPIO
     (U1DREL and U1DREL8, utl7u1.f :714-733, :852-871; cln2basu1.f
     :690-705). Binary data through OPEN/CLOSE or a positive unit raises
-    ValueError: USG-T reads it with the format (BINARY) and stops
-    (utl7u1.f :692, :757, :830, :894). With BAS DPIN or DPIO, strt and
+    ValueError: USG-T 2.8.1 and 2.7.0 stopped with this record in the
+    probes (utl7u1.f :692, :757, :830, :894). With BAS DPIN or DPIO, strt and
     conc are float64. Arrays read from a binary file are written as text.
 
     A comma or a tab inside a fixed format field raises ValueError. For a
     comma this is a limit of FloPy, which does not implement the Fortran rule
-    that a comma ends a fixed format field. USG-T ends a field at a comma, so
-    later fields may get other values, and stops at a tab.
+    that a comma ends a fixed format field. USG-T ends a fixed format field
+    at a comma (the next field starts after it) and stopped at a tab in the
+    probes.
 
     Examples
     --------
@@ -823,10 +824,10 @@ class MfUsgCln(Package):
         if self.nrectyp > 0 and not self.parent.free_format_input:
             raise NotImplementedError(
                 "MfUsgCln: a RECTANGULAR section is not supported in fixed "
-                "format (BAS without FREE): USG-T 2.8.1 reads FLENGTH but does "
-                "not set FWIDTH in fixed format (cln2props1.f :106, :114, :121); "
-                "the 2.8.1 and 2.7.0 builds tested stop. Use BAS FREE "
-                "(model.free_format_input = True)."
+                "format (BAS without FREE): in fixed format USG-T 2.8.1 reads "
+                "the rectangular record with (I10,3F10.3) (cln2props1.f :106, "
+                ":114, :121); with this record the 2.8.1 and 2.7.0 builds tested "
+                "stopped (SIGILL). Use BAS FREE (model.free_format_input = True)."
             )
         if not (self.bhe and layout is not None and layout[1] == 1):
             return
@@ -840,10 +841,9 @@ class MfUsgCln(Package):
                 "MfUsgCln: BHEDETAIL with heat (BCT IHEAT=1) is not supported "
                 "for rectangular or general-section nodes with a type above "
                 f"nconduityp ({self.nconduityp}), nodes {nodes}: USG-T 2.8.1 "
-                "reads the BHE data of the circular conduit type with the "
-                "number of the node type, whatever its shape (BHEPROP, "
-                "glo2btnu1.f :5487, :5519, :5547-5550), outside the array "
-                "for these nodes."
+                "reads BHEPROP (dimension NCONDUITYP) with the node type "
+                "(glo2btnu1.f :5487, :5519, :5547-5550); in the probes the CLN "
+                "temperatures changed from run to run for such nodes."
             )
 
     def _write_items_0_1(self, f_cln):

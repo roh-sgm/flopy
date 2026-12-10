@@ -574,8 +574,8 @@ def test_cln_gravity_or_viscosity_alone_warns(function_tmpdir, kw, match):
 
 def test_cln_rect_fixed_format_rejected(function_tmpdir):
     """USG-T 2.8.1 and 2.7.0 stop on a rectangular section in fixed format
-    (cln2props1.f :106, :114, :121: FWIDTH is not set; probe case
-    a6_rect_fixed). The file loads; FloPy does not write it."""
+    (cln2props1.f :106, :114, :121; probe case a6_rect_fixed). The file
+    loads; FloPy does not write it."""
     text = (
         _i10(1, -1, 0, 72, 0, 0, 3, 1)[:-1]
         + " RECTANGULAR 1\n"
@@ -606,9 +606,9 @@ def test_cln_rect_fixed_format_rejected(function_tmpdir):
 def test_cln_bhe_shape_type_above_nconduityp(function_tmpdir, shape, itype):
     """With BHEDETAIL and heat, USG-T reads BHEPROP(NCONDUITYP, 4) with the
     type of every CLN node, whatever its shape (glo2btnu1.f :5487, :5519,
-    :5547-5550): a rectangular or general type above NCONDUITYP is read
-    outside the array (probe cases r2_rect2_bhe and r2_gen2_bhe). Type 1
-    uses the circular row 1."""
+    :5547-5550): a rectangular or general type above NCONDUITYP gave
+    different CLN temperatures from run to run (probe cases r2_rect2_bhe
+    and r2_gen2_bhe). Type 1 uses the circular row 1."""
     ml = _disu(function_tmpdir, heat=True)
     ishape = 2 if shape == "rect" else 3
     kw = {"nrectyp": 2, "cln_rect": [[1, 2.0, 1.0, 1e3], [2, 2.0, 1.0, 1e3]]}
@@ -792,8 +792,9 @@ def test_cln_load_object_without_position(function_tmpdir, negative):
 
 
 def test_cln_sharp_ddf_rejected_zetanode(function_tmpdir):
-    """ISHARP != 0 with CLN stays refused (ZETANODE overwrites TOP, probe
-    p1_zetanode): before writing, and when loading with DDF listed before
+    """ISHARP != 0 with CLN stays refused (ZETANODE clips the saved
+    interface elevation of the groundwater cells, probe p1_zetanode):
+    before writing, and when loading with DDF listed before
     CLN in the name file."""
     ml = _disu(function_tmpdir)
     _ncln0(ml)
@@ -1759,9 +1760,9 @@ def _clnhd(path, double=False):
 def test_cln_engine_fixed_columns(function_tmpdir):
     """FELEV and FRAD without a decimal point and joined fields: FloPy
     writes what USG-T read from the hand-written file (same heads); FELEV
-    20.0 instead of 0.020 changes the CLN heads. GRAVITY alone leaves
-    VISK = 0 and stops the engine (cln2basu1.f:164), so VISCOSITY is
-    added."""
+    20.0 instead of 0.020 changes the CLN heads. GRAVITY or VISCOSITY
+    alone stopped both engines (division by VISK or by the square root of
+    GRAV, cln2props1.f :278, :379), so VISCOSITY is added."""
     for name in ("hand", "felev20"):
         _b1_model_files(function_tmpdir / name, free=False, cln_first=False)
         path = function_tmpdir / name / "m.cln"
