@@ -905,6 +905,69 @@ def test_cln_fixed_columns_rect_and_general_types(function_tmpdir):
     np.testing.assert_allclose(cln.cln_gen[0][2], [[0, 0, 0, 0], [1, 2, 3, 4]])
 
 
+# GENERAL_SEC: three vertical nodes of general section type 1
+GEN_NODES = [[i, 3, 1, 1, 10.0, 1.0, 0.0, 0, 0] for i in (1, 2, 3)]
+GEN_TABLE = [[0.0, 0.0, 0.0, 0.0], [0.2, 0.08, 0.6, 0.4], [0.4, 0.16, 1.2, 0.4]]
+
+
+def _gen(ml, conduitk=500.0):
+    return MfUsgCln(
+        ml,
+        ncln=1,
+        iclnnds=-1,
+        nndcln=3,
+        nclngwc=3,
+        node_prop=GEN_NODES,
+        cln_gwc=GWC3,
+        cln_circ=[[1, 0.25, 500.0]],
+        ngenshptyp=1,
+        ngentabrows=3,
+        cln_gen=[(1, conduitk, GEN_TABLE)],
+        strt=5.0,
+        unitnumber=list(UNITS),
+    )
+
+
+def _gen_hand_fixed(conduitk=500.0):
+    return (
+        _i10(1, -1, 0, 72, 0, 0, 3, 1)[:-1]
+        + " GENERAL_SEC 1 3\n"
+        + "CONSTANT 3\n"
+        + "".join(_i10(*r[:4])[:-1] + _f10(*r[4:7]) + _i10(*r[7:]) for r in GEN_NODES)
+        + "".join(_fixed_gwc(r) for r in GWC3)
+        + _i10(1)[:-1]
+        + _f10(0.25, 500.0)
+        + "\n"
+        + _i10(1)[:-1]
+        + _f10(conduitk)
+        + "\n"
+        + "".join(_f10(*row) + "\n" for row in GEN_TABLE)
+        + "CONSTANT 1\nCONSTANT 5.0\n"
+    )
+
+
+@pytest.mark.parametrize("free", [True, False], ids=["free", "fixed"])
+def test_cln_general_sec_written_and_read_again(function_tmpdir, free):
+    """In fixed format GENERAL_SEC is written in 10-column fields, as USG-T
+    reads it ((I10,F10.3) and (4F10.3), cln2props1.f :167-184); the written
+    file is read again with the same values."""
+    from flopy.mfusg.mfusgcln import _fixed_fields
+
+    text = _rewrite(_gen(_disu(function_tmpdir, free=free)))
+    if not free:
+        lines = text.splitlines()
+        i = lines.index(f"{1:10d}{500.0:10.2e}")
+        assert _fixed_fields(lines[i], "IF", "probe") == ([1, 500.0], "")
+        for line, row in zip(lines[i + 1 : i + 4], GEN_TABLE):
+            values, rest = _fixed_fields(line, "FFFF", "probe")
+            np.testing.assert_allclose(values, row, rtol=1e-6)
+            assert rest == ""
+    again = _load(text, function_tmpdir / "again", free=free)
+    assert again.cln_gen[0][0] == 1
+    assert again.cln_gen[0][1] == pytest.approx(500.0)
+    np.testing.assert_allclose(again.cln_gen[0][2], GEN_TABLE, rtol=1e-6)
+
+
 def test_cln_fixed_nja_cln_reads_columns(function_tmpdir):
     """NJA_CLN (I10): blanks inside the field are ignored (1 0 is 10)."""
     text = (
@@ -1572,6 +1635,22 @@ def test_cln_engine_fixed_columns(function_tmpdir):
         _clnhd(function_tmpdir / "felev20" / "m.clnhd"),
         _clnhd(function_tmpdir / "hand" / "m.clnhd"),
     )
+
+
+@requires_usgt
+def test_cln_engine_general_sec_fixed(function_tmpdir):
+    """GENERAL_SEC in fixed format: the file FloPy writes gives the heads
+    of the hand-written file; another CONDUITK changes the CLN heads."""
+    ml = _disu(function_tmpdir / "flopy", free=False, exe=USGT_EXE)
+    _gen(ml)
+    flopy_out = _run(ml)
+    ml = _disu(function_tmpdir / "hand", free=False, exe=USGT_EXE)
+    _gen(ml)
+    assert _run(ml, cln_text=_gen_hand_fixed()) == flopy_out
+    ml = _disu(function_tmpdir / "k50", free=False, exe=USGT_EXE)
+    _gen(ml, conduitk=50.0)
+    other = _run(ml)
+    assert not np.allclose(_cln_heads(other[0]), _cln_heads(flopy_out[0]))
 
 
 B2_IBOUND = "INTERNAL 1 (FREE) -1\n -1 1 1\n"  # node 1: strt is its head

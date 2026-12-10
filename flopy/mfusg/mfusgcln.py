@@ -1802,13 +1802,21 @@ class MfUsgCln(Package):
         return normalised
 
     def _write_cln_gen(self, f_cln):
-        """Write GENERAL_SEC type properties."""
+        """Write GENERAL_SEC type properties; in fixed format with 10-column
+        fields ((I10,F10.3) and (4F10.3), cln2props1.f :167-184), written as
+        the other fixed format records (%10d and %10.2e)."""
+        free = self.parent.free_format_input
         for type_id, conduitk, table in self.cln_gen:
             if table.shape != (self.ngentabrows, 4):
                 raise ValueError(
                     "mfcln: general-section table shape must be "
                     f"({self.ngentabrows}, 4)"
                 )
+            if not free:
+                f_cln.write(f"{type_id:10d}{conduitk:10.2e}\n")
+                for row in table:
+                    f_cln.write("".join(f"{v:10.2e}" for v in row) + "\n")
+                continue
             f_cln.write(f" {type_id:9d} {conduitk:16.9G}\n")
             for row in table:
                 f_cln.write(
