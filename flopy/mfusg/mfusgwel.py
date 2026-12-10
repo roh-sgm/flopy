@@ -7,6 +7,8 @@ the MfUsgWel class as `flopy.mfusg.MfUsgWel`.
 
 import warnings
 
+import numpy as np
+
 from ..modflow.mfwel import ModflowWel
 from ..utils import MfList
 from .mfusg import MfUsg
@@ -116,8 +118,8 @@ class MfUsgWel(ModflowWel):
         cln_stress_period_data is written the same way with a UserWarning.
         Limitation: with external (external_path) or binary lists, the
         groundwater and CLN lists of the same stress period get the same
-        file name and are not written correctly; use internal lists when
-        there are CLN wells.
+        file name and are not written correctly; FloPy writes them with a
+        UserWarning. Use internal lists when there are CLN wells.
     dtype : custom datatype of stress_period_data.
         If None the default well datatype will be applied (default is None).
     cln_dtype : custom datatype of cln_stress_period_data.
@@ -359,9 +361,36 @@ class MfUsgWel(ModflowWel):
         f_wel.write(line)
 
         # gwf wels (and possibly cln wells)
+        self._warn_shared_list_files()
         self._write_stress_periods(f_wel)
 
         f_wel.close()
+
+    def _warn_shared_list_files(self):
+        """Warn when the groundwater and CLN lists of a stress period are
+        both written to a file: MfList names the file after the package and
+        the stress period, so the CLN list overwrites the groundwater one."""
+        gwf, cln = self.stress_period_data, self.cln_stress_period_data
+        model = self.parent
+        external = model.array_free_format and model.external_path is not None
+        if not (external or gwf.binary or cln.binary):
+            return
+        shared = [
+            kper + 1
+            for kper in sorted(gwf.data)
+            if kper in cln.data
+            and gwf.vtype[kper] == np.recarray
+            and cln.vtype[kper] == np.recarray
+        ]
+        if shared:
+            warnings.warn(
+                "MfUsgWel: with external or binary lists, the groundwater "
+                "and CLN lists of stress periods "
+                f"{', '.join(map(str, shared))} share the same file name; the "
+                "CLN list overwrites the groundwater list, which is lost. "
+                "Use internal lists when there are CLN wells.",
+                UserWarning,
+            )
 
     def _write_stress_periods(self, f):
         """Write ITMP NP ITMPCLN and the lists of every stress period.

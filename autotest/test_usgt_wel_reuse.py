@@ -40,10 +40,14 @@ from flopy.utils import MfusgListBudget
 NGW = 7  # groundwater nodes of the DISU line
 
 
-def _disu_model(ws, nper, exe=None):
+def _disu_model(ws, nper, exe=None, external_path=None):
     """Line of NGW DISU nodes (one layer), CHD at both ends."""
     ml = MfUsg(
-        modelname="m", model_ws=str(ws), structured=False, exe_name=exe or "mfusgt"
+        modelname="m",
+        model_ws=str(ws),
+        structured=False,
+        exe_name=exe or "mfusgt",
+        external_path=external_path,
     )
     ja = []
     for i in range(NGW):
@@ -440,3 +444,84 @@ def test_usgt_exe_wel_zero_resets_count_rate(function_tmpdir, case):
     _run(ml)
     assert _headers(wel.fn_path) == headers
     np.testing.assert_allclose(_wells_out(function_tmpdir, 3), rates, atol=1e-6)
+
+
+def _records(path, ws, ncol):
+    """(node, flux) of every list of a WEL file, in file order, with the
+    open/close files read (text, or float32 records when BINARY)."""
+    out = []
+    for line in Path(path).read_text().splitlines()[2:]:
+        if "# stress period" in line:
+            continue
+        tokens = line.split()
+        if tokens[0].lower() == "open/close":
+            fn = Path(ws) / tokens[1]
+            if "(BINARY)" in line:
+                rec = np.fromfile(fn, dtype=np.float32).reshape(-1, ncol)
+                out += [(int(r[0]), float(r[1])) for r in rec]
+            else:
+                out += [
+                    (int(t.split()[0]), float(t.split()[1]))
+                    for t in fn.read_text().splitlines()
+                ]
+        else:
+            out.append((int(tokens[0]), float(tokens[1])))
+    return out
+
+
+# Groundwater and CLN lists of each case (nper 3), and whether both are
+# written in the same stress period (the external files then collide).
+_SHARED_FILES = {
+    "gwf_only": ({0: [[2, -1.0]], 2: [[2, -1.0], [4, -2.0]]}, {}, False),
+    "cln_only": ({}, {0: [[0, -4.0]], 2: [[1, -8.0]]}, False),
+    "same_period": ({0: [[2, -1.0]]}, {0: [[0, -4.0]]}, True),
+    "different_periods": ({0: [[2, -1.0]]}, {1: [[0, -4.0]]}, False),
+    "cln_rewritten": (
+        {1: [[2, -1.0]], 2: [[2, -1.0], [4, -2.0]]},
+        {0: [[0, -4.0]]},
+        False,
+    ),
+    "count_change": (
+        {0: [[2, -1.0]], 2: [[2, -1.0], [4, -2.0]]},
+        {0: [[0, -4.0]]},
+        True,
+    ),
+}
+
+
+@pytest.mark.parametrize("mode", ["internal", "external", "binary"])
+@pytest.mark.parametrize("case", list(_SHARED_FILES))
+def test_wel_shared_list_files_warning(function_tmpdir, case, mode):
+    """With external or binary lists, a UserWarning is given exactly when a
+    stress period writes both lists to a file: the files then differ from
+    the internal lists (the CLN list overwrites the groundwater one). The
+    written file is the same with or without the warning."""
+    gwf, cln, shared = _SHARED_FILES[case]
+    ml = _disu_model(function_tmpdir / "internal", nper=3)
+    ref = MfUsgWel(
+        ml, stress_period_data=gwf or None, cln_stress_period_data=cln or None
+    )
+    ref.write_file()
+    ws = function_tmpdir / mode
+    ml = _disu_model(ws, nper=3, external_path="ext" if mode == "external" else None)
+    wel = MfUsgWel(
+        ml,
+        stress_period_data=gwf or None,
+        cln_stress_period_data=cln or None,
+        binary=mode == "binary",
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        wel.write_file()
+    warned = [w for w in caught if "share the same file name" in str(w.message)]
+    expected = shared and mode != "internal"
+    assert len(warned) == int(expected)
+    if expected:
+        assert issubclass(warned[0].category, UserWarning)
+        assert "stress periods 1 share" in str(warned[0].message)
+    assert _headers(wel.fn_path) == _headers(ref.fn_path)
+    ncol = len(wel.stress_period_data.dtype.names)
+    same = _records(wel.fn_path, ws, ncol) == _records(
+        ref.fn_path, function_tmpdir / "internal", ncol
+    )
+    assert same is not expected
