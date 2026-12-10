@@ -1260,6 +1260,19 @@ def test_cln_transient_counters_follow_bas_in_name_file(function_tmpdir):
 
 STRT_B2 = [7.123456789012, 6.5, 4.75]
 B2_TRANSPORT = {"dll": 0.0, "dlm": 0.0, "conc": [5.0, 60.0]}
+# BCT data that make USG-T read SPTLRCT, ZODRW and FODRW of the CLN nodes
+B2_DECAY_BCT = {
+    "izod": 1,
+    "ifod": 1,
+    "chaindecay": True,
+    "nparent": [0],
+    "jparent": [0],
+    "spatialreact": True,
+    "sptlrct": [0],
+    "zodrw": 0.0,
+    "fodrw": 0.0,
+}
+B2_DECAY_CLN = {"sptlrct": 0.0, "zodrw": 0.0, "fodrw": 0.0}
 
 
 def _write_bin(path, values, double=False):
@@ -1307,14 +1320,22 @@ def _b2_text(arrays, free=True):
     return head + arrays
 
 
-def _b2_model(ws, arrays, bins=(), free=True, dpin=False, heat=False, dpout=False):
+def _b2_model(
+    ws, arrays, bins=(), free=True, dpin=False, heat=False, dpout=False, decay=False
+):
     """Model files with a hand CLN file; bins are (unit, values, double)
-    written as DATA(BINARY) files of the name file."""
+    written as DATA(BINARY) files of the name file. decay: the BCT package
+    of B2_DECAY_BCT (with heat)."""
     ws = Path(ws)
     ml = _disu(ws, free=free, heat=heat)
     ml.bas6.double_prec = dpin
     ml.bas6.double_out = dpout
-    _ncln0(ml, **(B2_TRANSPORT if heat else {}))
+    cln_kw = B2_TRANSPORT if heat else {}
+    if decay:
+        ml.remove_package("BCT")
+        MfUsgBct(ml, **{**BCT_KW, **HEAT, **B2_DECAY_BCT})
+        cln_kw = {**cln_kw, **B2_DECAY_CLN}
+    _ncln0(ml, **cln_kw)
     ml.write_input()
     (ws / "m.cln").write_text(_b2_text(arrays, free))
     with open(ws / "m.nam", "a") as f:
@@ -1397,25 +1418,46 @@ def test_cln_strt_binary_without_negative_unit_rejected(function_tmpdir, record,
         _b2_load(function_tmpdir)
 
 
-def test_cln_transport_arrays_binary_dpin(function_tmpdir):
-    """DLX (U1DREL, REAL, multiplier not applied) and CONC (U1DREL8 with
-    DPIN) from binary files."""
-    dll = [0.1, 0.2, 0.3]
+@pytest.mark.parametrize("name", ["dll", "dlm", "sptlrct", "zodrw", "fodrw"])
+def test_cln_transport_arrays_binary_dpin(function_tmpdir, name):
+    """A real transport array (U1DREL, REAL, multiplier not applied) and
+    CONC (U1DREL8 with DPIN) from binary files. DLM, SPTLRCT, ZODRW and
+    FODRW are read as DLL; SPTLRCT, ZODRW and FODRW with BCT CHAINDECAY,
+    SPATIALREACT, IZOD=1 and IFOD=1 (load and write only)."""
+    values = [0.1, 0.2, 0.3]
     conc = [1.000000000001, 2.5, 3.25]
+    decay = name not in ("dll", "dlm")
+    order = ["dll", "dlm"] + (["sptlrct", "zodrw", "fodrw"] if decay else [])
+    records = dict.fromkeys(order, "CONSTANT 0.0\n")
+    records[name] = "EXTERNAL -81 3.0\n"
     arrays = (
         "CONSTANT 1\nCONSTANT 5.0\n"
-        "EXTERNAL -81 3.0\nCONSTANT 0.0\nEXTERNAL -82 1.0\nCONSTANT 60.0\n"
+        + "".join(records[k] for k in order)
+        + "EXTERNAL -82 1.0\n"
+        + ("CONSTANT 0.0\n" if decay else "")  # SPTLRCT of the temperature
+        + "CONSTANT 60.0\n"
     )
     _b2_model(
         function_tmpdir,
         arrays,
-        [(81, dll, False), (82, conc, True)],
+        [(81, values, False), (82, conc, True)],
         dpin=True,
         heat=True,
+        decay=decay,
     )
     with pytest.warns(UserWarning, match="multiplier 3.0 is not applied"):
         m = _b2_load(function_tmpdir)
-    np.testing.assert_array_equal(m.cln.dll.array.ravel(), np.float32(dll))
+    array = getattr(m.cln, name)
+    if decay:
+        array = array[0][0] if name == "sptlrct" else array[0]
+    assert array.dtype == np.float32
+    np.testing.assert_array_equal(array.array.ravel(), np.float32(values))
+    for other in order:
+        if other != name:
+            first = getattr(m.cln, other)
+            first = first if other in ("dll", "dlm") else first[0]
+            first = first[0] if other == "sptlrct" else first
+            np.testing.assert_array_equal(first.array.ravel(), 0.0)
     assert m.cln.conc[0].dtype == np.float64 and m.cln.conc[1].dtype == np.float64
     np.testing.assert_array_equal(m.cln.conc[0].array.ravel(), conc)
     np.testing.assert_array_equal(m.cln.conc[1].array.ravel(), 60.0)
