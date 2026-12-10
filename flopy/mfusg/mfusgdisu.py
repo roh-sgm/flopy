@@ -163,7 +163,15 @@ class MfUsgDisU(Package):
         (default is None.  cl1 and cl2 must be specified, or cl12 must be
         specified)
     fahl : float or array of floats
-        Area of the interface Anm between nodes n and m.
+        Area of the interface Anm between nodes n and m. For a vertical
+        connection (IVC = 1) it is the area of the shared horizontal face.
+        For a horizontal connection it is the face width times a thickness:
+        MODFLOW-USG and USG-Transport read FAHL as an area and divide it by
+        the mean thickness of the two nodes, 0.5 * ((TOP - BOT)n +
+        (TOP - BOT)m), or by the smaller thickness when IVC = 2, to get the
+        face width back (FILLGFU, gwf2basu1.f lines 975-991 of
+        USG-Transport 2.8.1). This
+        differs from HWVA of the MODFLOW 6 DISU package, which is the width.
         (default is None.  fahl must be specified.)
     perlen : float or array of floats (nper)
         An array of the stress period lengths.
