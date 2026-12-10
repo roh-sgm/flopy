@@ -36,6 +36,7 @@ from flopy.mfusg import (
     MfUsgOc,
     MfUsgSms,
 )
+from flopy.mfusg.mfusgcln import _fixed_fields
 from flopy.modflow import ModflowChd, ModflowDis
 
 NGW = 7  # groundwater nodes
@@ -288,14 +289,26 @@ def test_cln_network_hand_file_loads_and_rewrites(function_tmpdir, free):
     np.testing.assert_array_equal(again.cln_gwc, cln.cln_gwc)
 
 
-def _long_segment_text(n, fixed_records):
-    """One segment of n nodes; NCLNGWC = 1."""
+def _long_segment_text(n, fixed_records, free=True):
+    """One segment of n nodes; NCLNGWC = 1. With free=False the item 1,
+    node, connection and conduit records are in columns."""
     nodes = [[i, 1, 0, 1.0, 0.5, 0.0, 0, 0] for i in range(1, n + 1)]
+    gwc = [1, 1, 0, 0.0, 1.0, 1.0, 0]
+    if free:
+        records = f"1 {n} 0 0 0 0 1 1\n", _free(*nodes) + _free(gwc), "1 0.5 1000.0\n"
+    else:
+        records = (
+            _i10(1, n, 0, 0, 0, 0, 1, 1),
+            "".join(_fixed_node(r) for r in nodes) + _fixed_gwc(gwc),
+            _i10(1)[:-1] + _f10(0.5, 1000.0) + "\n",
+        )
     return (
-        f"1 {n} 0 0 0 0 1 1\n"
-        f"CONSTANT {n}\n" + fixed_records + _free(*nodes) + "1 1 0 0.0 1.0 1.0 0\n"
-        "1 0.5 1000.0\n"
-        "CONSTANT 1\n"
+        records[0]
+        + f"CONSTANT {n}\n"
+        + fixed_records
+        + records[1]
+        + records[2]
+        + "CONSTANT 1\n"
         "CONSTANT 5.0\n"
     )
 
@@ -306,7 +319,8 @@ def test_cln_network_fixed_record_reversion(function_tmpdir):
     n = 205
     seg = list(range(n, 0, -1))
     records = _i10(*seg[:200]) + _i10(*seg[200:])
-    cln = _load(_long_segment_text(n, records), function_tmpdir, free=False)
+    text = _long_segment_text(n, records, free=False)
+    cln = _load(text, function_tmpdir, free=False)
     assert cln.clncon == [seg]
     lines = _rewrite(cln).splitlines()
     i = next(k for k, ln in enumerate(lines) if ln.strip() == _i10(*seg[:200]).strip())
@@ -316,8 +330,8 @@ def test_cln_network_fixed_record_reversion(function_tmpdir):
 def test_cln_network_fixed_short_record_reads_blanks(function_tmpdir):
     """A short (200I10) record is padded with blanks, read as 0: node 0 is
     rejected (it is not a CLN node)."""
-    text = _long_segment_text(3, _i10(1, 2))
-    with pytest.raises(ValueError, match="clncon"):
+    text = _long_segment_text(3, _i10(1, 2), free=False)
+    with pytest.raises(ValueError, match="between 1 and iclnnds"):
         _load(text, function_tmpdir, free=False)
 
 
@@ -761,6 +775,272 @@ def test_cln_sharp_ddf_rejected_zetanode(function_tmpdir):
     (ws / "m.nam").write_text("".join(nam) + "DDF  152  m.ddf\n" + cln[0])
     with pytest.raises(NotImplementedError, match="ZETANODE"):
         MfUsg.load("m.nam", model_ws=str(ws), check=False)
+
+
+# ------------------------------------------------- fixed columns (B1)
+
+
+@pytest.mark.parametrize(
+    "field, kind, value",
+    [
+        ("        20", "F", 0.02),  # three implied decimals
+        ("       500", "F", 0.5),
+        ("     -1250", "F", -1.25),
+        ("      20.0", "F", 20.0),  # the decimal point wins
+        ("        2.", "F", 2.0),
+        ("       5E2", "F", 0.5),  # implied decimals, then the exponent
+        ("     1.0+1", "F", 10.0),  # exponent without a letter
+        ("  -1.5D-01", "F", -0.15),
+        ("  1. 5    ", "F", 1.5),  # blanks are ignored
+        ("          ", "F", 0.0),  # a blank field is 0
+        ("", "F", 0.0),  # short record: padded with blanks
+        ("    1    2", "I", 12),
+        ("        -3", "I", -3),
+        ("          ", "I", 0),
+    ],
+)
+def test_cln_fixed_field_rules(field, kind, value):
+    values, rest = _fixed_fields(field, kind, "probe")
+    assert values == [pytest.approx(value, rel=1e-15)] and rest == ""
+
+
+@pytest.mark.parametrize("field, kind", [("  1.5     ", "I"), ("    abc   ", "F")])
+def test_cln_fixed_field_rejected(field, kind):
+    with pytest.raises(ValueError, match="probe: field 1"):
+        _fixed_fields(field, kind, "probe")
+
+
+# fixed format CLN as USG-T reads it: GRAVITY after column 80, FLENG and
+# FELEV of node 2 without a blank between them, FELEV of node 3 and FRAD
+# without a decimal point, FSKIN and FLENG of connection 2 joined
+B1_HAND_FIXED = (
+    "# CLN written by hand, fixed columns\n"
+    + _i10(1, -1, 0, 72, 0, 0, 3, 1)[:-1]
+    + " GRAVITY 9.81\n"
+    + "CONSTANT 3\n"
+    + _fixed_node(NODE3[0])
+    + _i10(2, 1, 0)[:-1]
+    + "1.0000E+015.0000E-01"
+    + _f10(1.57)
+    + _i10(0, 0)
+    + _i10(3, 1, 0)[:-1]
+    + _f10(10.0)
+    + "        20"
+    + _f10(1.57)
+    + _i10(0, 0)
+    + _fixed_gwc(GWC3[0])
+    + _i10(2, 4, 0)[:-1]
+    + "0.0000E+001.0000E+01"
+    + _f10(1.0)
+    + _i10(0)
+    + _fixed_gwc(GWC3[2])
+    + _i10(1)[:-1]
+    + "       500"
+    + _f10(1000.0)
+    + "\nCONSTANT 1\nCONSTANT 5.0\n"
+)
+B1_FELEV = [0.5, 0.5, 0.02]
+
+
+def _check_b1(cln):
+    np.testing.assert_allclose(cln.node_prop["fleng"], [10.0, 10.0, 10.0])
+    np.testing.assert_allclose(cln.node_prop["felev"], B1_FELEV, rtol=1e-6)
+    np.testing.assert_allclose(cln.cln_gwc["flengw"], [10.0, 10.0, 10.0])
+    np.testing.assert_allclose(cln.cln_gwc["faniso"], [1.0, 1.0, 1.0])
+    np.testing.assert_allclose(cln.cln_circ["frad"], [0.5])
+    assert cln.grav == pytest.approx(9.81)
+
+
+def test_cln_fixed_columns_hand_file_loads_and_rewrites(function_tmpdir):
+    cln = _load(B1_HAND_FIXED, function_tmpdir, free=False)
+    _check_b1(cln)
+    again = _load(_rewrite(cln), function_tmpdir / "again", free=False)
+    _check_b1(again)
+    np.testing.assert_array_equal(again.node_prop, cln.node_prop)
+    np.testing.assert_array_equal(again.cln_gwc, cln.cln_gwc)
+
+
+def test_cln_free_format_reads_words_control(function_tmpdir):
+    """Control: with BAS FREE the same FELEV token 20 is 20."""
+    text = (
+        "1 -1 0 72 0 0 3 1\nCONSTANT 3\n"
+        + _free(*NODE3[:2], [3, 1, 0, 10.0, 20, 1.57, 0, 0])
+        + _free(*GWC3)
+        + "1 0.5 1000.0\nCONSTANT 1\nCONSTANT 5.0\n"
+    )
+    cln = _load(text, function_tmpdir, free=True)
+    np.testing.assert_allclose(cln.node_prop["felev"], [0.5, 0.5, 20.0])
+
+
+def test_cln_fixed_columns_rect_and_general_types(function_tmpdir):
+    """(I10,3F10.3), (I10,F10.3) and (4F10.3) without decimal points."""
+    nodes = [[1, 2, 1, 0, 10.0, 0.5, 1.57, 0, 0], [2, 3, 1, 0, 10.0, 0.5, 1.57, 0, 0]]
+    text = (
+        _i10(1, -1, 0, 0, 0, 0, 2, 1)[:-1]
+        + " RECTANGULAR 1 GENERAL_SEC 1 2\n"
+        + "CONSTANT 2\n"
+        + "".join(_i10(*r[:4])[:-1] + _f10(*r[4:7]) + _i10(*r[7:]) for r in nodes)
+        + "".join(_fixed_gwc(r) for r in GWC3[:2])
+        + _i10(1)[:-1]
+        + _f10(0.5, 1000.0)
+        + "\n"
+        + _i10(1)[:-1]
+        + "      2000      1000   1000000\n"
+        + _i10(1)[:-1]
+        + "   1000000\n"
+        + "         0         0         0         0\n"
+        + "      1000      2000      3000      4000\n"
+        + "CONSTANT 1\nCONSTANT 5.0\n"
+    )
+    cln = _load(text, function_tmpdir, free=False)
+    np.testing.assert_allclose(
+        list(cln.cln_rect[0])[:4], [1, 2.0, 1.0, 1000.0], rtol=1e-6
+    )
+    assert cln.cln_gen[0][1] == pytest.approx(1000.0)
+    np.testing.assert_allclose(cln.cln_gen[0][2], [[0, 0, 0, 0], [1, 2, 3, 4]])
+
+
+def test_cln_fixed_nja_cln_reads_columns(function_tmpdir):
+    """NJA_CLN (I10): blanks inside the field are ignored (1 0 is 10)."""
+    text = (
+        _i10(0, 4, 0, 72, 0, 0, 3, 1)
+        + "       1 0\n"
+        + "INTERNAL 1 (FREE) -1\n"
+        + " ".join(map(str, Y_IAC))
+        + "\nINTERNAL 1 (FREE) -1\n"
+        + " ".join(map(str, Y_JA))
+        + "\n"
+        + "".join(_fixed_node(r) for r in NODE4)
+        + "".join(_fixed_gwc(r) for r in GWC_Y)
+        + _i10(1)[:-1]
+        + _f10(0.5, 1000.0)
+        + "\nCONSTANT 1\nCONSTANT 5.0\n"
+    )
+    cln = _load(text, function_tmpdir, free=False)
+    assert cln.nja_cln == 10
+    np.testing.assert_array_equal(np.ravel(cln.ja_cln.array), Y_JA)
+
+
+def _b1_model_files(ws, free, cln_first):
+    """Model files with the B1 hand CLN file (fixed) or its free control;
+    CLN listed before or after BAS6 in the name file."""
+    ml = _disu(ws, free=free)
+    _ncln0(ml)
+    ml.write_input()
+    ws = Path(ws)
+    if free:
+        (ws / "m.cln").write_text(
+            "1 -1 0 72 0 0 3 1\nCONSTANT 3\n"
+            + _free(*NODE3[:2], [3, 1, 0, 10.0, 20, 1.57, 0, 0])
+            + _free(*GWC3)
+            + "1 0.5 1000.0\nCONSTANT 1\nCONSTANT 5.0\n"
+        )
+    else:
+        (ws / "m.cln").write_text(B1_HAND_FIXED)
+    nam = (ws / "m.nam").read_text().splitlines(True)
+    cln = [ln for ln in nam if ln.startswith("CLN")]
+    rest = [ln for ln in nam if not ln.startswith("CLN")]
+    if cln_first:
+        i = next(k for k, ln in enumerate(rest) if ln.startswith("BAS6"))
+        nam = rest[:i] + cln + rest[i:]
+    else:
+        nam = rest + cln
+    (ws / "m.nam").write_text("".join(nam))
+    order = [ln.split()[0] for ln in nam if ln.split()[:1] in (["CLN"], ["BAS6"])]
+    assert order == (["CLN", "BAS6"] if cln_first else ["BAS6", "CLN"])
+
+
+@pytest.mark.parametrize("cln_first", [True, False], ids=["cln_first", "bas_first"])
+@pytest.mark.parametrize("free", [True, False], ids=["free", "fixed"])
+def test_cln_format_follows_bas_in_name_file(function_tmpdir, free, cln_first):
+    """IFREFM is the FREE option of BAS, also when CLN comes first in the
+    name file (BAS not loaded yet: its options line is read)."""
+    _b1_model_files(function_tmpdir, free, cln_first)
+    m = MfUsg.load("m.nam", model_ws=str(function_tmpdir), check=False)
+    felev = m.cln.node_prop["felev"]
+    np.testing.assert_allclose(felev, [0.5, 0.5, 20.0] if free else B1_FELEV, rtol=1e-6)
+
+
+@pytest.mark.parametrize("cln_first", [True, False], ids=["cln_first", "bas_first"])
+def test_cln_format_from_bas_file_not_loaded(function_tmpdir, cln_first):
+    """BAS6 in the name file but not loaded (load_only): its options line."""
+    _b1_model_files(function_tmpdir, False, cln_first)
+    m = MfUsg.load(
+        "m.nam", model_ws=str(function_tmpdir), check=False, load_only=["disu", "cln"]
+    )
+    assert m.get_package("BAS6") is None
+    np.testing.assert_allclose(m.cln.node_prop["felev"], B1_FELEV, rtol=1e-6)
+
+
+@pytest.mark.parametrize("free_input", [True, False], ids=["default", "fixed"])
+def test_cln_format_without_bas(function_tmpdir, free_input):
+    """No BAS package and no name file: model.free_format_input, the format
+    FloPy writes with (True for a new model)."""
+    path = Path(function_tmpdir) / "h.cln"
+    text = (
+        _i10(1, -1, 0, 72, 0, 0, 3, 1)
+        + "CONSTANT 3\n"
+        + "".join(_fixed_node(r) for r in NODE3[:2])
+        + _i10(3, 1, 0)[:-1]
+        + _f10(10.0)
+        + "        20"
+        + _f10(1.57)
+        + _i10(0, 0)
+        + "".join(_fixed_gwc(r) for r in GWC3)
+        + _i10(1)[:-1]
+        + _f10(0.5, 1000.0)
+        + "\nCONSTANT 1\nCONSTANT 5.0\n"
+    )
+    path.write_text(text)
+    assert MfUsg(modelname="m").free_format_input
+    m = _disu(Path(function_tmpdir) / "m")
+    m.remove_package("BAS6")
+    assert m.get_package("BAS6") is None
+    m.free_format_input = free_input
+    cln = MfUsgCln.load(str(path), m)
+    assert cln.node_prop["felev"][2] == pytest.approx(20.0 if free_input else 0.02)
+
+
+def _words_records(path, nfield, start, count):
+    lines = [ln for ln in Path(path).read_text().splitlines() if ln[:1] != "#"]
+    return [
+        [float(w) for w in ln.split()[:nfield]] for ln in lines[start : start + count]
+    ]
+
+
+@pytest.mark.parametrize(
+    "rel",
+    [
+        "mfusg_test/03A_conduit_unconfined/ex3A.nam",
+        "mfusg_test/03B_conduit_unconfined/ex3B.nam",
+        "mfusg_test/03C_conduit_unconfined/ex3C.nam",
+        "mfusg_test/03D_conduit_unconfined/ex3D.nam",
+        "mfusg_transport/Ex3_CLN_Conduit/Conduit/Conduit.nam",
+        "mfusg_transport/Ex3_CLN_Conduit/Dispersion/Conduit_Dispersion.nam",
+    ],
+)
+def test_cln_fixed_examples_columns_equal_words(example_data_path, rel):
+    """Control: the fixed format examples have aligned columns with decimal
+    points, so reading them by columns gives the values read as words."""
+    nam = example_data_path / rel
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        m = MfUsg.load(
+            nam.name,
+            model_ws=str(nam.parent),
+            check=False,
+            load_only=["dis", "bas6", "cln"],
+        )
+    assert not m.bas6.ifrefm
+    c = m.cln
+    path = next(nam.parent.glob("*.cln"))
+    n, ng, nt = int(c.nclnnds), c.nclngwc, c.nconduityp
+    nodes = _words_records(path, 6, 2, n)
+    gwc = _words_records(path, 8, 2 + n, ng)
+    circ = _words_records(path, 3, 2 + n + ng, nt)
+    np.testing.assert_allclose([list(r)[:6] for r in c.node_prop.tolist()], nodes)
+    np.testing.assert_allclose([list(r)[:8] for r in c.cln_gwc.tolist()], gwc)
+    np.testing.assert_allclose([list(r)[:3] for r in c.cln_circ.tolist()], circ)
 
 
 # ------------------------------------------------------ engine (requires_usgt)

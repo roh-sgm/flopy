@@ -19,6 +19,7 @@ volume finite-difference formulation: U.S. Geological Survey Techniques and
 Methods, book 6, chap. A45, 66 p.
 """
 
+import re
 import warnings
 
 import numpy as np
@@ -235,12 +236,21 @@ class MfUsgCln(Package):
     section node with a type above nconduityp (BHE data read outside the
     array, see cln_rect). Such files load.
 
-    Not read as USG-T reads them: fixed format records are read as words,
-    not by columns, so an F10.3 field without a decimal point (USG-T reads
-    10 as 0.010) or fields without blanks between them differ (item 1
-    (8I10), cln2basu1.f :87-101; nodes :333-397; CLN-GW connections
-    :549-660; NJA_CLN (I10) :283-287; conduit and rectangular types,
-    cln2props1.f :33-79, :103-129); real arrays read with a negative unit,
+    In fixed format (BAS without FREE) ``load`` reads the records by
+    columns, as USG-T does: item 1 (8I10, keywords after column 80), NJA_CLN
+    (I10), nodes, CLN-GW connections and the conduit, rectangular and
+    general section types (I10 and F10.3 fields; cln2basu1.f :87-90,
+    :283-284, :338-363, :572-633; cln2props1.f :35-41, :105-106, :167-184).
+    Blanks in a field are ignored and a blank field is 0; an F10.3 field
+    without a decimal point has three implied decimals (10 is read as
+    0.010). Numbers after these columns are kept. The format is the FREE
+    option of the BAS package, or of the BAS file in the name file when
+    BAS is not loaded yet; without either, ``model.free_format_input``.
+    Fixed format records are written with three significant digits
+    (%10.2e).
+
+    Not read as USG-T reads them: a comma or a tab inside a fixed format
+    field (not checked); real arrays read with a negative unit,
     which USG-T reads as binary with a header (U1DREL and U1DREL8, utl7u1.f
     :714-733, :852-869); and strt with BAS DPIN, read as double precision
     (cln2basu1.f :690-711) and kept as float32.
@@ -1012,6 +1022,9 @@ class MfUsgCln(Package):
             filename = f
             f = open(filename, "r")
 
+        # IFREFM: fixed format records are read by columns
+        free = cls._is_free(model, ext_unit_dict)
+
         # Items 0 and 1
         (
             transient,
@@ -1035,35 +1048,46 @@ class MfUsgCln(Package):
             iclnmb,
             grav,
             visk,
-        ) = cls._load_items_0_1(f, model)
+        ) = cls._load_items_0_1(f, model, free)
 
         # Items 3, or 4/5/6
         (nndcln, clncon, nja_cln, iac_cln, ja_cln, nclnnds) = cls._load_items_3to6(
-            f, model, ncln, iclnnds, ext_unit_dict
+            f, model, ncln, iclnnds, ext_unit_dict, free
+        )
+
+        # fixed format layouts (cln2basu1.f :338-363, :572-633; cln2props1.f
+        # :35-41, :105-106, :167-184); None reads the records as words
+        shape = nrectyp > 0 or ngenshptyp > 0
+        if model.verbose:
+            print("  Reading node_prop...")
+        node_prop = cls._read_prop(
+            f, nclnnds, None if free else ("IIIIFFFII" if shape else "IIIFFFII")
         )
 
         if model.verbose:
-            print("  Reading node_prop...")
-        node_prop = cls._read_prop(f, nclnnds)
-
-        if model.verbose:
             print("   Reading cln_gwc...")
-        cln_gwc = cls._read_prop(f, nclngwc)
+        cln_gwc = cls._read_prop(
+            f,
+            nclngwc,
+            None if free else ("IIIIIFFFI" if model.structured else "IIIFFFI"),
+        )
         if model.verbose:
             print("   Reading cln_circ...")
-        cln_circ = cls._read_prop(f, nconduityp)
+        cln_circ = cls._read_prop(
+            f, nconduityp, None if free else ("IFFFFFF" if bhe else "IFF")
+        )
 
         cln_rect = None
         if nrectyp > 0:
             if model.verbose:
                 print("   Reading cln_rect...")
-            cln_rect = cls._read_prop(f, nrectyp)
+            cln_rect = cls._read_prop(f, nrectyp, None if free else "IFFF")
 
         cln_gen = None
         if ngenshptyp > 0:
             if model.verbose:
                 print("   Reading cln_gen...")
-            cln_gen = cls._read_cln_gen(f, ngenshptyp, ngentabrows)
+            cln_gen = cls._read_cln_gen(f, ngenshptyp, ngentabrows, free)
 
         if model.verbose:
             print("   Reading ibound...")
@@ -1162,8 +1186,11 @@ class MfUsgCln(Package):
         return cln
 
     @staticmethod
-    def _load_items_0_1(f_obj, model):
-        """Loads items 0 and 1 from filehandle f."""
+    def _load_items_0_1(f_obj, model, free=None):
+        """Loads items 0 and 1 from filehandle f. In fixed format item 1 is
+        (8I10) and the keywords follow column 80 (cln2basu1.f :87-90)."""
+        if free is None:
+            free = model.free_format_input
         # Options
         transient = False
         printiaja = False
@@ -1180,7 +1207,11 @@ class MfUsgCln(Package):
                 iclngwcb = int(line_text[idx + 1])
             line = MfUsgCln._urdcom(f_obj).upper()
 
-        line_text = line.strip().split()
+        if free:
+            line_text = line.strip().split()
+        else:
+            values, rest = _fixed_fields(line, "IIIIIIII", "item 1")
+            line_text = values + rest.split()
 
         line_text[:8] = [int(item) for item in line_text[:8]]
         (ncln, iclnnds, iclncb, iclnhd, iclndd, iclnib, nclngwc, nconduityp) = (
@@ -1262,8 +1293,10 @@ class MfUsgCln(Package):
         )
 
     @staticmethod
-    def _load_items_3to6(f_obj, model, ncln, iclnnds, ext_unit_dict):
+    def _load_items_3to6(f_obj, model, ncln, iclnnds, ext_unit_dict, free=None):
         """Loads cln items 3, or 4,5,6 from filehandle f."""
+        if free is None:
+            free = model.free_format_input
         nndcln = None
         clncon = None
         nja_cln = None
@@ -1280,15 +1313,16 @@ class MfUsgCln(Package):
                 if model.verbose:
                     print("   Reading clncon...")
                 nclnnds = iclnnds
-                clncon = MfUsgCln._read_clncon(
-                    f_obj, np.ravel(nndcln.array), model.free_format_input
-                )
+                clncon = MfUsgCln._read_clncon(f_obj, np.ravel(nndcln.array), free)
         elif ncln == 0:
             if model.verbose:
                 print("   Reading nja_cln...")
             line = f_obj.readline()
-            line_text = line.strip().split()
-            nja_cln = int(line_text[0])
+            if free:
+                nja_cln = int(line.strip().split()[0])
+            else:
+                # (I10), cln2basu1.f :283-284
+                nja_cln = _fixed_fields(line, "I", "nja_cln")[0][0]
 
             if model.verbose:
                 print("   Reading iac_cln...")
@@ -1553,7 +1587,7 @@ class MfUsgCln(Package):
         """Reads the OPTIONS TRANSIENT records of every stress period as
         USG-T 2.8.1 does (CLN1RP, cln2basu1.f :766-967)."""
         nper = MfUsgCln._nper(model)
-        free = model.free_format_input
+        free = MfUsgCln._is_free(model, ext_unit_dict)
         spd = {}
         for kper in range(nper):
             # plain READ: no comment lines (:766)
@@ -1666,6 +1700,26 @@ class MfUsgCln(Package):
         )
 
     @staticmethod
+    def _is_free(model, ext_unit_dict=None):
+        """IFREFM of USG-T: the FREE option of BAS. Uses the BAS6 package when
+        it is loaded, else the options line of the BAS6 file of the name file
+        (BAS6 later in the name file or not loaded); without either, the
+        format FloPy writes with (model.free_format_input)."""
+        bas = model.get_package("BAS6")
+        if bas is not None:
+            return bool(bas.ifrefm)
+        for item in (ext_unit_dict or {}).values():
+            fh = getattr(item, "filehandle", None)
+            if item.filetype.upper() == "BAS6" and fh is not None and not fh.closed:
+                start = fh.tell()
+                line = fh.readline()
+                while line.startswith("#"):
+                    line = fh.readline()
+                fh.seek(start)
+                return "FREE" in line.upper().split()
+        return bool(model.free_format_input)
+
+    @staticmethod
     def _urdcom(f_obj):
         """The next line that is not a comment: only a "#" in column 1 starts
         a comment line (URDCOM, utl7u1.f 2.8.1:335-348)."""
@@ -1738,12 +1792,13 @@ class MfUsgCln(Package):
                 )
 
     @classmethod
-    def _read_cln_gen(cls, f_obj, ngenshptyp, ngentabrows):
-        """Read GENERAL_SEC type properties."""
+    def _read_cln_gen(cls, f_obj, ngenshptyp, ngentabrows, free=True):
+        """Read GENERAL_SEC type properties ((I10,F10.3) and (4F10.3) in fixed
+        format, cln2props1.f :167-184)."""
         cln_gen = []
         for _ in range(ngenshptyp):
-            header = cls._read_prop(f_obj, 1)[0]
-            table = cls._read_prop(f_obj, ngentabrows)
+            header = cls._read_prop(f_obj, 1, None if free else "IF")[0]
+            table = cls._read_prop(f_obj, ngentabrows, None if free else "FFFF")
             cln_gen.append((int(header[0]), float(header[1]), table))
         return cln_gen
 
@@ -1764,7 +1819,7 @@ class MfUsgCln(Package):
         return np.array(ptemp, dtype)
 
     @classmethod
-    def _read_prop(cls, f_obj, nrec):
+    def _read_prop(cls, f_obj, nrec, fixed=None):
         """
         Read the property tables (node_prop, cln_gwc, cln_circ, cln_rect).
 
@@ -1772,6 +1827,10 @@ class MfUsgCln(Package):
         ----------
         f_obj : package file handle
         nrec : number of rows in the table
+        fixed : str, optional
+            fixed format layout, one "I" (I10) or "F" (F10.3) per field read
+            by USG-T; the numbers after these columns are kept as words.
+            None (default) reads the whole record as words.
 
         Returns
         -------
@@ -1781,11 +1840,61 @@ class MfUsgCln(Package):
 
         for _ in range(nrec):
             line = cls._urdcom(f_obj)
+            prop = []
+            if fixed is not None:
+                prop, line = _fixed_fields(line, fixed, "property record")
             line_text = line.strip().split()
-            prop = [float(item) for item in line_text if cls._is_float(item)]
+            prop += [float(item) for item in line_text if cls._is_float(item)]
             ptemp.append(prop)
 
         return ptemp
+
+
+# F10.3 input with blanks removed: sign, digits with an optional point, and
+# an exponent with a letter or only with its sign (Fortran F editing)
+_F_FIELD = re.compile(
+    r"(?P<sign>[+-]?)(?P<ip>[0-9]*)(?:\.(?P<fp>[0-9]*))?"
+    r"(?:[EeDdQq](?P<ex1>[+-]?[0-9]+)|(?P<ex2>[+-][0-9]+))?"
+)
+
+
+def _fixed_fields(line, layout, name):
+    """Values of the leading 10-column fields of a fixed format record, as
+    a READ with I10 and F10.3 edit descriptors reads them (BLANK=NULL:
+    blanks are ignored, a blank field is 0; a short record is padded with
+    blanks; an F10.3 field without a decimal point has three implied
+    decimals). Returns the values and the rest of the line."""
+    line = line.rstrip("\r\n")
+    values = []
+    for i, kind in enumerate(layout):
+        field = line[10 * i : 10 * i + 10]
+        text = field.replace(" ", "")
+        if kind == "I":
+            try:
+                values.append(int(text) if text else 0)
+            except ValueError:
+                raise ValueError(
+                    f"MfUsgCln: {name}: field {i + 1} {field.strip()!r} is not "
+                    "an I10 integer"
+                ) from None
+            continue
+        match = _F_FIELD.fullmatch(text)
+        if match is None or (text and not re.search("[0-9]", text)):
+            raise ValueError(
+                f"MfUsgCln: {name}: field {i + 1} {field.strip()!r} is not an "
+                "F10.3 number"
+            )
+        if not text:
+            values.append(0.0)
+            continue
+        exponent = int(match["ex1"] or match["ex2"] or 0)
+        if match["fp"] is not None:
+            number = f"{match['ip'] or '0'}.{match['fp'] or '0'}e{exponent}"
+        else:
+            # no decimal point: the last three digits are decimals
+            number = f"{match['ip'] or '0'}e{exponent - 3}"
+        values.append(float(match["sign"] + number))
+    return values, line[10 * len(layout) :]
 
 
 class _LineBack:
