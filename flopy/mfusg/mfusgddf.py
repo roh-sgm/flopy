@@ -21,6 +21,15 @@ _REAL_RE = re.compile(r"[+-]?(\d+\.?\d*|\.\d+)([eEdD][+-]?\d+)?")
 _INT_RE = re.compile(r"[+-]?\d+")
 
 
+# why ISHARP != 0 with CLN is refused (a guard, not support)
+_ZETANODE_DEFECT = (
+    "USG-T 2.8.1 and 2.7.0 compute the interface elevation of the CLN nodes "
+    "with an unset node index, and for a horizontal CLN node they overwrite "
+    "the TOP of every cell, which then clips the interface elevation of the "
+    "groundwater cells (ZETANODE, density.f 2.8.1:866-882)"
+)
+
+
 def _words(line):
     """Split a record as URWORD does (blank, comma and tab separate words)."""
     return [w for w in re.split(r"[ ,\t]+", line.strip()) if w]
@@ -203,7 +212,13 @@ class MfUsgDdf(Package):
     first record with 5F10.4 and cannot read the integer items), when
     writing and, if the BAS package is already in the model, when loading
     (without a BAS package the format is not inferred); and isharp != 0
-    with a CLN package (USG-T then also reads ZETASWI for the CLN nodes).
+    with a CLN package, when writing and loading: USG-T then also reads
+    ZETASWI for the CLN nodes, but it computes the interface elevation of
+    the CLN nodes with an unset node index and, for a horizontal CLN node,
+    sets the TOP of every cell to the bottom of that node plus twice a
+    radius read with that index (ZETANODE, density.f 2.8.1:866-882). With
+    USG-T 2.8.1 and 2.7.0 a horizontal CLN node clipped the saved interface
+    elevation of the groundwater cells at 0.5 instead of their top of 10.
     The reader accepts a subset of list-directed input for the table.
     Non-sharp DDF uses BCT concentrations; check() reports a
     missing BCT package. With a structured grid, non-sharp DDF and saved
@@ -562,7 +577,8 @@ class MfUsgDdf(Package):
         self._check_free(self.parent)
         if v["isharp"] != 0 and self._cln_written(self.parent):
             raise NotImplementedError(
-                "DDF with ISHARP != 0 and CLN (ZETASWI) is not supported"
+                "DDF with ISHARP != 0 and CLN (ZETASWI) is not supported: "
+                + _ZETANODE_DEFECT
             )
         return v
 
@@ -806,7 +822,8 @@ class MfUsgDdf(Package):
             )
         if kw["isharp"] != 0 and cls._cln_declared(model, ext_unit_dict):
             raise NotImplementedError(
-                "DDF with ISHARP != 0 and CLN (ZETASWI) is not supported"
+                "DDF with ISHARP != 0 and CLN (ZETASWI) is not supported: "
+                + _ZETANODE_DEFECT
             )
         kw["density_table"] = _read_table(f, nrows) if nrows else None
         kw["hsea"], kw["iswiun"] = None, 0

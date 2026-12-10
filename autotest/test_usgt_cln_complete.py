@@ -30,6 +30,7 @@ from flopy.mfusg import (
     MfUsgBas,
     MfUsgBct,
     MfUsgCln,
+    MfUsgDdf,
     MfUsgDisU,
     MfUsgLpf,
     MfUsgOc,
@@ -732,6 +733,34 @@ def test_cln_load_object_without_position(function_tmpdir, negative):
     assert cln.clncon == Y_CLNCON
     np.testing.assert_array_equal(cln.ibound.array.ravel(), [1, 1, 1, 1])
     np.testing.assert_array_equal(cln.nndcln.array.ravel(), [2, 2, 2])
+
+
+def test_cln_sharp_ddf_rejected_zetanode(function_tmpdir):
+    """ISHARP != 0 with CLN stays refused (ZETANODE overwrites TOP, probe
+    p1_zetanode): before writing, and when loading with DDF listed before
+    CLN in the name file."""
+    ml = _disu(function_tmpdir)
+    _ncln0(ml)
+    ddf = MfUsgDdf(ml, isharp=1, hsea=5.0)
+    with pytest.raises(NotImplementedError, match="ZETANODE"):
+        ddf.write_file()
+    assert not Path(ddf.fn_path).exists()
+    ml.remove_package("DDF")
+    ml.write_input()
+    ws = Path(function_tmpdir)
+    (ws / "m.ddf").write_text(" 1000.0 1025.0 35.0 0 0 1\n 5.0 0\nCONSTANT 0.0\n")
+    nam = [
+        ln
+        for ln in (ws / "m.nam").read_text().splitlines(True)
+        if not ln.startswith("CLN")
+    ]
+    cln = [
+        ln for ln in (ws / "m.nam").read_text().splitlines(True) if ln.startswith("CLN")
+    ]
+    assert len(cln) == 1
+    (ws / "m.nam").write_text("".join(nam) + "DDF  152  m.ddf\n" + cln[0])
+    with pytest.raises(NotImplementedError, match="ZETANODE"):
+        MfUsg.load("m.nam", model_ws=str(ws), check=False)
 
 
 # ------------------------------------------------------ engine (requires_usgt)
