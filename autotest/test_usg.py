@@ -762,3 +762,13 @@ def test_usg_modelgrid_update_modelgrid_with_bas6():
     m.bas6.ibound = np.array([1, 0, 1, 1])
     m.update_modelgrid()
     np.testing.assert_array_equal(np.ravel(m.modelgrid.idomain), [1, 0, 1, 1])
+
+
+def test_usg_modelgrid_nodes_mismatch_write(function_tmpdir):
+    # the grid is checked before the name file is created
+    m = MfUsg(modelname="usg", model_ws=function_tmpdir)
+    m.modelgrid = two_cell_grid()
+    add_small_disu(m)
+    with pytest.raises(ValueError, match="does not match the 4 nodes"):
+        m.write_input()
+    assert not (function_tmpdir / "usg.nam").exists()

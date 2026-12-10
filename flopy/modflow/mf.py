@@ -282,9 +282,12 @@ class Modflow(BaseModel):
         not modified.
 
         If the grid is assigned before the DISU package is added, the DISU
-        package is used once it is added. A ValueError is raised if the
-        number of cells of the assigned grid does not match the DISU
-        package. Any other grid is used as assigned.
+        package is used once it is added. A grid with the cells of one
+        layer is used for every layer if all layers of the DISU package have
+        that number of nodes. A ValueError is raised if the number of cells
+        of the assigned grid matches neither the number of nodes of the DISU
+        package nor its number of nodes per layer. Any other grid is used as
+        assigned.
 
         After a change to the DISU or BAS6 package, call update_modelgrid()
         so that the model grid is rebuilt from the packages.
@@ -521,9 +524,10 @@ class Modflow(BaseModel):
 
         """
         fn_path = os.path.join(self.model_ws, self.namefile)
+        modelgrid = str(self.modelgrid)
         f_nam = open(fn_path, "w")
         f_nam.write(f"{self.heading}\n")
-        f_nam.write(f"#{self.modelgrid!s}")
+        f_nam.write(f"#{modelgrid}")
         f_nam.write(f"; start_datetime:{self.start_datetime}\n")
         if self.version == "mf2k":
             if self.glo.unit_number[0] > 0:
