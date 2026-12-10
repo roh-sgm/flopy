@@ -391,3 +391,52 @@ def test_usgt_exe_wel_zero_rate(function_tmpdir, case):
         rates[run] = _wells_out(ws, 3)
     np.testing.assert_allclose(rates["hand"], expected, atol=1e-6)
     np.testing.assert_allclose(rates["flopy"], rates["hand"], atol=1e-6)
+
+
+# The count of wells kept by the engine is reset by a 0 given for a period:
+# for the CLN wells (a later -1 where NNPWEL changes then reuses no CLN
+# wells) and for the groundwater wells (a later list of the same length
+# changes NNPWEL, so the reused CLN list is written again). Rates W0 = 1,
+# W1 = 2 (groundwater nodes 3 and 5), C0 = 4, C1 = 8 (CLN nodes 1 and 2);
+# WELLS out of each period, computed by hand.
+_ZERO_RESET = {
+    "cln_zero": (
+        {0: [[2, -1.0]], 2: [[2, -1.0], [4, -2.0]]},
+        {0: [[0, -4.0]], 1: 0},
+        [[1, 0, 1], [-1, 0, 0], [2, 0, -1]],
+        [5.0, 1.0, 3.0],
+    ),
+    "gwf_zero": (
+        {0: [[2, -1.0]], 1: 0, 2: [[4, -2.0]]},
+        {0: [[0, -4.0]], 1: [[1, -8.0]]},
+        [[1, 0, 1], [0, 0, 1], [1, 0, 1]],
+        [5.0, 8.0, 10.0],
+    ),
+}
+
+
+@pytest.mark.parametrize("case", list(_ZERO_RESET))
+def test_wel_zero_resets_count_header(function_tmpdir, case):
+    """After a 0 given for the CLN wells, a -1 where NNPWEL changes stays
+    -1 (no CLN wells to reuse); after a 0 given for the groundwater wells, a
+    list of one well changes NNPWEL and the CLN list is written again."""
+    gwf, cln, headers, _ = _ZERO_RESET[case]
+    ml = _disu_model(function_tmpdir, nper=3)
+    _cln(ml)
+    wel = MfUsgWel(ml, stress_period_data=gwf, cln_stress_period_data=cln)
+    wel.write_file()
+    assert _headers(wel.fn_path) == headers
+
+
+@requires_usgt
+@pytest.mark.parametrize("case", list(_ZERO_RESET))
+def test_usgt_exe_wel_zero_resets_count_rate(function_tmpdir, case):
+    """The rates of the cases above, run with the engine, are the ones
+    computed by hand."""
+    gwf, cln, headers, rates = _ZERO_RESET[case]
+    ml = _disu_model(function_tmpdir, nper=3, exe=USGT_EXE)
+    _cln(ml)
+    wel = MfUsgWel(ml, stress_period_data=gwf, cln_stress_period_data=cln)
+    _run(ml)
+    assert _headers(wel.fn_path) == headers
+    np.testing.assert_allclose(_wells_out(function_tmpdir, 3), rates, atol=1e-6)

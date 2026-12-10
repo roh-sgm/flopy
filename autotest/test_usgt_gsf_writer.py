@@ -3,13 +3,14 @@ polygons, with the elevations of every node.
 
 USG-T does not read a GSF (in the 2.8.1 source "GSF" only appears as
 GSFLOW). The format is the one PLPROC reads with read_mf_usg_grid_specs()
-(PLPROC manual of April 2023, pages 247-249): line 1 UNSTRUCTURED [GWF],
-line 2 NNODE NLAY IZ IC (both 1), line 3 NVERTEX, one "x y z" line per
-vertex, then one line per node, "inode x y z lay m ivertex(1..m)", nodes
-numbered from 1 in increasing order. Each node gets its own vertices: the
-top ones at the node TOP, then the bottom ones at the node BOT, so that
-UnstructuredGrid.from_gridspec(..., split_vertices=True) reads back TOP and
-BOT. Verification level: input/output only.
+(PLPROC manual, April 2023 edition, function read_mf_usg_grid_specs()):
+line 1 UNSTRUCTURED [GWF], line 2 NNODE NLAY IZ IC (both 1), line 3
+NVERTEX, one "x y z" line per vertex, then one line per node, "inode x y
+z lay m ivertex(1..m)", nodes numbered from 1 in increasing order. Each
+node gets its own vertices: the top ones at the node TOP, then the bottom
+ones at the node BOT, so that UnstructuredGrid.from_gridspec(...,
+split_vertices=True) reads back TOP and BOT. Verification level:
+input/output only.
 """
 
 from pathlib import Path
@@ -198,6 +199,22 @@ def test_disu_to_gsf_hand_file(function_tmpdir):
     assert a.iverts == b.iverts
     np.testing.assert_array_equal(np.ravel(b.top), [10.0, 12.0, 4.0, 5.0])
     np.testing.assert_array_equal(np.ravel(b.botm), [4.0, 5.0, 0.0, 0.0])
+
+
+def test_disu_to_gsf_closing_vertex(function_tmpdir):
+    """Polygons closed with their first vertex give the same GSF as the
+    open ones: the closing vertex is dropped."""
+    points = np.array([[1.0, 1.0], [3.0, 1.0]])
+    verts = np.array([[0, 0], [2, 0], [4, 0], [4, 2], [2, 2], [0, 2]], float)
+    iverts = [[0, 1, 4, 5, 0], [1, 2, 3, 4, 1]]
+    g = get_disu5_gridprops(
+        verts, [iv[:-1] for iv in iverts], points, [10.0, 12.0], [[4.0, 5.0], 0.0]
+    )
+    m = MfUsg(modelname="c", model_ws=str(function_tmpdir), structured=False)
+    MfUsgDisU(m, **{**g, "ja": g["ja"].copy()}, nper=1, perlen=1.0, nstp=1)
+    gsf = MfUsgGsf.from_disu(m, m.disu, verts, iverts, points)
+    gsf.write_file()
+    assert Path(gsf.fn_path).read_text() == _HAND_GSF
 
 
 def _rejects():
