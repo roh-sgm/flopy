@@ -255,12 +255,14 @@ class MfUsgCln(Package):
     reads them: binary data with a header, without the multiplier (``load``
     warns when it is not 1), REAL*8 for strt and conc with BAS DPIN or DPIO
     (U1DREL and U1DREL8, utl7u1.f :714-733, :852-871; cln2basu1.f
-    :690-705); binary data through OPEN/CLOSE or a positive unit raises
-    ValueError. With BAS DPIN or DPIO, strt and conc are float64. Arrays
-    read from a binary file are written as text.
+    :690-705). Binary data through OPEN/CLOSE or a positive unit raises
+    ValueError: USG-T reads it with the format (BINARY) and stops
+    (utl7u1.f :692, :757, :830, :894). With BAS DPIN or DPIO, strt and
+    conc are float64. Arrays read from a binary file are written as text.
 
-    Not read as USG-T reads them: a comma or a tab inside a fixed format
-    field (not checked).
+    A comma or a tab inside a fixed format field raises ValueError. USG-T
+    ends a field at a comma, so later fields may get other values, and
+    stops at a tab.
 
     Examples
     --------

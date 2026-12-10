@@ -18,6 +18,7 @@ writes with the hand-written file, and check that the result depends on the
 data.
 """
 
+import shutil
 import warnings
 from pathlib import Path
 
@@ -38,6 +39,7 @@ from flopy.mfusg import (
 )
 from flopy.mfusg.mfusgcln import _fixed_fields
 from flopy.modflow import ModflowChd, ModflowDis
+from flopy.utils import HeadFile
 
 NGW = 7  # groundwater nodes
 HEAT = {
@@ -1043,6 +1045,65 @@ def test_cln_fixed_examples_columns_equal_words(example_data_path, rel):
     np.testing.assert_allclose([list(r)[:3] for r in c.cln_circ.tolist()], circ)
 
 
+def test_cln_fixed_item1_blank_field_reads_zero(function_tmpdir):
+    """Item 1 by columns (8I10): a blank ICLNCB field is 0, not a missing
+    word (read by words the later values would move one place)."""
+    item1 = _i10(1, -1, 0, 72, 0, 0, 3, 1)
+    item1 = item1[:20] + " " * 10 + item1[30:]
+    text = (
+        item1
+        + "CONSTANT 3\n"
+        + "".join(_fixed_node(r) for r in NODE3)
+        + "".join(_fixed_gwc(r) for r in GWC3)
+        + _i10(1)[:-1]
+        + _f10(0.5, 1000.0)
+        + "\nCONSTANT 1\nCONSTANT 5.0\n"
+    )
+    cln = _load(text, function_tmpdir, free=False)
+    assert (cln.ncln, cln.iclnnds, cln.nclngwc, cln.nconduityp) == (1, -1, 3, 1)
+
+
+def test_cln_fixed_bhe_circular_record_by_columns(function_tmpdir):
+    """With BHEDETAIL the conduit record is (I10,6F10.3): a BHE field
+    without a decimal point has three implied decimals."""
+    row = _i10(1)[:-1] + _f10(*BHE_ROW[1:6]) + "    100000\n"
+    text = (
+        _i10(1, -1, 0, 72, 0, 0, 3, 1)[:-1]
+        + " BHEDETAIL SAVECLNCON 37\n"
+        + "CONSTANT 3\n"
+        + "".join(_fixed_node(r) for r in NODE3)
+        + "".join(_fixed_gwc(r) for r in GWC3)
+        + row
+        + "CONSTANT 1\nCONSTANT 5.0\n"
+    )
+    cln = _load(text, function_tmpdir, free=False)
+    assert cln.bhe
+    assert [float(v) for v in tuple(cln.cln_circ[0])] == pytest.approx(BHE_ROW)
+
+
+def test_cln_transient_counters_follow_bas_in_name_file(function_tmpdir):
+    """OPTIONS TRANSIENT counters (3I10) with CLN before a fixed format BAS
+    in the name file: a blank field is NIB1 = 0, so the node is NIBM1."""
+    _b1_model_files(function_tmpdir, free=False, cln_first=True)
+    path = function_tmpdir / "m.cln"
+    head, rest = path.read_text().split("\n", 1)
+    path.write_text(
+        head
+        + "\nOPTIONS TRANSIENT\n"
+        + rest
+        + "         0"
+        + " " * 10
+        + "         1\n3\n"
+    )
+    m = MfUsg.load(
+        "m.nam",
+        model_ws=str(function_tmpdir),
+        check=False,
+        load_only=["disu", "bas6", "cln"],
+    )
+    assert list(m.cln.transient_ibound[0]) == ["ibm1"]
+
+
 # ----------------------------------------- binary and DPIN real arrays (B2)
 
 STRT_B2 = [7.123456789012, 6.5, 4.75]
@@ -1094,12 +1155,13 @@ def _b2_text(arrays, free=True):
     return head + arrays
 
 
-def _b2_model(ws, arrays, bins=(), free=True, dpin=False, heat=False):
+def _b2_model(ws, arrays, bins=(), free=True, dpin=False, heat=False, dpout=False):
     """Model files with a hand CLN file; bins are (unit, values, double)
     written as DATA(BINARY) files of the name file."""
     ws = Path(ws)
     ml = _disu(ws, free=free, heat=heat)
     ml.bas6.double_prec = dpin
+    ml.bas6.double_out = dpout
     _ncln0(ml, **(B2_TRANSPORT if heat else {}))
     ml.write_input()
     (ws / "m.cln").write_text(_b2_text(arrays, free))
@@ -1184,12 +1246,13 @@ def test_cln_strt_binary_without_negative_unit_rejected(function_tmpdir, record,
 
 
 def test_cln_transport_arrays_binary_dpin(function_tmpdir):
-    """DLX (U1DREL, REAL) and CONC (U1DREL8 with DPIN) from binary files."""
+    """DLX (U1DREL, REAL, multiplier not applied) and CONC (U1DREL8 with
+    DPIN) from binary files."""
     dll = [0.1, 0.2, 0.3]
     conc = [1.000000000001, 2.5, 3.25]
     arrays = (
         "CONSTANT 1\nCONSTANT 5.0\n"
-        "EXTERNAL -81 1.0\nCONSTANT 0.0\nEXTERNAL -82 1.0\nCONSTANT 60.0\n"
+        "EXTERNAL -81 3.0\nCONSTANT 0.0\nEXTERNAL -82 1.0\nCONSTANT 60.0\n"
     )
     _b2_model(
         function_tmpdir,
@@ -1198,7 +1261,8 @@ def test_cln_transport_arrays_binary_dpin(function_tmpdir):
         dpin=True,
         heat=True,
     )
-    m = _b2_load(function_tmpdir)
+    with pytest.warns(UserWarning, match="multiplier 3.0 is not applied"):
+        m = _b2_load(function_tmpdir)
     np.testing.assert_array_equal(m.cln.dll.array.ravel(), np.float32(dll))
     assert m.cln.conc[0].dtype == np.float64 and m.cln.conc[1].dtype == np.float64
     np.testing.assert_array_equal(m.cln.conc[0].array.ravel(), conc)
@@ -1440,3 +1504,125 @@ def test_cln_engine_int_negative_unit(function_tmpdir, form):
         text.replace(_f1_record(form, 1), _f1_record(form, 0)),
     )
     assert zero[0] != hand[0]
+
+
+# ------------------------------------------- engine: fixed columns and B2
+
+
+def _engine_hand_vs_flopy(ws, outputs=("m.hds", "m.clnhd")):
+    """Runs the hand-written model files in ws as they are, and a copy in
+    ws/flopy where only the CLN file is written by FloPy after loading it.
+    Returns the outputs of both runs and the loaded model."""
+    ws = Path(ws)
+    out = ws / "flopy"
+    out.mkdir()
+    for path in ws.iterdir():
+        if path.is_file():
+            shutil.copy(path, out / path.name)
+    nam = (ws / "m.nam").read_text().upper().split()
+    load_only = [p for p in ("disu", "dis", "bas6", "bct", "cln") if p.upper() in nam]
+    m = MfUsg.load(
+        "m.nam", model_ws=str(ws), check=False, exe_name=USGT_EXE, load_only=load_only
+    )
+    runs = []
+    for d in (ws, out):
+        m.change_model_ws(str(d))
+        if d == out:
+            m.cln.write_file()
+        success, buff = m.run_model(silent=True, report=True)
+        assert success and any("normal termination" in str(b).lower() for b in buff)
+        runs.append([(d / name).read_bytes() for name in outputs])
+    return runs[0], runs[1], m
+
+
+def _clnhd(path, double=False):
+    h = HeadFile(
+        str(path), text="cln heads", precision="double" if double else "single"
+    )
+    return np.ravel(h.get_data())
+
+
+@requires_usgt
+def test_cln_engine_fixed_columns(function_tmpdir):
+    """FELEV and FRAD without a decimal point and joined fields: FloPy
+    writes what USG-T read from the hand-written file (same heads); FELEV
+    20.0 instead of 0.020 changes the CLN heads. GRAVITY alone leaves
+    VISK = 0 and stops the engine (cln2basu1.f:164), so VISCOSITY is
+    added."""
+    for name in ("hand", "felev20"):
+        _b1_model_files(function_tmpdir / name, free=False, cln_first=False)
+        path = function_tmpdir / name / "m.cln"
+        text = path.read_text()
+        assert text.count(" GRAVITY 9.81\n") == 1
+        path.write_text(
+            text.replace(" GRAVITY 9.81\n", " GRAVITY 9.81 VISCOSITY 1.0E-6\n")
+        )
+    hand, flopy_out, m = _engine_hand_vs_flopy(function_tmpdir / "hand")
+    assert flopy_out == hand
+    np.testing.assert_allclose(m.cln.node_prop["felev"], B1_FELEV, rtol=1e-6)
+    path = function_tmpdir / "felev20" / "m.cln"
+    text = path.read_text()
+    assert text.count("        20") == 1
+    path.write_text(text.replace("        20", "      20.0"))
+    other, _, _ = _engine_hand_vs_flopy(function_tmpdir / "felev20")
+    assert not np.allclose(
+        _clnhd(function_tmpdir / "felev20" / "m.clnhd"),
+        _clnhd(function_tmpdir / "hand" / "m.clnhd"),
+    )
+
+
+B2_IBOUND = "INTERNAL 1 (FREE) -1\n -1 1 1\n"  # node 1: strt is its head
+B2_IBOUND_FIXED = (
+    "        71         1(3I5)                         -1\n   -1    1    1\n"
+)
+
+
+@requires_usgt
+@pytest.mark.parametrize(
+    "case",
+    ["external", "fixed_locat", "multiplier", "dpin_binary", "dpin_text"],
+)
+def test_cln_engine_strt_binary_and_dpin(function_tmpdir, case):
+    """The constant-head CLN node keeps strt: FloPy writes the values
+    USG-T read from the binary file (without the multiplier) or with DPIN
+    (REAL*8, saved with DPOUT), and the engine gives the same heads."""
+    dpin = case.startswith("dpin")
+    free = case != "fixed_locat"
+    record = {
+        "external": "EXTERNAL -80 1.0\n",
+        "fixed_locat": "       -80       1.0(FREE)    -1\n",
+        "multiplier": "EXTERNAL -80 3.0\n",
+        "dpin_binary": "EXTERNAL -80 1.0\n",
+        "dpin_text": "INTERNAL 1.0 (FREE) -1\n 7.123456789012 6.5 4.75\n",
+    }[case]
+    bins = [] if case == "dpin_text" else [(80, STRT_B2, dpin)]
+    ws = function_tmpdir / "hand"
+    _b2_model(
+        ws,
+        (B2_IBOUND if free else B2_IBOUND_FIXED) + record,
+        bins,
+        free=free,
+        dpin=dpin,
+        dpout=dpin,
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        hand, flopy_out, _ = _engine_hand_vs_flopy(ws)
+    assert flopy_out == hand
+    heads = _clnhd(ws / "m.clnhd", double=dpin)
+    expected = STRT_B2[0] if dpin else np.float32(STRT_B2[0])
+    assert heads[0] == expected
+
+
+@requires_usgt
+def test_cln_engine_strt_binary_sensitivity(function_tmpdir):
+    """Another value in the binary file changes the CLN heads."""
+    heads = []
+    for name, first in (("a", STRT_B2[0]), ("b", 8.0)):
+        ws = function_tmpdir / name
+        _b2_model(
+            ws, B2_IBOUND + "EXTERNAL -80 1.0\n", [(80, [first, 6.5, 4.75], False)]
+        )
+        _engine_hand_vs_flopy(ws)
+        heads.append(_clnhd(ws / "m.clnhd"))
+    assert heads[1][0] == 8.0 and not np.allclose(heads[0], heads[1])
