@@ -157,7 +157,9 @@ class MfUsgCln(Package):
         The kinematic viscosity of water in model simulation units [L2/T].
         The value of kinematic viscosity follows the keyword VISCOSITY. Note
         that the constant value is 1.787 x 10-6 m2/s in SI units;
-        1.924 x 10-5 ft2/s in fps units.
+        1.924 x 10-5 ft2/s in fps units. GRAVITY and VISCOSITY go together:
+        with only one of them the package warns (UserWarning), as USG-T
+        2.8.1 and 2.7.0 stopped with such a file in the probes.
     extension : list of str, default ['cln', 'clncb', 'clnhd', 'clndd', \
     'clnib', 'clncn', 'clnmb']
         List of seven output file extensions.
@@ -444,6 +446,14 @@ class MfUsgCln(Package):
         self.bhe = bhe
         self.grav = grav
         self.visk = visk
+        if (grav is None) != (visk is None):
+            given, missing = ("GRAVITY", "VISCOSITY")[:: 1 if visk is None else -1]
+            warnings.warn(
+                f"MfUsgCln: {given} is given without {missing}; USG-T 2.8.1 and "
+                "2.7.0 stopped with only one of them in the probes: give both.",
+                UserWarning,
+                stacklevel=2,
+            )
 
         self._define_cln_geometries()
 

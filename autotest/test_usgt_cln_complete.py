@@ -540,6 +540,35 @@ def test_cln_gravity_viscosity_precision(function_tmpdir):
     assert [twice.grav, twice.visk] == written
 
 
+@pytest.mark.parametrize(
+    "kw, match",
+    [
+        ({"grav": 9.81}, "GRAVITY is given without VISCOSITY"),
+        ({"visk": 1.0e-6}, "VISCOSITY is given without GRAVITY"),
+        ({"grav": 9.81, "visk": 1.0e-6}, None),
+        ({}, None),
+    ],
+    ids=["gravity", "viscosity", "both", "neither"],
+)
+def test_cln_gravity_or_viscosity_alone_warns(function_tmpdir, kw, match):
+    """GRAVITY or VISCOSITY alone: UserWarning (USG-T 2.8.1 and 2.7.0
+    stopped with such a file in the probes); the package is written as
+    given."""
+    ml = _disu(function_tmpdir)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        cln = _network(ml, **kw)
+    alone = [w for w in caught if "given without" in str(w.message)]
+    if match is None:
+        assert alone == []
+    else:
+        assert len(alone) == 1 and alone[0].category is UserWarning
+        assert match in str(alone[0].message)
+    words = _rewrite(cln).splitlines()[1].split()
+    assert ("GRAVITY" in words) == ("grav" in kw)
+    assert ("VISCOSITY" in words) == ("visk" in kw)
+
+
 # -------------------------------------------------- guards (A6, R2)
 
 
