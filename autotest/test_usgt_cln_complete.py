@@ -1069,6 +1069,23 @@ def test_cln_format_without_bas(function_tmpdir, free_input):
     assert cln.node_prop["felev"][2] == pytest.approx(20.0 if free_input else 0.02)
 
 
+@pytest.mark.parametrize("cln_first", [True, False], ids=["cln_first", "bas_first"])
+def test_cln_format_bas_options_separated_by_commas(function_tmpdir, cln_first):
+    """BAS options separated by a comma ("PRINTTIME,FREE") give free
+    format, as URWORD (utl7u1.f :52-54) and MfUsgBas.load read them, also
+    with CLN before BAS in the name file."""
+    _b1_model_files(function_tmpdir, True, cln_first)
+    path = Path(function_tmpdir) / "m.bas"
+    lines = path.read_text().splitlines(True)
+    i = next(k for k, ln in enumerate(lines) if not ln.startswith("#"))
+    assert lines[i].split() == ["UNSTRUCTURED", "FREE"]
+    lines[i] = "UNSTRUCTURED PRINTTIME,FREE\n"
+    path.write_text("".join(lines))
+    m = MfUsg.load("m.nam", model_ws=str(function_tmpdir), check=False)
+    assert m.bas6.ifrefm
+    np.testing.assert_allclose(m.cln.node_prop["felev"], [0.5, 0.5, 20.0], rtol=1e-6)
+
+
 def _words_records(path, nfield, start, count):
     lines = [ln for ln in Path(path).read_text().splitlines() if ln[:1] != "#"]
     return [

@@ -246,7 +246,8 @@ class MfUsgCln(Package):
     without a decimal point has three implied decimals (10 is read as
     0.010). Numbers after these columns are kept. The format is the FREE
     option of the BAS package, or of the BAS file in the name file when
-    BAS is not loaded yet; without either, ``model.free_format_input``.
+    BAS is not loaded yet (its options separated at blanks and commas, as
+    URWORD does); without either, ``model.free_format_input``.
     Fixed format records are written with three significant digits
     (%10.2e).
 
@@ -1740,7 +1741,8 @@ class MfUsgCln(Package):
                 while line.startswith("#"):
                     line = fh.readline()
                 fh.seek(start)
-                return "FREE" in line.upper().split()
+                # URWORD separates words by blanks, commas and tabs
+                return "FREE" in line.upper().replace(",", " ").split()
         return bool(model.free_format_input)
 
     @staticmethod
