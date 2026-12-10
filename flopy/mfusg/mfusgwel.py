@@ -71,7 +71,9 @@ class MfUsgWel(ModflowWel):
 
         Note that if the number of lists is smaller than the number of stress
         periods, then the last list of wells will apply until the end of the
-        simulation. Full details of all options to specify stress_period_data
+        simulation. A stress period without a list reuses the wells of the
+        previous period (ITMP = -1); before the first list there are no wells
+        (ITMP = 0). Full details of all options to specify stress_period_data
         can be found in the flopy3 boundaries Notebook in the basic
         subdirectory of the examples directory
     cln_stress_period_data : list of boundaries, or recarray of boundaries, or
@@ -341,8 +343,40 @@ class MfUsgWel(ModflowWel):
         f_wel.write(line)
 
         # gwf wels (and possibly cln wells)
-        self.stress_period_data.write_transient(
-            f_wel, cln_data=self.cln_stress_period_data
-        )
+        self._write_stress_periods(f_wel)
 
         f_wel.close()
+
+    def _write_stress_periods(self, f):
+        """Write ITMP NP ITMPCLN and the lists of every stress period.
+
+        A period without groundwater data writes ITMP = 0 before the first
+        period with data and -1 after it; a model with only CLN wells
+        writes ITMP = 0 in every period. A 0 or -1 given for a period (by
+        the user or read from a file) is written as is.
+        """
+        gwf, cln = self.stress_period_data, self.cln_stress_period_data
+        gwf_kpers = sorted(gwf.data.keys())
+        cln_kpers = sorted(cln.data.keys())
+        nper = self.parent.get_nrow_ncol_nlay_nper()[3]
+        nper = max([nper] + [kper + 1 for kper in gwf_kpers + cln_kpers])
+        for kper in range(nper):
+            itmp = self._get_itmp(gwf, kper, gwf_kpers)
+            itmpcln = cln.get_itmp(kper) or 0
+            f.write(f" {itmp:9d} {0:9d} {itmpcln:9d} # stress period {kper + 1}\n")
+            if kper in gwf.data:
+                gwf.write_transient(f, single_per=kper, write_header=False)
+            if kper in cln.data:
+                cln.write_transient(f, single_per=kper, write_header=False)
+
+    @staticmethod
+    def _get_itmp(mflist, kper, kpers):
+        """ITMP of a stress period: the count of a list, the 0 or -1 given
+        for the period, or for a period without data 0 before the first
+        period with data and -1 after it."""
+        if kper in mflist.data:
+            if mflist.vtype[kper] is None:
+                # 0 or -1 given for the period; get_itmp would return -1
+                return mflist.data[kper]
+            return mflist.get_itmp(kper)
+        return -1 if kpers and kper > kpers[0] else 0
