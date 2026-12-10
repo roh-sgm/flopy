@@ -519,6 +519,132 @@ class MfUsgGsf(Package):
             extra_header=extra_header,
         )
 
+    @classmethod
+    def from_disu(
+        cls,
+        model,
+        disu,
+        verts,
+        iverts,
+        xcyc,
+        header="UNSTRUCTURED",
+        extra_header=None,
+    ):
+        """Build a GSF from a DISU package and the polygons of its cells.
+
+        Every node gets its own vertices: the polygon at the node TOP, then
+        the same polygon at the node BOT (the non-parsimonious layout), so
+        the elevations of each node are kept even when they change from cell
+        to cell and from layer to layer, and
+        ``from_gridspec(..., split_vertices=True)`` reads back TOP and BOT.
+        The node z is the middle of TOP and BOT and the node layer comes from
+        NODELAY.
+
+        Parameters
+        ----------
+        model : flopy.mfusg.MfUsg
+            Parent model the GSF package is attached to.
+        disu : flopy.mfusg.MfUsgDisU
+            DISU package with NODES, NLAY, NODELAY, TOP and BOT.
+        verts : array-like, shape (nvert, 2)
+            x, y of the polygon vertices.
+        iverts : list of lists of int
+            0-based vertex numbers of each polygon, one list per node, or one
+            list per cell of a layer when every layer has the same number of
+            cells (``NODELAY``), in which case they apply to every layer. A
+            closing vertex equal to the first one is dropped.
+        xcyc : array-like, shape (len(iverts), 2)
+            x, y of the node centers (for a voronoi grid, its generator
+            points, which are not the centroids of the cells).
+        header : str, optional
+            ``"UNSTRUCTURED"`` (default) or ``"UNSTRUCTURED GWF"``.
+        extra_header : sequence of int, optional
+            The line-2 ``IZ IC`` flags (default ``(1, 1)``).
+
+        Returns
+        -------
+        MfUsgGsf
+            A semantic GSF package attached to ``model``. Call
+            ``write_file()`` to write it.
+
+        Notes
+        -----
+        Wrong input raises ``ValueError`` before the package is created.
+        This is the layout PLPROC reads with ``read_mf_usg_grid_specs()``;
+        MODFLOW-USG and USG-Transport do not read a GSF.
+        """
+        nodes, nlay = int(disu.nodes), int(disu.nlay)
+        nodelay = np.asarray(disu.nodelay.array, dtype=int).ravel()
+        try:
+            verts = np.asarray(verts, dtype=float)
+            xcyc = np.asarray(xcyc, dtype=float)
+        except (TypeError, ValueError):
+            raise ValueError("verts and xcyc must be arrays of numbers")
+        if verts.ndim != 2 or verts.shape[1] != 2:
+            raise ValueError(f"verts must have shape (nvert, 2), got {verts.shape}")
+        ncell = len(iverts)
+        if ncell == nodes:
+            per_layer = False
+        elif nlay > 1 and ncell == nodelay[0]:
+            if np.any(nodelay != ncell):
+                raise ValueError(
+                    "iverts has one polygon per cell of a layer, but the layers "
+                    f"have different numbers of cells (nodelay {list(nodelay)})"
+                )
+            per_layer = True
+        else:
+            raise ValueError(
+                f"iverts must have {nodes} polygons (one per node) or "
+                f"{nodelay[0]} (one per cell of a layer), got {ncell}"
+            )
+        if xcyc.shape != (ncell, 2):
+            raise ValueError(f"xcyc must have shape ({ncell}, 2), got {xcyc.shape}")
+        rings = []
+        for c, iv in enumerate(iverts):
+            ids = []
+            for v in iv:
+                if isinstance(v, (bool, np.bool_)) or not isinstance(
+                    v, (int, np.integer)
+                ):
+                    raise ValueError(f"polygon {c}: vertex {v!r} is not an integer")
+                if not 0 <= v < len(verts):
+                    raise ValueError(f"polygon {c}: vertex {v} out of range")
+                ids.append(int(v))
+            ids = cls._strip_closing(ids)
+            if len(set(ids)) < 3:
+                raise ValueError(f"polygon {c}: fewer than 3 distinct vertices")
+            rings.append(ids)
+
+        top = np.concatenate([np.ravel(disu.top[k].array) for k in range(nlay)])
+        bot = np.concatenate([np.ravel(disu.bot[k].array) for k in range(nlay)])
+        layer = np.repeat(np.arange(nlay), nodelay)
+        vertices, node_data = [], []
+        for n in range(nodes):
+            c = n % ncell if per_layer else n
+            k = len(rings[c])
+            xy = verts[rings[c]]
+            start = len(vertices)
+            vertices += [(x, y, float(top[n])) for x, y in xy]
+            vertices += [(x, y, float(bot[n])) for x, y in xy]
+            node_data.append(
+                {
+                    "node": n,
+                    "xc": float(xcyc[c, 0]),
+                    "yc": float(xcyc[c, 1]),
+                    "zc": float((float(top[n]) + float(bot[n])) / 2.0),
+                    "layer": int(layer[n]),
+                    "vertices": list(range(start, start + 2 * k)),
+                }
+            )
+        return cls(
+            model,
+            vertices=vertices,
+            node_data=node_data,
+            header=header,
+            nlay=nlay,
+            extra_header=extra_header,
+        )
+
     # ------------------------------------------------------------------
     # write_file
     # ------------------------------------------------------------------
