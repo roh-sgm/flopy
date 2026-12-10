@@ -1,0 +1,960 @@
+"""CLN forms that USG-T 2.8.1 reads (cln2basu1.f, cln2props1.f, utl7u1.f).
+
+- CLN network (NCLN > 0, ICLNNDS > 0): CLNCON, one record set per segment,
+  read with (200I10) in fixed format or with a list-directed READ in free
+  format (cln2basu1.f :255-265).
+- NCLN = 0: NJA_CLN, IA_CLN (connections per node) and JA_CLN, negative
+  entries made positive (:279-306).
+- RECTANGULAR (cln2props1.f :83-133), BHEDETAIL (:2-81, read only with BCT:
+  glo2basu1.f :95-96), PRINTIAJA (cln2basu1.f :59-63, :436-444).
+- Comment lines: only a "#" in column 1 (URDCOM, utl7u1.f :335-348).
+- An integer array read with a fixed control record with a negative LOCAT, or
+  with EXTERNAL and a negative unit, is the constant ICNSTNT (U1DINT,
+  utl7u1.f :957-958, :973, :987-994).
+
+Hand-written files follow the Fortran formats. Engine tests (requires_usgt)
+use a one-layer DISU line or a one-layer DIS row and compare the file FloPy
+writes with the hand-written file, and check that the result depends on the
+data.
+"""
+
+import warnings
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from autotest.usgt_exe import USGT_EXE, requires_usgt
+from flopy.mfusg import (
+    MfUsg,
+    MfUsgBas,
+    MfUsgBct,
+    MfUsgCln,
+    MfUsgDisU,
+    MfUsgLpf,
+    MfUsgOc,
+    MfUsgSms,
+)
+from flopy.modflow import ModflowChd, ModflowDis
+
+NGW = 7  # groundwater nodes
+HEAT = {
+    "iheat": 1,
+    "htcondw": 0.58,
+    "rhow": 1000.0,
+    "htcapw": 4186.0,
+    "htcaps": 800.0,
+    "htconds": 2.0,
+    "heat": 20.0,
+    "bulkd": 1600.0,
+}
+BCT_KW = {
+    "itrnsp": 1,
+    "mcomp": 1,
+    "idisp": 1,
+    "dl": 0.0,
+    "dt": 0.0,
+    "diffnc": 0.0,
+    "prsity": 0.2,
+    "conc": 1.0,
+}
+UNITS = [71, 0, 72, 0, 0, 0, 0, 0]  # CLN heads saved on unit 72
+UNITS_HEAT = [71, 0, 72, 0, 0, 37, 0, 0]  # and CLN temperatures on unit 37
+
+# Y network: segments 1-2, 2-3 and 2-4 share node 2
+Y_CLNCON = [[1, 2], [2, 3], [2, 4]]
+Y_IAC = [2, 4, 2, 2]
+Y_JA = [1, 2, 2, 1, 3, 4, 3, 2, 4, 2]
+NODE4 = [[i, 1, 0, 10.0, 0.5, 1.57, 0, 0] for i in (1, 2, 3, 4)]
+GWC_Y = [[c, g, 0, 0.0, 10.0, 1.0, 0] for c, g in ((1, 2), (3, 4), (4, 6))]
+NODE3 = [[i, 1, 0, 10.0, 0.5, 1.57, 0, 0] for i in (1, 2, 3)]
+GWC3 = [[c, g, 0, 0.0, 10.0, 1.0, 0] for c, g in ((1, 2), (2, 4), (3, 6))]
+GWC3_DIS = [[c, 1, 1, g + 1, 0, 0.0, 10.0, 1.0, 0] for c, g in ((1, 2), (2, 4), (3, 6))]
+CIRC = [[1, 0.5, 1.0e3]]
+
+
+def _disu(ws, free=True, exe=None, heat=False, nper=1):
+    """NGW-node DISU line (one layer), CHD at both ends; heat=True adds a BCT
+    with heat (IDISP=1) and a transient period."""
+    ml = MfUsg(
+        modelname="m", model_ws=str(ws), structured=False, exe_name=exe or "mfusgt"
+    )
+    ja = []
+    for i in range(NGW):
+        ja += [i] + [j for j in (i - 1, i + 1) if 0 <= j < NGW]
+    MfUsgDisU(
+        ml,
+        nodes=NGW,
+        nlay=1,
+        njag=len(ja),
+        iac=np.array([2] + [3] * (NGW - 2) + [2]),
+        ja=np.array(ja),
+        ivsd=0,
+        cl12=5.0,
+        fahl=100.0,
+        top=10.0,
+        bot=0.0,
+        area=100.0,
+        nper=nper,
+        perlen=10.0,
+        nstp=5 if heat else 1,
+        steady=not heat,
+    )
+    MfUsgBas(ml, ibound=1, strt=5.0, ifrefm=free)
+    MfUsgLpf(ml, laytyp=0, hk=1.0, ss=1.0e-3)
+    MfUsgSms(ml, linmeth=1)
+    ModflowChd(ml, stress_period_data={0: [[0, 10.0, 10.0], [NGW - 1, 0.0, 0.0]]})
+    if heat:
+        MfUsgBct(ml, **{**BCT_KW, **HEAT})
+        MfUsgOc(ml, stress_period_data={(0, 4): ["save head", "save concentration"]})
+    else:
+        MfUsgOc(ml, stress_period_data={(0, 0): ["save head"]})
+    return ml
+
+
+def _dis(ws, free=True, exe=None):
+    """One-layer DIS row of NGW cells, CHD at both ends."""
+    ml = MfUsg(modelname="m", model_ws=str(ws), exe_name=exe or "mfusgt")
+    ModflowDis(ml, nlay=1, nrow=1, ncol=NGW, delr=10.0, delc=10.0, top=10.0, botm=0.0)
+    MfUsgBas(ml, ibound=1, strt=5.0, ifrefm=free)
+    MfUsgLpf(ml, laytyp=0, hk=1.0, ss=1.0e-3)
+    MfUsgSms(ml, linmeth=1)
+    ModflowChd(
+        ml,
+        stress_period_data={0: [[0, 0, 0, 10.0, 10.0], [0, 0, NGW - 1, 0.0, 0.0]]},
+    )
+    MfUsgOc(ml, stress_period_data={(0, 0): ["save head"]})
+    return ml
+
+
+def _network(ml, clncon=Y_CLNCON, **kw):
+    return MfUsgCln(
+        ml,
+        ncln=len(clncon),
+        iclnnds=4,
+        nndcln=[len(c) for c in clncon],
+        clncon=clncon,
+        node_prop=NODE4,
+        nclngwc=3,
+        cln_gwc=GWC_Y,
+        cln_circ=CIRC,
+        strt=5.0,
+        unitnumber=list(UNITS),
+        **kw,
+    )
+
+
+def _ncln0(ml, iac=Y_IAC, ja=Y_JA, node_prop=NODE4, gwc=GWC_Y, **kw):
+    return MfUsgCln(
+        ml,
+        ncln=0,
+        iclnnds=len(iac),
+        nja_cln=len(ja),
+        iac_cln=iac,
+        ja_cln=ja,
+        node_prop=node_prop,
+        nclngwc=len(gwc),
+        cln_gwc=gwc,
+        cln_circ=CIRC,
+        strt=5.0,
+        unitnumber=list(UNITS),
+        **kw,
+    )
+
+
+def _i10(*values):
+    return "".join(f"{v:10d}" for v in values) + "\n"
+
+
+def _f10(*values):
+    return "".join(f"{v:10.3f}" for v in values)
+
+
+def _free(*rows):
+    return "".join(" ".join(str(v) for v in row) + "\n" for row in rows)
+
+
+def _fixed_node(row):
+    i, t, d, fl, fe, fa, lin, wadi = row
+    return _i10(i, t, d)[:-1] + _f10(fl, fe, fa) + _i10(lin, wadi)
+
+
+def _fixed_gwc(row):
+    c, g, con, sk, fl, an, wadi = row
+    return _i10(c, g, con)[:-1] + _f10(sk, fl, an) + _i10(wadi)
+
+
+# CLN network as USG-T reads it: free format, CLNCON across lines and commas
+Y_HAND_FREE = (
+    "# CLN network written by hand\n"
+    "3 4 0 72 0 0 3 1\n"
+    "INTERNAL 1 (FREE) -1\n"
+    "2 2 2\n"
+    "1 2\n"
+    "2\n"
+    "3\n"
+    "2, 4\n" + _free(*NODE4) + _free(*GWC_Y) + "1 0.5 1000.0\n"
+    "CONSTANT 1\n"
+    "CONSTANT 5.0\n"
+)
+# fixed format: (8I10), (200I10) for each segment, (3I10,3F10.3,2I10), ...
+Y_HAND_FIXED = (
+    "# CLN network written by hand\n"
+    + _i10(3, 4, 0, 72, 0, 0, 3, 1)
+    + "INTERNAL 1 (3I10) -1\n"
+    + _i10(2, 2, 2)
+    + "".join(_i10(*c) for c in Y_CLNCON)
+    + "".join(_fixed_node(r) for r in NODE4)
+    + "".join(_fixed_gwc(r) for r in GWC_Y)
+    + _i10(1)[:-1]
+    + _f10(0.5, 1000.0)
+    + "\n"
+    "CONSTANT 1\n"
+    "CONSTANT 5.0\n"
+)
+# NCLN = 0, same network, JA with negative diagonal entries (made positive)
+Y_NCLN0_FREE = (
+    "0 4 0 72 0 0 3 1\n"
+    "10\n"
+    "INTERNAL 1 (FREE) -1\n"
+    "2 4 2 2\n"
+    "INTERNAL 1 (FREE) -1\n"
+    "-1 2 -2 1 3 4 -3 2 -4 2\n" + _free(*NODE4) + _free(*GWC_Y) + "1 0.5 1000.0\n"
+    "CONSTANT 1\n"
+    "CONSTANT 5.0\n"
+)
+Y_NCLN0_FIXED = (
+    _i10(0, 4, 0, 72, 0, 0, 3, 1)
+    + _i10(10)
+    + "INTERNAL 1 (4I10) -1\n"
+    + _i10(*Y_IAC)
+    + "INTERNAL 1 (10I10) -1\n"
+    + _i10(-1, 2, -2, 1, 3, 4, -3, 2, -4, 2)
+    + "".join(_fixed_node(r) for r in NODE4)
+    + "".join(_fixed_gwc(r) for r in GWC_Y)
+    + _i10(1)[:-1]
+    + _f10(0.5, 1000.0)
+    + "\n"
+    "CONSTANT 1\n"
+    "CONSTANT 5.0\n"
+)
+
+
+def _clncon_block(text, ncln):
+    """The CLNCON lines: after the NNDCLN array (CONSTANT record, or
+    INTERNAL record and one line of values)."""
+    lines = text.splitlines()
+    i = next(k for k, ln in enumerate(lines) if "#nndcln" in ln)
+    i += 1 if lines[i].split()[0] == "CONSTANT" else 2
+    return lines[i : i + ncln]
+
+
+def _load(text, ws, model=_disu, free=True):
+    ws = Path(ws)
+    ws.mkdir(parents=True, exist_ok=True)
+    path = ws / "h.cln"
+    path.write_text(text)
+    return MfUsgCln.load(str(path), model(ws / "load", free=free))
+
+
+def _rewrite(cln):
+    cln.write_file()
+    return Path(cln.fn_path).read_text()
+
+
+# ------------------------------------------------------------ network (A1)
+
+
+@pytest.mark.parametrize("free", [True, False], ids=["free", "fixed"])
+def test_cln_network_written_as_engine_reads(function_tmpdir, free):
+    """ICLNNDS > 0: one CLNCON record per segment, I10 fields."""
+    cln = _network(_disu(function_tmpdir, free=free))
+    text = _rewrite(cln)
+    assert _clncon_block(text, 3) == [_i10(*c)[:-1] for c in Y_CLNCON]
+    assert cln.clncon == Y_CLNCON
+    np.testing.assert_array_equal(cln.nodeno, [1, 2, 3, 4])
+
+
+@pytest.mark.parametrize("free", [True, False], ids=["free", "fixed"])
+def test_cln_network_hand_file_loads_and_rewrites(function_tmpdir, free):
+    text = Y_HAND_FREE if free else Y_HAND_FIXED
+    cln = _load(text, function_tmpdir, free=free)
+    assert (cln.ncln, cln.iclnnds, cln.nclnnds) == (3, 4, 4)
+    assert cln.clncon == Y_CLNCON
+    again = _load(_rewrite(cln), function_tmpdir / "again", free=free)
+    assert again.clncon == Y_CLNCON
+    np.testing.assert_array_equal(again.node_prop, cln.node_prop)
+    np.testing.assert_array_equal(again.cln_gwc, cln.cln_gwc)
+
+
+def _long_segment_text(n, fixed_records):
+    """One segment of n nodes; NCLNGWC = 1."""
+    nodes = [[i, 1, 0, 1.0, 0.5, 0.0, 0, 0] for i in range(1, n + 1)]
+    return (
+        f"1 {n} 0 0 0 0 1 1\n"
+        f"CONSTANT {n}\n" + fixed_records + _free(*nodes) + "1 1 0 0.0 1.0 1.0 0\n"
+        "1 0.5 1000.0\n"
+        "CONSTANT 1\n"
+        "CONSTANT 5.0\n"
+    )
+
+
+def test_cln_network_fixed_record_reversion(function_tmpdir):
+    """(200I10): a segment of 205 nodes takes two records; FloPy writes
+    them the same way."""
+    n = 205
+    seg = list(range(n, 0, -1))
+    records = _i10(*seg[:200]) + _i10(*seg[200:])
+    cln = _load(_long_segment_text(n, records), function_tmpdir, free=False)
+    assert cln.clncon == [seg]
+    lines = _rewrite(cln).splitlines()
+    i = next(k for k, ln in enumerate(lines) if ln.strip() == _i10(*seg[:200]).strip())
+    assert lines[i + 1] == _i10(*seg[200:])[:-1]
+
+
+def test_cln_network_fixed_short_record_reads_blanks(function_tmpdir):
+    """A short (200I10) record is padded with blanks, read as 0: node 0 is
+    rejected (it is not a CLN node)."""
+    text = _long_segment_text(3, _i10(1, 2))
+    with pytest.raises(ValueError, match="clncon"):
+        _load(text, function_tmpdir, free=False)
+
+
+def test_cln_network_free_reads_across_lines(function_tmpdir):
+    """List-directed READ: the values of a segment may span lines and the
+    rest of the last line is not read."""
+    seg = [3, 1, 2]
+    text = _long_segment_text(3, "3\n1, 2 99 not read\n")
+    cln = _load(text, function_tmpdir)
+    assert cln.clncon == [seg]
+
+
+@pytest.mark.parametrize(
+    "clncon, match",
+    [
+        (None, "clncon"),
+        ([[1, 2], [2, 3]], "segments"),
+        ([[1, 2], [2, 3, 4], [2, 4]], "nodes"),
+        ([[1, 2], [2, 3], [2, 5]], "between 1 and"),
+        ([[1, 2], [2, 3], [0, 4]], "between 1 and"),
+    ],
+    ids=["none", "nsegments", "length", "above", "zero"],
+)
+def test_cln_network_invalid_rejected(function_tmpdir, clncon, match):
+    ml = _disu(function_tmpdir)
+    with pytest.raises(ValueError, match=match):
+        MfUsgCln(
+            ml,
+            ncln=3,
+            iclnnds=4,
+            nndcln=[2, 2, 2],
+            clncon=clncon,
+            node_prop=NODE4,
+            nclngwc=3,
+            cln_gwc=GWC_Y,
+            cln_circ=CIRC,
+        )
+    assert ml.get_package("CLN") is None
+    assert not (Path(function_tmpdir) / "m.cln").exists()
+
+
+# -------------------------------------------------- NCLN = 0, shapes, options
+
+
+@pytest.mark.parametrize("free", [True, False], ids=["free", "fixed"])
+def test_cln_ncln0_hand_file_loads_and_rewrites(function_tmpdir, free):
+    text = Y_NCLN0_FREE if free else Y_NCLN0_FIXED
+    cln = _load(text, function_tmpdir, free=free)
+    assert (cln.ncln, cln.nclnnds, cln.nja_cln) == (0, 4, 10)
+    np.testing.assert_array_equal(cln.iac_cln.array.ravel(), Y_IAC)
+    ja = [-1, 2, -2, 1, 3, 4, -3, 2, -4, 2]
+    np.testing.assert_array_equal(cln.ja_cln.array.ravel(), ja)
+    again = _load(_rewrite(cln), function_tmpdir / "again", free=free)
+    np.testing.assert_array_equal(again.ja_cln.array.ravel(), ja)
+    np.testing.assert_array_equal(again.iac_cln.array.ravel(), Y_IAC)
+
+
+RECT_NODES = [[i, 2, 1, 0, 10.0, 0.5, 1.57, 0, 0] for i in (1, 2, 3)]
+RECT_HAND = (
+    "1 -1 0 72 0 0 3 1 RECTANGULAR 1\n"
+    "CONSTANT 3\n" + _free(*RECT_NODES) + _free(*GWC3) + "1 0.5 1000.0\n"
+    "1 2.0 1.0 1000.0\n"
+    "CONSTANT 1\n"
+    "CONSTANT 5.0\n"
+)
+
+
+def test_cln_rect_hand_file_loads_and_rewrites(function_tmpdir):
+    cln = _load(RECT_HAND, function_tmpdir)
+    assert cln.nrectyp == 1 and "ishape" in cln.node_prop.dtype.names
+    assert list(cln.node_prop["ishape"]) == [2, 2, 2]
+    assert tuple(cln.cln_rect[0])[:4] == (1, 2.0, 1.0, 1000.0)
+    again = _load(_rewrite(cln), function_tmpdir / "again")
+    np.testing.assert_array_equal(again.node_prop, cln.node_prop)
+    np.testing.assert_array_equal(again.cln_rect, cln.cln_rect)
+
+
+BHE_ROW = [1, 0.5, 1000.0, 1.0, 0.01, 0.6, 100.0]
+
+
+def _bhe_text(transport):
+    text = (
+        "1 -1 0 72 0 0 3 1 BHEDETAIL SAVECLNCON 37\n"
+        "CONSTANT 3\n" + _free(*NODE3) + _free(*GWC3) + _free(BHE_ROW) + "CONSTANT 1\n"
+        "CONSTANT 5.0\n"
+    )
+    if transport:  # DLX, ATXY (IDISP=1), CONC and TEMP
+        text += "CONSTANT 0.0\nCONSTANT 0.0\nCONSTANT 5.0\nCONSTANT 60.0\n"
+    return text
+
+
+@pytest.mark.parametrize("bct", [True, False], ids=["bct", "nobct"])
+def test_cln_bhe_hand_file_loads_and_rewrites(function_tmpdir, bct):
+    def model(ws, free=True):
+        return _disu(ws, heat=bct)
+
+    cln = _load(_bhe_text(bct), function_tmpdir, model=model)
+    assert cln.bhe
+    assert [float(v) for v in tuple(cln.cln_circ[0])] == pytest.approx(BHE_ROW)
+    text = _rewrite(cln)
+    assert "BHEDETAIL" in text.splitlines()[1]
+    again = _load(text, function_tmpdir / "again", model=model)
+    np.testing.assert_array_equal(again.cln_circ, cln.cln_circ)
+
+
+def test_cln_printiaja_hand_file_loads_and_rewrites(function_tmpdir):
+    text = "OPTIONS PRINTIAJA\n" + Y_HAND_FREE.split("\n", 1)[1]
+    cln = _load(text, function_tmpdir)
+    assert cln.printiaja
+    out = _rewrite(cln)
+    assert out.splitlines()[1].split() == ["OPTIONS", "PRINTIAJA"]
+    assert _load(out, function_tmpdir / "again").printiaja
+
+
+def test_cln_gwc_disu_hand_file_loads_and_rewrites(function_tmpdir):
+    """CLN-GW connections on DISU (3I10,3F10.3,I10), fixed format."""
+    text = (
+        _i10(1, -1, 0, 72, 0, 0, 3, 1)
+        + "CONSTANT 3\n"
+        + "".join(_fixed_node(r) for r in NODE3)
+        + "".join(_fixed_gwc(r) for r in GWC3)
+        + _i10(1)[:-1]
+        + _f10(0.5, 1000.0)
+        + "\nCONSTANT 1\nCONSTANT 5.0\n"
+    )
+    cln = _load(text, function_tmpdir, free=False)
+    assert cln.cln_gwc.dtype.names[:2] == ("ifnod", "igwnod")
+    np.testing.assert_array_equal(cln.cln_gwc["igwnod"], [2, 4, 6])
+    again = _load(_rewrite(cln), function_tmpdir / "again", free=False)
+    np.testing.assert_array_equal(again.cln_gwc, cln.cln_gwc)
+
+
+# -------------------------------------------------- comment lines, OPTIONS (A3)
+
+COMMENTS_HAND = (
+    "# heading\n"
+    "  OPTIONS PRINTIAJA\n"
+    "1 -1 0 0 0 0 2 1 RECTANGULAR 1 GENERAL_SEC 1 2 # words not read\n"
+    "CONSTANT 3\n"
+    "# before the node records\n"
+    "1 2 1 0 10.0 -1.0 1.57 0 0\n"
+    "# between node records\n"
+    "2 1 1 0 10.0 -2.0 1.57 0 0\n"
+    "3 3 1 0 10.0 -3.0 1.57 0 0\n"
+    "# before the CLN-GW records\n"
+    "1 2 0 0.0 10.0 1.0 0\n"
+    "#\n"
+    "3 6 0 0.0 10.0 1.0 0\n"
+    "# before the conduit record\n"
+    "1 0.5 1000.0\n"
+    "# before the rectangular record\n"
+    "1 2.0 1.0 1000.0\n"
+    "# before the general section\n"
+    "1 1000.0\n"
+    "# between the table rows\n"
+    "0.0 0.0 0.0 0.0\n"
+    "1.0 2.0 3.0 4.0\n"
+    "CONSTANT 1\n"
+    "CONSTANT 5.0\n"
+)
+
+
+def test_cln_comment_lines_and_options_blanks(function_tmpdir):
+    """Only a "#" in column 1 starts a comment line (URDCOM); OPTIONS may
+    follow blanks (URWORD)."""
+    cln = _load(COMMENTS_HAND, function_tmpdir)
+    assert cln.printiaja
+    assert (cln.ncln, cln.nclngwc, cln.nrectyp, cln.ngenshptyp) == (1, 2, 1, 1)
+    np.testing.assert_array_equal(cln.node_prop["ishape"], [2, 1, 3])
+    np.testing.assert_array_equal(cln.node_prop["felev"], [-1.0, -2.0, -3.0])
+    np.testing.assert_array_equal(cln.cln_gwc["igwnod"], [2, 6])
+    assert tuple(cln.cln_rect[0])[:4] == (1, 2.0, 1.0, 1000.0)
+    assert cln.cln_gen[0][0] == 1
+    np.testing.assert_array_equal(cln.cln_gen[0][2], [[0, 0, 0, 0], [1, 2, 3, 4]])
+
+
+def test_cln_gravity_viscosity_precision(function_tmpdir):
+    """GRAVITY and VISCOSITY are written with nine significant digits: the
+    single precision value USG-T keeps (REAL GRAV, VISK, gmodules.f :195,
+    read with F30.0) is exact; more digits of a double are not kept
+    (declared limit), and a second load and write keeps the same values."""
+    ml = _disu(function_tmpdir)
+    grav, visk = 9.80665012345, 1.78712345678e-6  # 12 significant digits
+    cln = _network(ml, grav=grav, visk=visk)
+    text = _rewrite(cln)
+    words = text.splitlines()[1].split()
+    written = [float(words[words.index(k) + 1]) for k in ("GRAVITY", "VISCOSITY")]
+    np.testing.assert_array_equal(np.float32(written), np.float32([grav, visk]))
+    assert written == [float(f"{grav:.9G}"), float(f"{visk:.9G}")]
+    again = _load(text, function_tmpdir / "again")
+    assert [again.grav, again.visk] == written
+    twice = _load(_rewrite(again), function_tmpdir / "twice")
+    assert [twice.grav, twice.visk] == written
+
+
+# -------------------------------------------------- guards (A6, R2)
+
+
+def test_cln_rect_fixed_format_rejected(function_tmpdir):
+    """USG-T 2.8.1 and 2.7.0 stop on a rectangular section in fixed format
+    (cln2props1.f :106, :114, :121: FWIDTH is not set; probe case
+    a6_rect_fixed). The file loads; FloPy does not write it."""
+    text = (
+        _i10(1, -1, 0, 72, 0, 0, 3, 1)[:-1]
+        + " RECTANGULAR 1\n"
+        + "CONSTANT 3\n"
+        + "".join(_i10(*r[:4])[:-1] + _f10(*r[4:7]) + _i10(*r[7:]) for r in RECT_NODES)
+        + "".join(_fixed_gwc(r) for r in GWC3)
+        + _i10(1)[:-1]
+        + _f10(0.5, 1000.0)
+        + "\n"
+        + _i10(1)[:-1]
+        + _f10(2.0, 1.0, 1000.0)
+        + "\nCONSTANT 1\nCONSTANT 5.0\n"
+    )
+    cln = _load(text, function_tmpdir, free=False)
+    assert cln.nrectyp == 1
+    cln.fn_path = str(function_tmpdir / "out.cln")
+    with pytest.raises(NotImplementedError, match="RECTANGULAR"):
+        cln.write_file()
+    assert not (function_tmpdir / "out.cln").exists()
+    # the same package writes with BAS FREE
+    cln.parent.free_format_input = True
+    cln.write_file()
+    assert (function_tmpdir / "out.cln").exists()
+
+
+@pytest.mark.parametrize("shape", ["rect", "gen"])
+@pytest.mark.parametrize("itype", [1, 2])
+def test_cln_bhe_shape_type_above_nconduityp(function_tmpdir, shape, itype):
+    """With BHEDETAIL and heat, USG-T reads BHEPROP(NCONDUITYP, 4) with the
+    type of every CLN node, whatever its shape (glo2btnu1.f :5487, :5519,
+    :5547-5550): a rectangular or general type above NCONDUITYP is read
+    outside the array (probe cases r2_rect2_bhe and r2_gen2_bhe). Type 1
+    uses the circular row 1."""
+    ml = _disu(function_tmpdir, heat=True)
+    ishape = 2 if shape == "rect" else 3
+    kw = {"nrectyp": 2, "cln_rect": [[1, 2.0, 1.0, 1e3], [2, 2.0, 1.0, 1e3]]}
+    if shape == "gen":
+        table = [[0.0, 0.0, 0.0, 0.0], [1.0, 2.0, 4.0, 2.0]]
+        kw = {
+            "ngenshptyp": 2,
+            "ngentabrows": 2,
+            "cln_gen": [(1, 1e3, table), (2, 1e3, table)],
+        }
+    cln = MfUsgCln(
+        ml,
+        ncln=1,
+        iclnnds=-1,
+        nndcln=3,
+        nclngwc=3,
+        node_prop=[[i, ishape, itype, 0, 10.0, 0.5, 1.57, 0, 0] for i in (1, 2, 3)],
+        cln_gwc=GWC3,
+        cln_circ=[BHE_ROW],
+        bhe=True,
+        dll=0.0,
+        dlm=0.0,
+        conc=[5.0, 60.0],
+        unitnumber=list(UNITS_HEAT),
+        **kw,
+    )
+    if itype == 1:
+        cln.write_file()
+        assert Path(cln.fn_path).exists()
+        return
+    with pytest.raises(NotImplementedError, match="BHEDETAIL"):
+        cln.write_file()
+    assert not Path(cln.fn_path).exists()
+    # without heat BHEPROP is not used
+    ml.remove_package("BCT")
+    MfUsgBct(ml, **BCT_KW)
+    ml.remove_package("CLN")
+    cln = MfUsgCln(
+        ml,
+        ncln=1,
+        iclnnds=-1,
+        nndcln=3,
+        nclngwc=3,
+        node_prop=[[i, ishape, itype, 0, 10.0, 0.5, 1.57, 0, 0] for i in (1, 2, 3)],
+        cln_gwc=GWC3,
+        cln_circ=[BHE_ROW],
+        bhe=True,
+        dll=0.0,
+        dlm=0.0,
+        conc=[5.0],
+        unitnumber=list(UNITS_HEAT),
+        **kw,
+    )
+    cln.write_file()
+    assert Path(cln.fn_path).exists()
+
+
+# -------------------------------------------------- F1: negative unit (A5)
+
+
+def _f1_record(form, value):
+    if form == "fixed":
+        return f"{-55:10d}{value:10d}{'(FREE)':20s}{-1:10d}\n"
+    return f"EXTERNAL -55 {value} (FREE) -1\n"
+
+
+def _f1_case(name, form):
+    """(model factory, CLN text, getter, constant) with the array `name`
+    read with a negative unit."""
+    rec = lambda v: _f1_record(form, v)  # noqa: E731
+    base = _free(*NODE3) + _free(*GWC3) + "1 0.5 1000.0\n"
+    if name == "nndcln":
+        return (
+            _disu,
+            "1 -1 0 0 0 0 3 1\n" + rec(3) + base + "CONSTANT 1\nCONSTANT 5.0\n",
+            lambda c: c.nndcln.array,
+            3,
+        )
+    if name in ("iac_cln", "ja_cln"):
+        iac = rec(2) if name == "iac_cln" else "INTERNAL 1 (FREE) -1\n2 2 2\n"
+        ja = rec(1) if name == "ja_cln" else "INTERNAL 1 (FREE) -1\n1 2 2 1 3 2\n"
+        return (
+            _disu,
+            "0 3 0 0 0 0 3 1\n6\n" + iac + ja + base + "CONSTANT 1\nCONSTANT 5.0\n",
+            lambda c: getattr(c, name).array,
+            2 if name == "iac_cln" else 1,
+        )
+    if name == "ibound":
+        return (
+            _disu,
+            "1 -1 0 0 0 0 3 1\nCONSTANT 3\n" + base + rec(1) + "CONSTANT 5.0\n",
+            lambda c: c.ibound.array,
+            1,
+        )
+    if name == "icbund":
+
+        def model(ws, free=True):
+            ml = _disu(ws)
+            MfUsgBct(ml, **{**BCT_KW, "icbndflg": 0})
+            return ml
+
+        return (
+            model,
+            "1 -1 0 0 0 0 3 1\nCONSTANT 3\n"
+            + base
+            + "CONSTANT 1\nCONSTANT 5.0\n"
+            + rec(1)
+            + "CONSTANT 0.0\nCONSTANT 0.0\nCONSTANT 5.0\n",
+            lambda c: c.icbund.array,
+            1,
+        )
+    assert name == "ib0"
+    return (
+        _disu,
+        "OPTIONS TRANSIENT\n1 -1 0 0 0 0 3 1\nCONSTANT 3\n"
+        + base
+        + "CONSTANT 1\nCONSTANT 5.0\n"
+        + "         1         0         0\n"
+        + rec(2),
+        lambda c: c.transient_ibound[0]["ib0"],
+        2,
+    )
+
+
+F1_ARRAYS = ["nndcln", "iac_cln", "ja_cln", "ibound", "icbund", "ib0"]
+
+
+@pytest.mark.parametrize("form", ["fixed", "external"])
+@pytest.mark.parametrize("name", F1_ARRAYS)
+def test_cln_int_array_negative_unit_is_constant(function_tmpdir, name, form):
+    """U1DINT sets the array to ICNSTNT and does not read the unit; FloPy
+    does the same with a UserWarning and rewrites it as CONSTANT."""
+    model, text, get, value = _f1_case(name, form)
+    with pytest.warns(UserWarning, match="negative unit"):
+        cln = _load(text, function_tmpdir, model=model)
+    np.testing.assert_array_equal(np.ravel(get(cln)), value)
+    out = _rewrite(cln)
+    if name != "ib0":  # the NIB0 list is always written INTERNAL
+        line = next(ln for ln in out.splitlines() if f"#{name}" in ln)
+        assert line.split()[:2] == ["CONSTANT", str(value)]
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        again = _load(out, function_tmpdir / "again", model=model)
+    assert not [w for w in caught if "negative unit" in str(w.message)]
+    np.testing.assert_array_equal(np.ravel(get(again)), value)
+
+
+class _NoPosition:
+    """A file object without tell and seek."""
+
+    def __init__(self, f):
+        self._f = f
+        self.name = f.name
+
+    def readline(self):
+        return self._f.readline()
+
+    def read(self, *args):
+        return self._f.read(*args)
+
+    def close(self):
+        self._f.close()
+
+
+@pytest.mark.parametrize("negative", [False, True], ids=["plain", "negative_unit"])
+def test_cln_load_object_without_position(function_tmpdir, negative):
+    """The control record is read once and given back to Util2d.load: no
+    tell or seek is needed."""
+    text = Y_HAND_FREE
+    if negative:
+        text = text.replace("CONSTANT 1\n", _f1_record("fixed", 1))
+    path = Path(function_tmpdir) / "h.cln"
+    path.write_text(text)
+    ml = _disu(function_tmpdir / "load")
+    with open(path) as f, warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        cln = MfUsgCln.load(_NoPosition(f), ml)
+    assert cln.clncon == Y_CLNCON
+    np.testing.assert_array_equal(cln.ibound.array.ravel(), [1, 1, 1, 1])
+    np.testing.assert_array_equal(cln.nndcln.array.ravel(), [2, 2, 2])
+
+
+# ------------------------------------------------------ engine (requires_usgt)
+
+
+def _run(ml, cln_text=None, extra_nam="", outputs=("m.clnhd", "m.hds")):
+    skip = ("CLN",) if cln_text is not None else ()
+    ml.write_input(
+        SelPackList=[p.name[0] for p in ml.packagelist if p.name[0] not in skip]
+    )
+    ws = Path(ml.model_ws)
+    if cln_text is not None:
+        (ws / "m.cln").write_text(cln_text)
+    if extra_nam:
+        with open(ws / "m.nam", "a") as f:
+            f.write(extra_nam)
+    success, buff = ml.run_model(silent=True, report=True)
+    assert success and any("normal termination" in str(b).lower() for b in buff)
+    return [(ws / name).read_bytes() for name in outputs]
+
+
+def _cln_heads(data):
+    """Values of the last CLN head record (header: NCLNNDS, 1, 1)."""
+    n = int(np.frombuffer(data[32:36], "<i4")[0])
+    return np.frombuffer(data[-4 * n :], "<f4")
+
+
+@requires_usgt
+@pytest.mark.parametrize("free", [True, False], ids=["free", "fixed"])
+def test_cln_engine_network(function_tmpdir, free):
+    """Y network: FloPy = hand-written file; other connectivity changes the
+    heads; the same network given as NCLN = 0 with IA/JA gives the same
+    heads."""
+    ml = _disu(function_tmpdir / "flopy", free=free, exe=USGT_EXE)
+    _network(ml)
+    flopy_out = _run(ml)
+    ml = _disu(function_tmpdir / "hand", free=free, exe=USGT_EXE)
+    _network(ml)
+    hand = _run(ml, cln_text=Y_HAND_FREE if free else Y_HAND_FIXED)
+    assert flopy_out == hand
+    ml = _disu(function_tmpdir / "chain", free=free, exe=USGT_EXE)
+    _network(ml, clncon=[[1, 2], [2, 3], [3, 4]])
+    other = _run(ml)
+    assert not np.allclose(_cln_heads(other[0]), _cln_heads(flopy_out[0]))
+    ml = _disu(function_tmpdir / "ncln0", free=free, exe=USGT_EXE)
+    _ncln0(ml)
+    same = _run(ml)
+    np.testing.assert_allclose(
+        _cln_heads(same[0]), _cln_heads(flopy_out[0]), rtol=0, atol=1e-5
+    )
+
+
+@requires_usgt
+@pytest.mark.parametrize("free", [True, False], ids=["free", "fixed"])
+def test_cln_engine_ncln0(function_tmpdir, free):
+    """NCLN = 0 on a DIS row (structured CLN-GW records): the hand-written
+    file (negative diagonal JA) = FloPy; a removed connection changes the
+    heads; the same line as NCLN = 1, ICLNNDS < 0 gives the same heads."""
+    iac, ja = [2, 3, 2], [1, 2, 2, 1, 3, 3, 2]
+
+    def model(ws):
+        return _dis(ws, free=free, exe=USGT_EXE)
+
+    ml = model(function_tmpdir / "flopy")
+    _ncln0(ml, iac, ja, NODE3, GWC3_DIS)
+    flopy_out = _run(ml)
+    if free:
+        hand_text = (
+            "0 3 0 72 0 0 3 1\n7\nINTERNAL 1 (FREE) -1\n2 3 2\n"
+            "INTERNAL 1 (FREE) -1\n-1 2 -2 1 3 -3 2\n"
+            + _free(*NODE3)
+            + _free(*GWC3_DIS)
+            + "1 0.5 1000.0\nCONSTANT 1\nCONSTANT 5.0\n"
+        )
+    else:
+        gwc = "".join(_i10(*r[:5])[:-1] + _f10(*r[5:8]) + _i10(r[8]) for r in GWC3_DIS)
+        hand_text = (
+            _i10(0, 3, 0, 72, 0, 0, 3, 1)
+            + _i10(7)
+            + "INTERNAL 1 (3I10) -1\n"
+            + _i10(*iac)
+            + "INTERNAL 1 (7I10) -1\n"
+            + _i10(-1, 2, -2, 1, 3, -3, 2)
+            + "".join(_fixed_node(r) for r in NODE3)
+            + gwc
+            + _i10(1)[:-1]
+            + _f10(0.5, 1000.0)
+            + "\nCONSTANT 1\nCONSTANT 5.0\n"
+        )
+    ml = model(function_tmpdir / "hand")
+    _ncln0(ml, iac, ja, NODE3, GWC3_DIS)
+    assert _run(ml, cln_text=hand_text) == flopy_out
+    ml = model(function_tmpdir / "cut")
+    _ncln0(ml, [2, 2, 1], [1, 2, 2, 1, 3], NODE3, GWC3_DIS)
+    other = _run(ml)
+    assert not np.allclose(_cln_heads(other[0]), _cln_heads(flopy_out[0]))
+    ml = model(function_tmpdir / "linear")
+    MfUsgCln(
+        ml,
+        ncln=1,
+        iclnnds=-1,
+        nndcln=3,
+        node_prop=NODE3,
+        nclngwc=3,
+        cln_gwc=GWC3_DIS,
+        cln_circ=CIRC,
+        strt=5.0,
+        unitnumber=list(UNITS),
+    )
+    np.testing.assert_allclose(
+        _cln_heads(_run(ml)[0]), _cln_heads(flopy_out[0]), rtol=0, atol=1e-5
+    )
+
+
+def _rect(ml, width=2.0):
+    return MfUsgCln(
+        ml,
+        ncln=1,
+        iclnnds=-1,
+        nndcln=3,
+        node_prop=RECT_NODES,
+        nclngwc=3,
+        cln_gwc=GWC3,
+        cln_circ=CIRC,
+        nrectyp=1,
+        cln_rect=[[1, width, 1.0, 1000.0]],
+        strt=5.0,
+        unitnumber=list(UNITS),
+    )
+
+
+@requires_usgt
+def test_cln_engine_rect(function_tmpdir):
+    ml = _disu(function_tmpdir / "flopy", exe=USGT_EXE)
+    _rect(ml)
+    flopy_out = _run(ml)
+    ml = _disu(function_tmpdir / "hand", exe=USGT_EXE)
+    _rect(ml)
+    assert _run(ml, cln_text=RECT_HAND) == flopy_out
+    ml = _disu(function_tmpdir / "wide", exe=USGT_EXE)
+    _rect(ml, width=4.0)
+    assert not np.allclose(_cln_heads(_run(ml)[0]), _cln_heads(flopy_out[0]))
+
+
+def _bhe(ml, bhe=True):
+    return MfUsgCln(
+        ml,
+        ncln=1,
+        iclnnds=-1,
+        nndcln=3,
+        node_prop=NODE3,
+        nclngwc=3,
+        cln_gwc=GWC3,
+        cln_circ=[BHE_ROW] if bhe else CIRC,
+        bhe=bhe,
+        strt=5.0,
+        dll=0.0,
+        dlm=0.0,
+        conc=[5.0, 60.0],
+        unitnumber=list(UNITS_HEAT),
+    )
+
+
+@requires_usgt
+def test_cln_engine_bhe(function_tmpdir):
+    """BHEDETAIL with heat (MCOMP=1 and IHEAT=1, IDISP=1): FloPy = hand;
+    without BHEDETAIL the matrix temperatures change."""
+    outs = ("m.clncn", "m.con", "m.clnhd")
+    ml = _disu(function_tmpdir / "flopy", exe=USGT_EXE, heat=True)
+    _bhe(ml)
+    flopy_out = _run(ml, outputs=outs)
+    ml = _disu(function_tmpdir / "hand", exe=USGT_EXE, heat=True)
+    _bhe(ml)
+    assert _run(ml, cln_text=_bhe_text(True), outputs=outs) == flopy_out
+    ml = _disu(function_tmpdir / "nobhe", exe=USGT_EXE, heat=True)
+    _bhe(ml, bhe=False)
+    assert _run(ml, outputs=outs)[1] != flopy_out[1]
+
+
+@requires_usgt
+@pytest.mark.parametrize("option", [True, False], ids=["printiaja", "none"])
+def test_cln_engine_printiaja(function_tmpdir, option):
+    """PRINTIAJA prints IA_CLN and NJA_CLN of the network to the listing."""
+    ml = _disu(function_tmpdir, exe=USGT_EXE)
+    _network(ml, printiaja=option)
+    _run(ml)
+    lines = (Path(function_tmpdir) / "m.list").read_text().splitlines()
+    heads = [k for k, ln in enumerate(lines) if "IA_CLN IS BELOW" in ln]
+    if not option:
+        assert heads == []
+        return
+    assert len(heads) == 1
+    assert [int(v) for v in lines[heads[0] + 1].split()] == [1, 3, 7, 9, 11]
+    assert lines[heads[0] + 2].split()[-1] == "10"  # NJA_CLN
+
+
+@requires_usgt
+@pytest.mark.parametrize("form", ["fixed", "external"])
+def test_cln_engine_int_negative_unit(function_tmpdir, form):
+    """CLN IBOUND read with a negative unit (a binary file of zeros is in
+    the name file): the engine uses the constant; the file FloPy loads and
+    rewrites gives the same heads; constant 0 changes them."""
+    ws = Path(function_tmpdir) / "hand"
+    text = Y_HAND_FREE.replace("CONSTANT 1\n", _f1_record(form, 1))
+    nam = "DATA(BINARY)  55  m.ib.bin\n"
+
+    def hand_run(ws, text):
+        ml = _disu(ws, exe=USGT_EXE)
+        _network(ml)
+        ws.mkdir(parents=True, exist_ok=True)
+        (ws / "m.ib.bin").write_bytes(np.zeros(4, np.int32).tobytes())
+        return _run(ml, cln_text=text, extra_nam=nam)
+
+    hand = hand_run(ws, text)
+    with pytest.warns(UserWarning, match="negative unit"):
+        m2 = MfUsg.load("m.nam", model_ws=str(ws), check=False)
+    m2.change_model_ws(str(function_tmpdir / "load"))
+    rewritten = _rewrite(m2.get_package("CLN"))
+    ml = _disu(function_tmpdir / "flopy", exe=USGT_EXE)
+    _network(ml)
+    assert _run(ml, cln_text=rewritten) == hand
+    zero = hand_run(
+        Path(function_tmpdir) / "zero",
+        text.replace(_f1_record(form, 1), _f1_record(form, 0)),
+    )
+    assert zero[0] != hand[0]
