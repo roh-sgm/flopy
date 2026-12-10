@@ -521,9 +521,15 @@ class Modflow(BaseModel):
 
         """
         fn_path = os.path.join(self.model_ws, self.namefile)
-        f_nam = open(fn_path, "w")
+        # the grid is checked against the DISU package here, so get it
+        # before the name file is opened
+        modelgrid = str(self.modelgrid)
+        with open(fn_path, "w") as f_nam:
+            self._write_name_file_lines(f_nam, modelgrid)
+
+    def _write_name_file_lines(self, f_nam, modelgrid):
         f_nam.write(f"{self.heading}\n")
-        f_nam.write(f"#{self.modelgrid!s}")
+        f_nam.write(f"#{modelgrid}")
         f_nam.write(f"; start_datetime:{self.start_datetime}\n")
         if self.version == "mf2k":
             if self.glo.unit_number[0] > 0:
@@ -572,10 +578,6 @@ class Modflow(BaseModel):
                 f_nam.write(f"DATA(BINARY)   {u:5d}  {fname}\n")
             else:
                 f_nam.write(f"DATA           {u:5d}  {fname}\n")
-
-        # close the name file
-        f_nam.close()
-        return
 
     def set_model_units(self, iunit0=None):
         """
