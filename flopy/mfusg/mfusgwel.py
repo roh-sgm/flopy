@@ -5,6 +5,8 @@ Contains the MfUsgWel class. Note that the user can access
 the MfUsgWel class as `flopy.mfusg.MfUsgWel`.
 """
 
+import warnings
+
 from ..modflow.mfwel import ModflowWel
 from ..utils import MfList
 from .mfusg import MfUsg
@@ -102,6 +104,14 @@ class MfUsgWel(ModflowWel):
                 [iclnnode, flux]
                 ]
             }
+
+        A stress period without a list reuses the CLN wells of the previous
+        period (ITMPCLN = -1); before the first list there are no CLN wells.
+        USG-Transport keeps the reused CLN wells after the groundwater wells
+        of the previous period, so it does not reuse them when the number of
+        groundwater wells changes in that period: FloPy then writes the
+        previous CLN list again, and an ITMPCLN of -1 given in
+        cln_stress_period_data is written the same way with a UserWarning.
     dtype : custom datatype of stress_period_data.
         If None the default well datatype will be applied (default is None).
     cln_dtype : custom datatype of cln_stress_period_data.
@@ -350,23 +360,45 @@ class MfUsgWel(ModflowWel):
     def _write_stress_periods(self, f):
         """Write ITMP NP ITMPCLN and the lists of every stress period.
 
-        A period without groundwater data writes ITMP = 0 before the first
-        period with data and -1 after it; a model with only CLN wells
-        writes ITMP = 0 in every period. A 0 or -1 given for a period (by
-        the user or read from a file) is written as is.
+        A period without data writes 0 before the first period with data
+        and -1 after it; a model with only CLN wells writes ITMP = 0 in
+        every period. A 0 or -1 given for a period (by the user or read
+        from a file) is written as is. USG-Transport (GWF2WEL7U1RP) stores
+        the CLN wells after the NNPWEL groundwater wells, so a reused CLN
+        list (ITMPCLN < 0) is written again when the period changes NNPWEL.
         """
         gwf, cln = self.stress_period_data, self.cln_stress_period_data
         gwf_kpers = sorted(gwf.data.keys())
         cln_kpers = sorted(cln.data.keys())
         nper = self.parent.get_nrow_ncol_nlay_nper()[3]
         nper = max([nper] + [kper + 1 for kper in gwf_kpers + cln_kpers])
+        nnpwel = 0  # groundwater wells kept by the engine (NNPWEL)
+        cln_last, cln_count = None, 0  # CLN list in effect and its length
         for kper in range(nper):
             itmp = self._get_itmp(gwf, kper, gwf_kpers)
-            itmpcln = cln.get_itmp(kper) or 0
+            changed = 0 <= itmp != nnpwel
+            if itmp >= 0:
+                nnpwel = itmp
+            itmpcln = self._get_itmp(cln, kper, cln_kpers)
+            repeat = itmpcln < 0 and changed and cln_count > 0
+            if repeat:
+                if kper in cln.data:
+                    warnings.warn(
+                        f"MfUsgWel: ITMPCLN < 0 in stress period {kper + 1}, "
+                        "where the number of groundwater wells changes; "
+                        f"the CLN wells of stress period {cln_last + 1} are "
+                        "written again (USG-Transport would not reuse them)",
+                        UserWarning,
+                    )
+                itmpcln = cln_count
+            elif itmpcln >= 0:
+                cln_last, cln_count = kper, itmpcln
             f.write(f" {itmp:9d} {0:9d} {itmpcln:9d} # stress period {kper + 1}\n")
             if kper in gwf.data:
                 gwf.write_transient(f, single_per=kper, write_header=False)
-            if kper in cln.data:
+            if repeat:
+                cln.write_transient(f, single_per=cln_last, write_header=False)
+            elif kper in cln.data:
                 cln.write_transient(f, single_per=kper, write_header=False)
 
     @staticmethod
