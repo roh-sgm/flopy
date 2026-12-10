@@ -537,8 +537,10 @@ class MfUsgGsf(Package):
         the elevations of each node are kept even when they change from cell
         to cell and from layer to layer, and
         ``from_gridspec(..., split_vertices=True)`` reads back TOP and BOT.
-        The node z is the middle of TOP and BOT and the node layer comes from
-        NODELAY.
+        TOP and BOT are taken from the DISU package, which stores them as
+        float32, so they can differ from the values given to it by the
+        float32 rounding. The node z is the middle of TOP and BOT and the
+        node layer comes from NODELAY.
 
         Parameters
         ----------
@@ -552,7 +554,9 @@ class MfUsgGsf(Package):
             0-based vertex numbers of each polygon, one list per node, or one
             list per cell of a layer when every layer has the same number of
             cells (``NODELAY``), in which case they apply to every layer. A
-            closing vertex equal to the first one is dropped.
+            closing vertex equal to the first one is dropped. Any other
+            repeated vertex (for example ``[0, 1, 1, 5]``) is not checked
+            and is written as given.
         xcyc : array-like, shape (len(iverts), 2)
             x, y of the node centers (for a voronoi grid, its generator
             points, which are not the centroids of the cells).
