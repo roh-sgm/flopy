@@ -32,6 +32,9 @@ from .cln_dtypes import MfUsgClnDtypes
 from .mfusg import MfUsg, fmt_string
 from .mfusgdpf import MfUsgDpf
 
+# blanks written before a well name, after the six coordinates of a CLN node
+WELL_NAME_SEP = "    "
+
 
 class MfUsgCln(Package):
     """Connected Linear Network (CLN) Package class for MODFLOW-USG.
@@ -170,6 +173,16 @@ class MfUsgCln(Package):
         Filenames to use for the package and the output files. If filenames
         is None, the package name will be created using the model name and
         package extensions.
+    well_names : list of str, optional (keyword argument)
+        The well name of each CLN node, in the order of the node_prop rows
+        (None or "" for a node without a name; several nodes may have the
+        same name). Blanks at the ends are not kept. Written after the six
+        coordinates of the node record, four blanks before the name, as
+        Groundwater Vistas writes it; USG-T does not read past ICCWADI
+        (cln2basu1.f :336-375), in free and fixed format. ValueError for a
+        length other than the number of CLN nodes, an entry that is not a
+        str or None, or a line break in a name. After construction or load,
+        a list with a str or None for each node.
 
     Notes
     -----
@@ -264,6 +277,35 @@ class MfUsgCln(Package):
     probes (utl7u1.f :692, :757, :830, :894). With BAS DPIN or DPIO, strt and
     conc are float64. Arrays read from a binary file are written as text.
 
+    Numbering. ``node_prop`` (IFNO), ``cln_gwc`` (CLN node and groundwater
+    cell, or layer, row and column), ``clncon`` and ``transient_ibound``
+    are 1-based, as in the file. The CLN node of ``cln_stress_period_data``
+    of MfUsgWel is 0-based: FloPy adds 1 when it writes it. The well table
+    gives both numberings in columns named ``*_0based`` and ``*_1based``.
+
+    Well names. ``load`` reads after the fields USG-T reads (8 words, or 9
+    with RECTANGULAR or GENERAL_SEC, in free format; columns 1-80 or 1-90
+    in fixed format) up to six numbers as the coordinates X1 to Z2 (0 when
+    missing) and the rest of the line as the name, inner blanks included.
+    Any text there is a name, also descriptive text such as column
+    headers. Limit: with fewer than six coordinates, a name that starts
+    with a number gives that number as a coordinate (FloPy always writes
+    the six). In free format a word that is not a number in a field USG-T
+    reads raises ValueError (USG-T stops, utl7u1.f :100-149); earlier
+    versions of FloPy dropped it.
+
+    ``get_well_table`` returns a DataFrame with one row for each CLN node
+    and connected groundwater cell (``cln_gwc``), in the order of
+    ``node_prop`` and then of ``cln_gwc``; a node without a connection has
+    one row with empty cell columns. A node in several segments of a CLN
+    network has one row for each segment and cell (the product). Columns:
+    ``well_name``, ``cln_node_0based``, ``cln_node_1based``,
+    ``segment_0based``, ``segment_1based`` (empty with NCLN = 0),
+    ``gw_node_0based``, ``gw_node_1based`` and, for DIS, ``layer_*``,
+    ``row_*`` and ``column_*`` in both numberings; the DIS cell number is
+    the one USG-T computes (cln2basu1.f :589). ``write_well_table`` writes
+    it as CSV.
+
     A comma or a tab inside a fixed format field raises ValueError. For a
     comma this is a limit of FloPy, which does not implement the Fortran rule
     that a comma ends a fixed format field. USG-T ends a fixed format field
@@ -284,7 +326,19 @@ class MfUsgCln(Package):
     ... ]
     >>> cln_circ = [[1, 0.5, 3.23e10]]
     >>> cln = flopy.mfusg.MfUsgCln(ml, ncln=1, iclnnds=-1, nndcln=2,
-    ...     nclngwc=2, node_prop=node_prop, cln_gwc=cln_gwc, cln_circ=cln_circ)
+    ...     nclngwc=2, node_prop=node_prop, cln_gwc=cln_gwc, cln_circ=cln_circ,
+    ...     well_names=["PW-1", "PW-1"])
+    >>> table = cln.get_well_table()
+    >>> table[["well_name", "cln_node_0based", "cln_node_1based"]].values.tolist()
+    [['PW-1', 0, 1], ['PW-1', 1, 2]]
+
+    The CLN wells of MfUsgWel (0-based CLN node) by well name:
+
+    >>> import pandas as pd
+    >>> wel = flopy.mfusg.MfUsgWel(ml, cln_stress_period_data={0: [[1, -50.0]]})
+    >>> q = wel.cln_stress_period_data.data[0]
+    >>> rates = pd.DataFrame({"cln_node_0based": q["node"], "flux": q["flux"]})
+    >>> table.merge(rates, on="cln_node_0based")[["well_name", "flux"]]
     """
 
     def __init__(
@@ -402,6 +456,8 @@ class MfUsgCln(Package):
         self.nja_cln = nja_cln
         self.ja_cln = ja_cln
         self._define_cln_networks(model)
+
+        self.well_names = self._well_names(kwargs.pop("well_names", None), self.nclnnds)
 
         # Define CLN node properties
         if node_prop is None:
@@ -763,6 +819,7 @@ class MfUsgCln(Package):
             )
         self._check_transient_ibound()
         self._check_sections(layout)
+        well_names = self._well_names(self.well_names, self.nclnnds)
         if f is None:
             f = self.fn_path
         f_cln = get_open_file_object(f, "w")
@@ -789,9 +846,14 @@ class MfUsgCln(Package):
             f_cln.write(self.ja_cln.get_file_entry())
 
         free = self.parent.free_format_input
-        np.savetxt(
-            f_cln, self.node_prop, fmt=fmt_string(self.node_prop, free), delimiter=""
-        )
+        fmt = fmt_string(self.node_prop, free)
+        if all(name is None for name in well_names):
+            np.savetxt(f_cln, self.node_prop, fmt=fmt, delimiter="")
+        else:
+            # the record np.savetxt writes, then the name (not read by USG-T)
+            for row, name in zip(self.node_prop, well_names):
+                name = "" if name is None else f"{WELL_NAME_SEP}{name}"
+                f_cln.write(f"{fmt % tuple(row)}{name}\n")
 
         np.savetxt(
             f_cln, self.cln_gwc, fmt=fmt_string(self.cln_gwc, free), delimiter=""
@@ -1085,9 +1147,7 @@ class MfUsgCln(Package):
         shape = nrectyp > 0 or ngenshptyp > 0
         if model.verbose:
             print("  Reading node_prop...")
-        node_prop = cls._read_prop(
-            f, nclnnds, None if free else ("IIIIFFFII" if shape else "IIIFFFII")
-        )
+        node_prop, kwargs["well_names"] = cls._read_node_prop(f, nclnnds, shape, free)
 
         if model.verbose:
             print("   Reading cln_gwc...")
@@ -1848,6 +1908,163 @@ class MfUsgCln(Package):
             table = cls._read_prop(f_obj, ngentabrows, None if free else "FFFF")
             cln_gen.append((int(header[0]), float(header[1]), table))
         return cln_gen
+
+    @staticmethod
+    def _well_names(names, nclnnds):
+        """A str or None for each CLN node: blanks at the ends removed, an
+        empty name is None; ValueError for a length other than nclnnds, an
+        entry that is not a str or None and a line break."""
+        if names is None:
+            return [None] * nclnnds
+        if isinstance(names, str) or len(names) != nclnnds:
+            got = "a str" if isinstance(names, str) else f"{len(names)} entries"
+            raise ValueError(
+                f"MfUsgCln: well_names has {got}; give a list with a str or "
+                f"None for each of the {nclnnds} CLN nodes."
+            )
+        out = []
+        for node, name in enumerate(names, start=1):
+            if name is None:
+                out.append(None)
+                continue
+            if not isinstance(name, str):
+                raise ValueError(
+                    f"MfUsgCln: the well name of CLN node {node} is not a str "
+                    f"or None: {name!r}."
+                )
+            if "\n" in name or "\r" in name:
+                raise ValueError(
+                    f"MfUsgCln: the well name of CLN node {node} has a line "
+                    f"break: {name!r}."
+                )
+            out.append(name.strip() or None)
+        return out
+
+    @classmethod
+    def _read_node_prop(cls, f_obj, nrec, shape, free):
+        """Node records and well names: the fields USG-T reads (cln2basu1.f
+        :336-375), up to six numbers (X1 to Z2) and the rest of the line as
+        the name. ValueError, in free format, for a word that is not a
+        number in a field USG-T reads (USG-T stops, utl7u1.f :100-149)."""
+        fields = ["IFNO", "ISHAPE", "IFTYPE", "IFDIR"] if shape else ["IFNO"]
+        if not shape:
+            fields += ["IFTYP", "IFDIR"]
+        fields += ["FLENG", "FELEV", "FANGLE", "IFLIN", "ICCWADI"]
+        rows, names = [], []
+        for irec in range(nrec):
+            line = cls._urdcom(f_obj).rstrip("\r\n")
+            if free:
+                words = [(m.start(), m.group()) for m in re.finditer(r"\S+", line)]
+                rest = words[len(fields) :]
+                prop = []
+                for (_, word), field in zip(words, fields):
+                    if not cls._is_float(word):
+                        raise ValueError(
+                            f"MfUsgCln: CLN node record {irec + 1}: field "
+                            f"{len(prop) + 1} ({field}) {word!r} is not a number "
+                            "(USG-T stops at such a word)."
+                        )
+                    prop.append(float(word))
+            else:
+                layout = ("IIII" if shape else "III") + "FFFII"
+                prop, tail = _fixed_fields(line, layout, "property record")
+                start = 10 * len(layout)
+                rest = [
+                    (start + m.start(), m.group()) for m in re.finditer(r"\S+", tail)
+                ]
+            ncoord = 0
+            while ncoord < min(6, len(rest)) and cls._is_float(rest[ncoord][1]):
+                prop.append(float(rest[ncoord][1]))
+                ncoord += 1
+            name = line[rest[ncoord][0] :].strip() if ncoord < len(rest) else ""
+            # missing fields and coordinates are 0 (_make_recarray)
+            rows.append(prop[: len(fields)] + [0.0] * (len(fields) - len(prop)))
+            rows[-1] += prop[len(fields) :]
+            names.append(name)  # "" is no name (_well_names)
+        return rows, names
+
+    def _node_segments(self):
+        """The 1-based segments of each 1-based CLN node, {} with NCLN = 0
+        (cln2basu1.f :240-265)."""
+        segments = {}
+        if self.ncln == 0:
+            return segments
+        if self.iclnnds > 0:
+            for iseg, nodes in enumerate(self.clncon, start=1):
+                for node in nodes:
+                    segments.setdefault(int(node), []).append(iseg)
+            return segments
+        node = 0
+        for iseg, count in enumerate(np.ravel(self.nndcln.array), start=1):
+            for _ in range(int(count)):
+                node += 1
+                segments[node] = [iseg]
+        return segments
+
+    def get_well_table(self):
+        """The well table: well name, CLN node, segment and connected
+        groundwater cell, 0-based and 1-based (see Notes of MfUsgCln).
+
+        Returns
+        -------
+        pandas.DataFrame
+        """
+        import pandas as pd
+
+        names = self._well_names(self.well_names, self.nclnnds)
+        segments = self._node_segments()
+        gwc = self.cln_gwc
+        structured = "igwlay" in gwc.dtype.names
+        keys = ["cln_node", "segment", "gw_node"]
+        if structured:
+            keys += ["layer", "row", "column"]
+            nrow, ncol = self.parent.nrow, self.parent.ncol
+        records = []
+        for name, ifno in zip(names, self.node_prop["ifno"]):
+            ifno = int(ifno)
+            cells = []
+            for conn in gwc[gwc["ifnod"] == ifno]:
+                if structured:
+                    lay, row, col = (
+                        int(conn[k]) for k in ("igwlay", "igwrow", "igwfcol")
+                    )
+                    node = (lay - 1) * nrow * ncol + (row - 1) * ncol + col
+                    cells.append([node, lay, row, col])
+                else:
+                    cells.append([int(conn["igwnod"])])
+            cells = cells or [[None] * (len(keys) - 2)]
+            for seg in segments.get(ifno) or [None]:
+                for cell in cells:
+                    records.append([name, ifno, seg, *cell])
+        columns = ["well_name"]
+        for key in keys:
+            columns += [f"{key}_0based", f"{key}_1based"]
+        if structured:  # layer, row and column 0-based, then 1-based
+            columns = columns[:7] + [
+                f"{k}_{b}"
+                for b in ("0based", "1based")
+                for k in ("layer", "row", "column")
+            ]
+        data = {"well_name": [r[0] for r in records]}
+        for i, key in enumerate(keys, start=1):
+            one = pd.array([r[i] for r in records], dtype="Int64")
+            data[f"{key}_0based"] = one - 1
+            data[f"{key}_1based"] = one
+        return pd.DataFrame(data, columns=columns)
+
+    def write_well_table(self, f):
+        """Write the well table (get_well_table) as CSV: comma separated,
+        with a header line and without the index. A missing value (no name,
+        segment or cell) is an empty field: read it back with
+        ``pandas.read_csv(f, keep_default_na=False, na_values=[""])`` so that
+        a well named, for instance, "NA" stays a name.
+
+        Parameters
+        ----------
+        f : str, os.PathLike or file handle
+            File to write to; an open handle is not closed.
+        """
+        self.get_well_table().to_csv(f, index=False, lineterminator="\n")
 
     @staticmethod
     def _make_recarray(array, dtype):
