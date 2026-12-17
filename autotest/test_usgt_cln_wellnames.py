@@ -741,7 +741,7 @@ def test_cln_wellnames_free_rest_after_comma(function_tmpdir):
     lines = [
         "1,1,0,10.0,0.5,1.57,0,0,1.5,2.5,pozo,2",
         "2 1 0 10.0 0.5 1.57 0 '0'pozo 'P 1'",
-        "3 1 0 10.0 0.5 1.57 0 0 , sur",
+        "3 1 0 10.0 0.5 1.57 0 0 , sur   ",
         "4 1 0 10.0 0.5 1.57 0 0,\t1,2,3,4,5,6,7,8",
         f"5 1 0 10.0 0.5 1.57 0 0 {long_name}",
     ]
@@ -813,6 +813,7 @@ GUARD_WORDS = {
         ("x1", None),
         ("1.0x", None),
         ("123456789012345678901234567890", 1.2345678901234568e29),
+        ("'1234567890123456789012345678901'", None),
     ],
     "IFTYP": [
         ("1", 1),
@@ -836,6 +837,7 @@ GUARD_WORDS = {
         ("+-1", None),
         ("0" * 29 + "1", 1),
         ("''", 0),
+        (f"'{'0' * 30}1'", None),
     ],
 }
 GUARD_CASES = [
@@ -975,6 +977,11 @@ def test_cln_wellnames_unencodable_name(function_tmpdir):
     with pytest.raises(ValueError, match=r"node 1 .* cannot be written"):
         cln.write_file(f=str(out))
     assert out.read_bytes() == b""
+    # a handle that replaces what it cannot write is used as it is
+    cln.well_names = ["井戸1", None, None, None, None]
+    out = function_tmpdir / "replaced.cln"
+    cln.write_file(f=open(out, "w", encoding="cp1252", errors="replace"))
+    assert b"    ??1\n" in out.read_bytes()
 
 
 def test_cln_wellnames_fixed_glued_coords(function_tmpdir):
@@ -1000,3 +1007,29 @@ def test_cln_wellnames_docstring_example():
     result = doctest.DocTestRunner().run(test)
     assert result.attempted > 0
     assert result.failed == 0
+
+
+@pytest.mark.parametrize("quoted", [False, True], ids=["plain", "quoted"])
+def test_cln_wellnames_fields_col399(function_tmpdir, quoted):
+    """Free format: the fields are read in columns 1-399, as URWORD reads
+    them in the 400 character LINE. FELEV "0.55" with "0.5" in columns
+    397-399 is read as 0.5 and the fields after it are missing (0); with a
+    quote in column 397 and no closing quote it is "0." (0). Then the rest
+    of the line starts at column 400 (gate 4-2 probe, round 3, USG-T 2.8.1
+    and 2.7.0)."""
+    head = "2 1 0 10.0 "
+    word = "'0.55'" if quoted else "0.55"
+    line = head + " " * (396 - len(head)) + word + " 1.57 0 0"
+    assert line[396:399] == word[:3]
+    lines = [_hand_node(row, True, False, None)[:-1] for row in _node_rows(False)]
+    lines[1] = line
+    cln = _load(_node_lines_replaced(lines), function_tmpdir)
+    node = cln.node_prop[1]
+    assert (float(node["felev"]), float(node["fangle"])) == (0.0 if quoted else 0.5, 0)
+    assert int(node["iflin"]) == int(node["iccwadi"]) == 0
+    if quoted:
+        assert cln.well_names[1] == "55' 1.57 0 0"
+        assert _coords(cln)[1] == [0.0] * 6
+    else:
+        assert cln.well_names[1] is None
+        np.testing.assert_allclose(_coords(cln)[1], [5, 1.57, 0, 0, 0, 0], rtol=1e-6)
