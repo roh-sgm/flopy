@@ -759,10 +759,9 @@ def test_cln_wellnames_free_rest_after_comma(function_tmpdir):
     np.testing.assert_allclose(cln.node_prop["felev"], 0.5)
 
 
-# A word in FELEV or IFTYP of node 2 and what USG-T 2.8.1 and 2.7.0 read
-# from it, the same in both and with and without ISHAPE (gate 4-2 probe
-# probe_guard.py, with the echo of the listing file): the value, or None
-# where they stop (ERROR CONVERTING)
+# A word in FELEV, IFTYP, IFLIN or ICCWADI of node 2 and what USG-T 2.8.1
+# and 2.7.0 read from it, the same in both and with and without ISHAPE: the
+# value, or None where they stop (ERROR CONVERTING)
 GUARD_WORDS = {
     "FELEV": [
         ("0.5", 0.5),
@@ -839,6 +838,8 @@ GUARD_WORDS = {
         ("''", 0),
         (f"'{'0' * 30}1'", None),
     ],
+    "IFLIN": [("0", 0), ("1D0", None), ("0D0", None), ("abc", None), ("'0'", 0)],
+    "ICCWADI": [("0", 0), ("1D0", None), ("0D0", None), ("abc", None), ("'0'", 0)],
 }
 GUARD_CASES = [
     pytest.param(field, word, value, id=f"{field.lower()}{k:02d}")
@@ -848,12 +849,13 @@ GUARD_CASES = [
 
 
 def _word_in_node2(shape, field, word):
-    """_hand (free format, no coordinates, no names) with word in FELEV or
-    IFTYP of node 2."""
+    """_hand (free format, no coordinates, no names) with word in FELEV,
+    IFTYP, IFLIN or ICCWADI of node 2."""
     text = _hand(shape, True, coords=False, names=[None] * 5)
     row = _node_rows(shape)[1]
     new = [str(v) for v in row]
-    new[(2 if shape else 1) if field == "IFTYP" else (5 if shape else 4)] = word
+    index = {"IFTYP": 1, "FELEV": 4, "IFLIN": 6, "ICCWADI": 7}[field]
+    new[index + (1 if shape else 0)] = word
     old = _hand_node(row, True, False, None)
     assert old in text
     return text.replace(old, " ".join(new) + "\n")
@@ -863,8 +865,8 @@ def _word_in_node2(shape, field, word):
 @pytest.mark.parametrize("shape", [False, True], ids=["noshape", "ishape"])
 def test_cln_wellnames_guard_words(function_tmpdir, shape, field, word, value):
     """A word in a field USG-T reads is read with the value USG-T 2.8.1 and
-    2.7.0 read in the probe (with the sign of a zero), and raises
-    ValueError where they stop."""
+    2.7.0 read from it (with the sign of a zero), and raises ValueError
+    where they stop."""
     text = _word_in_node2(shape, field, word)
     if value is None:
         with pytest.raises(ValueError, match=r"USG-T 2\.8\.1 and 2\.7\.0 stop at it"):
@@ -904,8 +906,8 @@ def test_cln_wellnames_guard_words(function_tmpdir, shape, field, word, value):
 def test_cln_wellnames_words_read_as_before(function_tmpdir, field, word, value):
     """Behaviour kept from earlier versions of FloPy: an unquoted word that
     Python's float() reads is read so, although USG-T 2.8.1 and 2.7.0 stop
-    at it (ERROR CONVERTING; NaN and Inf are read and the run stops later,
-    gate 4-2 probe)."""
+    at it (ERROR CONVERTING; NaN and Inf are read and the run stops
+    later)."""
     cln = _load(_word_in_node2(False, field, word), function_tmpdir)
     np.testing.assert_equal(float(cln.node_prop[field.lower()][1]), np.float32(value))
 
@@ -1015,8 +1017,7 @@ def test_cln_wellnames_fields_col399(function_tmpdir, quoted):
     them in the 400 character LINE. FELEV "0.55" with "0.5" in columns
     397-399 is read as 0.5 and the fields after it are missing (0); with a
     quote in column 397 and no closing quote it is "0." (0). Then the rest
-    of the line starts at column 400 (gate 4-2 probe, round 3, USG-T 2.8.1
-    and 2.7.0)."""
+    of the line starts at column 400. USG-T 2.8.1 and 2.7.0 read FELEV so."""
     head = "2 1 0 10.0 "
     word = "'0.55'" if quoted else "0.55"
     line = head + " " * (396 - len(head)) + word + " 1.57 0 0"
@@ -1033,3 +1034,69 @@ def test_cln_wellnames_fields_col399(function_tmpdir, quoted):
     else:
         assert cln.well_names[1] is None
         np.testing.assert_allclose(_coords(cln)[1], [5, 1.57, 0, 0, 0, 0], rtol=1e-6)
+
+
+# T13 --------------------------------------------------------------------
+@pytest.mark.parametrize("name", [",Pozo", "  ,Pozo", ",", "\t,Pozo"])
+def test_cln_wellnames_name_starting_with_comma(function_tmpdir, name):
+    """A name that starts with a comma (after its blanks) raises
+    ValueError: load reads a comma there as a separator (URWORD) and would
+    drop it."""
+    names = [name, None, None, None, None]
+    with pytest.raises(ValueError, match="node 1 starts with a comma"):
+        _cln(_model(function_tmpdir), well_names=names)
+
+
+@pytest.mark.parametrize("free", [True, False], ids=["free", "fixed"])
+def test_cln_wellnames_name_inner_comma_and_tab(function_tmpdir, free):
+    """A tab before a name is removed with the blanks; a comma inside a name
+    is kept: both are written and loaded again as given."""
+    names = ["\tPozo", "a,b", "1,5 sur", "'Q 1'", None]
+    cln = _cln(_model(function_tmpdir / "a", free=free), well_names=names)
+    assert cln.well_names == ["Pozo", "a,b", "1,5 sur", "'Q 1'", None]
+    out = function_tmpdir / "out.cln"
+    cln.write_file(f=str(out))
+    again = MfUsgCln.load(str(out), _model(function_tmpdir / "b", free=free))
+    assert again.well_names == cln.well_names
+
+
+def test_cln_wellnames_unencodable_name_file_closed(function_tmpdir, monkeypatch):
+    """With a file name, write_file closes the file it opened when a name
+    cannot be written in its encoding; the message suggests another
+    encoding only when the encoding is not utf-8."""
+    from flopy.utils import utils_def
+
+    opened = []
+
+    def recording_open(*args, **kwargs):
+        f_obj = open(*args, **kwargs)
+        opened.append(f_obj)
+        return f_obj
+
+    monkeypatch.setattr(utils_def, "open", recording_open, raising=False)
+    cln = _cln(_model(function_tmpdir), well_names=["P\ud800", None, None, None, None])
+    out = function_tmpdir / "empty.cln"
+    with pytest.raises(ValueError, match=r"\(utf-8\); change the name\.$") as err:
+        cln.write_file(f=str(out))
+    assert "for example utf-8" not in str(err.value)
+    assert len(opened) == 1 and opened[0].closed
+    assert out.read_bytes() == b""
+
+
+def test_cln_wellnames_fixed_coord_at_rest_start(function_tmpdir):
+    """Fixed format: a coordinate that starts in the first column after the
+    fields (column 71, or 81 with ISHAPE) is read whole."""
+    for shape in (False, True):
+        row = _node_rows(shape)[0]
+        nint = len(row) - 5
+        record = _i10(*row[:nint]) + _f10(*row[nint : nint + 3]) + _i10(0, 0)
+        line = record + "100.5 200.25 10 1 2 3 pozo"
+        assert line[len(record)] == "1"
+        lines = [_hand_node(r, False, False, None) for r in _node_rows(shape)]
+        text = _hand(shape, False, coords=False, names=[None] * 5)
+        text = text.replace(lines[0], line + "\n")
+        cln = _load(text, function_tmpdir / str(shape), free=False)
+        assert cln.well_names[0] == "pozo"
+        np.testing.assert_allclose(
+            _coords(cln)[0], [100.5, 200.25, 10, 1, 2, 3], rtol=1e-6
+        )

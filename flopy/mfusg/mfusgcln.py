@@ -19,6 +19,7 @@ volume finite-difference formulation: U.S. Geological Survey Techniques and
 Methods, book 6, chap. A45, 66 p.
 """
 
+import codecs
 import re
 import warnings
 from collections.abc import Iterable, Mapping, Set
@@ -184,7 +185,8 @@ class MfUsgCln(Package):
         an array or another iterable (taken as a list). ValueError for a
         str, a mapping (dict), a set, an object that is not iterable, a
         length other than the number of CLN nodes, an entry that is not a
-        str or None, or a line break in a name; ``write_file`` raises
+        str or None, a line break in a name, or a name that starts with a
+        comma (load would read it as a separator); ``write_file`` raises
         ValueError, before it writes the first line, for a name the encoding
         of the file cannot write. After construction or load, a list with a
         str or None for each node.
@@ -295,14 +297,15 @@ class MfUsgCln(Package):
     the fields are read as URWORD reads them (utl7u1.f :1-149): in columns
     1-399, words separated by blanks, commas or tabs, a word in single
     quotes, a real with an exponent E, D or Q or with only a sign, as USG-T
-    2.8.1 and 2.7.0 read them in the probes; the rest of the line starts
-    after the last field (after its closing quote), and is not cut at
-    column 400. In the rest, in both formats, the words are separated by
-    blanks, commas or tabs; a word written as a number (digits, a sign, a
-    point, an exponent E or D) is a coordinate, and the name starts at the
-    first other word (also NaN, Inf, 1_2 or a quoted word) and keeps its
-    inner commas and quotes. Any text there is a name, also descriptive
-    text such as column headers. ValueError, in free format, for a word in
+    2.8.1 and 2.7.0 read them; the rest of the line starts after the last
+    field (after its closing quote), and is not cut at column 400. In the
+    rest, in both formats, the words are separated by blanks, commas or
+    tabs; a word written as a number (digits, a sign, a point, an exponent
+    E or D) is a coordinate, and the name starts at the first other word
+    (also NaN, Inf, 1_2 or a quoted word) and keeps its inner commas and
+    quotes; so a name cannot start with a comma (ValueError in the
+    constructor). Any text there is a name, also descriptive text such as
+    column headers. ValueError, in free format, for a word in
     a field that USG-T 2.8.1 and 2.7.0 stop at (for example abc, 1..0, a
     tab inside quotes, an unclosed quote, a decimal number in an integer
     field written with D, or a quoted word of more than 30 characters);
@@ -1938,7 +1941,8 @@ class MfUsgCln(Package):
     def _well_names(names, nclnnds):
         """A str or None for each CLN node: blanks at the ends removed, an
         empty name is None; ValueError for a length other than nclnnds, an
-        entry that is not a str or None and a line break; also for a str, a
+        entry that is not a str or None, a line break and a name that
+        starts with a comma (after its blanks); also for a str, a
         mapping, a set and an object that is not iterable (a generator or
         another iterable is taken as a list)."""
         if names is None:
@@ -1971,6 +1975,12 @@ class MfUsgCln(Package):
                     f"MfUsgCln: the well name of CLN node {node} has a line "
                     f"break: {name!r}."
                 )
+            if name.strip().startswith(","):
+                raise ValueError(
+                    f"MfUsgCln: the well name of CLN node {node} starts with a "
+                    f"comma: {name!r}; load reads a comma there as a separator "
+                    "(URWORD) and would drop it."
+                )
             out.append(name.strip() or None)
         return out
 
@@ -1990,11 +2000,15 @@ class MfUsgCln(Package):
             except UnicodeEncodeError:
                 if opened:
                     f_cln.close()
+                hint = "change the name"
+                if codecs.lookup(encoding).name != "utf-8":
+                    hint = (
+                        "open the file with another encoding (for example "
+                        "utf-8) or change the name"
+                    )
                 raise ValueError(
                     f"MfUsgCln: the well name of CLN node {node} {name!r} cannot "
-                    f"be written in the encoding of the file ({encoding}); open "
-                    "the file with another encoding (for example utf-8) or "
-                    "change the name."
+                    f"be written in the encoding of the file ({encoding}); {hint}."
                 ) from None
 
     @classmethod
@@ -2229,10 +2243,10 @@ def _fixed_fields(line, layout, name):
 
 # URWORD ends a word at a blank, a comma or a tab (utl7u1.f :52-54, :72-73)
 _URWORD_SEP = " ,\t"
-# a word read by URWORD with F30.0 and I30 (utl7u1.f :100-107), as gfortran
-# reads it in the gate 4-2 probes of USG-T 2.8.1 and 2.7.0: a sign, digits
-# with one point, and an exponent with E, D or Q and a sign, or only a sign;
-# a missing part is 0, so "+", ".", "E", "1E-" and "--1" are read
+# a word read by URWORD with F30.0 and I30 (utl7u1.f :100-107), as USG-T
+# 2.8.1 and 2.7.0 (built with gfortran) read it: a sign, digits with one
+# point, and an exponent with E, D or Q and a sign, or only a sign; a
+# missing part is 0, so "+", ".", "E", "1E-" and "--1" are read
 _F30_WORD = re.compile(
     r"(?P<sign>[+-]?)(?P<ip>[0-9]*)(?:\.(?P<fp>[0-9]*))?"
     r"(?:(?:[EeDdQq](?P<es1>[+-]?)|(?P<es2>[+-]))(?P<ex>[0-9]*))?"
@@ -2277,7 +2291,7 @@ def _urword_fields(line, n):
 
 def _urword_value(word, quoted, kind):
     """The value USG-T reads from a URWORD word with I30 (kind "I") or F30.0
-    (kind "F"), as in the gate 4-2 probes of 2.8.1 and 2.7.0: a word of
+    (kind "F"), as USG-T 2.8.1 and 2.7.0 read it: a word of
     more than 30 characters stops USG-T; inside a quoted word blanks are
     ignored and a comma ends the number; an empty number is 0. None for a
     word USG-T stops at. An unquoted word that Python's float() reads (NaN,
@@ -2292,7 +2306,7 @@ def _urword_value(word, quoted, kind):
             if _I30_WORD.fullmatch(number):
                 return int(number)
         elif number in ("+", "-"):
-            return 0.0  # a sign alone is +0 in the probes ("--1" is -0)
+            return 0.0  # USG-T reads a sign alone as +0 ("--1" as -0)
         else:
             m = _F30_WORD.fullmatch(number)
             if m is not None:
