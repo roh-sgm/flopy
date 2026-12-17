@@ -12,6 +12,7 @@ one-layer DISU line and check that the names do not change the heads, and
 that the heads depend on the data.
 """
 
+import doctest
 import hashlib
 import io
 from pathlib import Path
@@ -34,13 +35,18 @@ from flopy.modflow import ModflowChd, ModflowDis
 
 NGW = 7  # groundwater nodes of the DISU line
 UNITS = [71, 0, 72, 0, 0, 0, 0, 0]  # CLN heads saved on unit 72
-NAMES = ["Well1", "test 2", "test 2", "12", "2  norte"]
-HASH_NAMES = ["Well1", "#2 pozo", "#2 pozo", "a#b", "2  norte #"]
+NAMES = ["Noria3", "Cerro 7", "Cerro 7", "12", "2  norte"]
+HASH_NAMES = ["Noria3", "#2 pozo", "#2 pozo", "a#b", "2  norte #"]
 COORDS = (100.5, 200.25, 10.0, 100.5, 200.25, 0.0)
 GWC5 = [[c, c + 1, 0, 0.0, 10.0, 1.0, 0] for c in range(1, 6)]
 GEN_TABLE = [[0.0, 0.0, 0.0, 0.0], [0.2, 0.08, 0.6, 0.4], [0.4, 0.16, 1.2, 0.4]]
 FORMS = [(s, f) for s in (False, True) for f in (True, False)]
 FORM_IDS = ["noshape-free", "noshape-fixed", "ishape-free", "ishape-fixed"]
+# shape "rect": node records with ISHAPE through RECTANGULAR (free format
+# only: FloPy does not write RECTANGULAR in fixed format)
+ENGINE_FORMS = [*FORMS, ("rect", True)]
+ENGINE_FORM_IDS = [*FORM_IDS, "ishape-rect-free"]
+RECT = [[1, 0.5, 0.5, 1000.0]]
 
 
 def _model(ws, free=True, exe=None):
@@ -86,7 +92,9 @@ def _node_rows(shape):
 def _cln(ml, shape=False, gwc=GWC5, **kw):
     """Five CLN nodes in one segment, node n connected to cell n + 1."""
     shape_kw = {}
-    if shape:  # GENERAL_SEC gives the node records with ISHAPE
+    if shape == "rect":
+        shape_kw = {"nrectyp": 1, "cln_rect": RECT}
+    elif shape:  # GENERAL_SEC gives the node records with ISHAPE
         shape_kw = {"ngenshptyp": 1, "ngentabrows": 3}
         shape_kw["cln_gen"] = [(1, 500.0, GEN_TABLE)]
     return MfUsgCln(
@@ -135,7 +143,11 @@ def _hand(shape, free, coords=True, names=NAMES, gwc=GWC5):
     item1 = [1, -1, 0, 72, 0, 0, len(gwc), 1]
     text = "# CLN written by hand\n"
     text += " ".join(map(str, item1)) if free else _i10(*item1)
-    text += (" GENERAL_SEC 1 3" if shape else "") + "\nCONSTANT 5\n"
+    if shape == "rect":
+        text += " RECTANGULAR 1"
+    elif shape:
+        text += " GENERAL_SEC 1 3"
+    text += "\nCONSTANT 5\n"
     for row, name in zip(_node_rows(shape), names):
         text += _hand_node(row, free, coords, name)
     for c, g, con, sk, fl, an, wadi in gwc:
@@ -144,7 +156,9 @@ def _hand(shape, free, coords=True, names=NAMES, gwc=GWC5):
         else:
             text += _i10(c, g, con) + _f10(sk, fl, an) + _i10(wadi) + "\n"
     text += ("1 0.5 1000.0" if free else _i10(1) + _f10(0.5, 1000.0)) + "\n"
-    if shape:
+    if shape == "rect":
+        text += " ".join(map(str, RECT[0])) + "\n"
+    elif shape:
         text += ("1 500.0" if free else _i10(1) + _f10(500.0)) + "\n"
         for row in GEN_TABLE:
             text += (" ".join(map(str, row)) if free else _f10(*row)) + "\n"
@@ -198,7 +212,7 @@ def test_cln_wellnames_hand_file_loads(function_tmpdir, shape, free, coords):
         assert cln.well_names == NAMES
         expected = [list(COORDS)] * 5
     else:
-        assert cln.well_names == ["Well1", "test 2", "test 2", None, "norte"]
+        assert cln.well_names == ["Noria3", "Cerro 7", "Cerro 7", None, "norte"]
         expected = [[0.0] * 6] * 3 + [[x1] + [0.0] * 5 for x1 in (12.0, 2.0)]
     np.testing.assert_allclose(_coords(cln), expected, rtol=1e-6)
     np.testing.assert_allclose(cln.node_prop["felev"], 0.5)
@@ -248,9 +262,9 @@ def test_cln_wellnames_built_and_written(function_tmpdir, shape, free):
     """Names given to the constructor are written after the coordinates;
     blanks at the ends are not kept and an empty name is no name."""
     ml = _model(function_tmpdir, free=free)
-    names = [" Well1 ", "test 2", "test 2", "", None]
+    names = [" Noria3 ", "Cerro 7", "Cerro 7", "", None]
     cln = _cln(ml, shape=shape, well_names=names)
-    assert cln.well_names == ["Well1", "test 2", "test 2", None, None]
+    assert cln.well_names == ["Noria3", "Cerro 7", "Cerro 7", None, None]
     out = function_tmpdir / "built.cln"
     cln.write_file(f=str(out))
     rows = _node_rows(shape)
@@ -450,7 +464,7 @@ def test_cln_well_table_ncln0(function_tmpdir):
 
 
 def test_cln_well_table_structured(function_tmpdir):
-    """DIS: the cell number as USG-T computes it (cln2basu1.f :589) and the
+    """DIS: the cell number as USG-T computes it (cln2basu1.f :595) and the
     layer, row and column in both numberings."""
     ml = MfUsg(modelname="s", model_ws=str(function_tmpdir))
     ModflowDis(ml, nlay=2, nrow=3, ncol=4, top=10.0, botm=[0.0, -10.0])
@@ -486,9 +500,9 @@ def test_cln_well_table_without_names(function_tmpdir):
 TABLE_CSV = (
     "well_name,cln_node_0based,cln_node_1based,segment_0based,segment_1based,"
     "gw_node_0based,gw_node_1based\n"
-    "Well1,0,1,0,1,1,2\n"
-    "test 2,1,2,0,1,2,3\n"
-    "test 2,2,3,0,1,3,4\n"
+    "Noria3,0,1,0,1,1,2\n"
+    "Cerro 7,1,2,0,1,2,3\n"
+    "Cerro 7,2,3,0,1,3,4\n"
     "12,3,4,0,1,4,5\n"
     "2  norte,4,5,0,1,5,6\n"
 )
@@ -570,9 +584,8 @@ def test_cln_write_well_table_read_again(function_tmpdir, case):
 
 # T8 ---------------------------------------------------------------------
 def test_cln_wellnames_text_in_read_fields_rejected(function_tmpdir):
-    """Free format: a word that is not a number in a field USG-T reads
-    raises ValueError (USG-T stops, utl7u1.f :100-149); before, FloPy
-    dropped it."""
+    """Free format: a word USG-T 2.8.1 and 2.7.0 stop at in a field they
+    read raises ValueError (utl7u1.f :100-149); before, FloPy dropped it."""
     text = _hand(False, True).replace("2 1 0 10.0 0.5 1.57", "2 1 0 10.0 abc 1.57")
     with pytest.raises(ValueError, match=r"node record 2: field 5 \(FELEV\) 'abc'"):
         _load(text, function_tmpdir)
@@ -621,7 +634,7 @@ def _run(ml, cln_text=None):
 
 
 @requires_usgt
-@pytest.mark.parametrize("shape,free", FORMS, ids=FORM_IDS)
+@pytest.mark.parametrize("shape,free", ENGINE_FORMS, ids=ENGINE_FORM_IDS)
 def test_cln_wellnames_engine(function_tmpdir, shape, free):
     """The hand-written file with names (with and without coordinates, a
     "#" inside a name) and the file FloPy writes with names give the heads
@@ -644,3 +657,346 @@ def test_cln_wellnames_engine(function_tmpdir, shape, free):
     for case in ("flopy_names", "hand_names", "hand_nocoords"):
         assert outs[case] == outs["plain"], case
     assert outs["sens"][0] != outs["plain"][0]
+
+
+# T11 --------------------------------------------------------------------
+SEP_VARIANTS = ["commas", "comma_blank", "tabs", "quotes", "dexp"]
+
+
+def _sep_node(row, variant, name):
+    """A free format node record with the coordinates and the name, its
+    words separated or written in another way URWORD reads."""
+    fields = [str(v) for v in row]
+    coords = [str(c) for c in COORDS]
+    sep = {"commas": ",", "comma_blank": ", ", "tabs": "\t"}.get(variant, " ")
+    if variant == "quotes":
+        fields = [f"'{f}'" for f in fields]
+    elif variant == "dexp":
+        nint = len(row) - 5
+        reals = [f"{v:.4E}".replace("E", "D") for v in row[nint : nint + 3]]
+        fields[nint : nint + 3] = reals
+        coords = [f"{c:.5E}".replace("E", "d") for c in COORDS]
+    return sep.join(fields + coords) + sep + name + "\n"
+
+
+def _sep_hand(shape, variant):
+    """_hand (free format, coordinates, NAMES) with the node records of
+    _sep_node."""
+    text = _hand(shape, True)
+    for row, name in zip(_node_rows(shape), NAMES):
+        old = _hand_node(row, True, True, name)
+        assert old in text
+        text = text.replace(old, _sep_node(row, variant, name))
+    return text
+
+
+@pytest.mark.parametrize("variant", SEP_VARIANTS)
+@pytest.mark.parametrize("shape", [False, True], ids=["noshape", "ishape"])
+def test_cln_wellnames_free_separators(function_tmpdir, shape, variant):
+    """Free format: commas, a comma and a blank, tabs, quoted words and an
+    exponent D (in the fields USG-T reads and in the coordinates) give the
+    nodes and names of the records separated by blanks, as URWORD reads
+    them (utl7u1.f :43-107). Tabs were read before (control)."""
+    plain = _load(_hand(shape, True), function_tmpdir / "plain")
+    cln = _load(_sep_hand(shape, variant), function_tmpdir / "sep")
+    assert cln.well_names == NAMES
+    assert cln.node_prop.tolist() == plain.node_prop.tolist()
+
+
+@requires_usgt
+@pytest.mark.parametrize("variant", SEP_VARIANTS)
+@pytest.mark.parametrize("shape", [False, True], ids=["noshape", "ishape"])
+def test_cln_wellnames_free_separators_engine(function_tmpdir, shape, variant):
+    """USG-T reads the records of _sep_node as the records separated by
+    blanks (same heads), and FloPy loads the same nodes and names."""
+    outs = {}
+    for case in ("plain", variant):
+        ml = _model(function_tmpdir / case, exe=USGT_EXE)
+        _cln(ml, shape=shape)
+        text = _hand(shape, True) if case == "plain" else _sep_hand(shape, variant)
+        outs[case] = _run(ml, cln_text=text)
+    assert outs[variant] == outs["plain"]
+    plain = _load(_hand(shape, True), function_tmpdir / "load_plain")
+    cln = _load(_sep_hand(shape, variant), function_tmpdir / "load")
+    assert cln.well_names == NAMES
+    assert cln.node_prop.tolist() == plain.node_prop.tolist()
+
+
+def _node_lines_replaced(lines):
+    """_hand (free format, no coordinates, no names) with node records
+    replaced by lines."""
+    text = _hand(False, True, coords=False, names=[None] * 5)
+    for row, line in zip(_node_rows(False), lines):
+        text = text.replace(_hand_node(row, True, False, None), line + "\n")
+    return text
+
+
+def test_cln_wellnames_free_rest_after_comma(function_tmpdir):
+    """Free format: the rest of the line starts after the last field USG-T
+    reads (after its closing quote); its words are separated by blanks,
+    commas or tabs, and the name keeps its inner commas and quotes. A name
+    that goes past column 400 is kept whole: USG-T reads the fields in
+    columns 1-399 only."""
+    long_name = "L" * 380 + " fin"
+    lines = [
+        "1,1,0,10.0,0.5,1.57,0,0,1.5,2.5,pozo,2",
+        "2 1 0 10.0 0.5 1.57 0 '0'pozo 'P 1'",
+        "3 1 0 10.0 0.5 1.57 0 0 , sur",
+        "4 1 0 10.0 0.5 1.57 0 0,\t1,2,3,4,5,6,7,8",
+        f"5 1 0 10.0 0.5 1.57 0 0 {long_name}",
+    ]
+    assert len(lines[4]) > 400
+    cln = _load(_node_lines_replaced(lines), function_tmpdir)
+    assert cln.well_names == ["pozo,2", "pozo 'P 1'", "sur", "7,8", long_name]
+    zeros = [0.0] * 6
+    assert _coords(cln) == [
+        [1.5, 2.5, 0, 0, 0, 0],
+        zeros,
+        zeros,
+        [1, 2, 3, 4, 5, 6],
+    ] + [zeros]
+    assert cln.node_prop["iccwadi"].tolist() == [0] * 5
+    np.testing.assert_allclose(cln.node_prop["felev"], 0.5)
+
+
+# A word in FELEV or IFTYP of node 2 and what USG-T 2.8.1 and 2.7.0 read
+# from it, the same in both and with and without ISHAPE (gate 4-2 probe
+# probe_guard.py, with the echo of the listing file): the value, or None
+# where they stop (ERROR CONVERTING)
+GUARD_WORDS = {
+    "FELEV": [
+        ("0.5", 0.5),
+        ("abc", None),
+        ("+", 0.0),
+        ("-", 0.0),
+        (".", 0.0),
+        ("+.", 0.0),
+        ("1.0E", 1.0),
+        ("1.0E+", 1.0),
+        ("e5", 0.0),
+        ("E", 0.0),
+        ("D5", 0.0),
+        ("1..0", None),
+        ("0.5D0", 0.5),
+        ("0.5d0", 0.5),
+        ("5.0-1", 0.5),
+        ("5Q-1", 0.5),
+        ("5.0q-1", 0.5),
+        (".5", 0.5),
+        ("+.5", 0.5),
+        ("5.E-1", 0.5),
+        ("'0.5'", 0.5),
+        ("''", 0.0),
+        ("'0 5'", 5.0),
+        ("'0,5'", 0.0),
+        ("1.0Ex", None),
+        ("1.0E5.0", None),
+        ("1+", 1.0),
+        ("1.0+", 1.0),
+        ("1-", 1.0),
+        ("--1", -0.0),
+        ("+-1", 0.0),
+        ("1e+5", 1.0e5),
+        ("1E-", 1.0),
+        ("1.5E+0", 1.5),
+        ("5E-1", 0.5),
+        ("5-1", 0.5),
+        ("1.0D", 1.0),
+        ("'0 5", None),
+        ("'0\t5'", None),
+        ("',5'", 0.0),
+        ("' 0.5 '", 0.5),
+        ("'5 E - 1'", 0.5),
+        ("'+ .5'", 0.5),
+        ("'0.5,9'", 0.5),
+        ("'0.5''", None),
+        ("x1", None),
+        ("1.0x", None),
+        ("123456789012345678901234567890", 1.2345678901234568e29),
+    ],
+    "IFTYP": [
+        ("1", 1),
+        ("abc", None),
+        ("+", None),
+        ("-", None),
+        ("1D0", None),
+        ("+1", 1),
+        ("01", 1),
+        ("'1'", 1),
+        ("0x1", None),
+        ("'1 '", 1),
+        ("' 1'", 1),
+        ("'0 1'", 1),
+        ("'1,0'", 1),
+        ("',1'", 0),
+        ("'1\t'", None),
+        ("'1", None),
+        ("1+", None),
+        ("1-", None),
+        ("+-1", None),
+        ("0" * 29 + "1", 1),
+        ("''", 0),
+    ],
+}
+GUARD_CASES = [
+    pytest.param(field, word, value, id=f"{field.lower()}{k:02d}")
+    for field, words in GUARD_WORDS.items()
+    for k, (word, value) in enumerate(words)
+]
+
+
+def _word_in_node2(shape, field, word):
+    """_hand (free format, no coordinates, no names) with word in FELEV or
+    IFTYP of node 2."""
+    text = _hand(shape, True, coords=False, names=[None] * 5)
+    row = _node_rows(shape)[1]
+    new = [str(v) for v in row]
+    new[(2 if shape else 1) if field == "IFTYP" else (5 if shape else 4)] = word
+    old = _hand_node(row, True, False, None)
+    assert old in text
+    return text.replace(old, " ".join(new) + "\n")
+
+
+@pytest.mark.parametrize("field,word,value", GUARD_CASES)
+@pytest.mark.parametrize("shape", [False, True], ids=["noshape", "ishape"])
+def test_cln_wellnames_guard_words(function_tmpdir, shape, field, word, value):
+    """A word in a field USG-T reads is read with the value USG-T 2.8.1 and
+    2.7.0 read in the probe (with the sign of a zero), and raises
+    ValueError where they stop."""
+    text = _word_in_node2(shape, field, word)
+    if value is None:
+        with pytest.raises(ValueError, match=r"USG-T 2\.8\.1 and 2\.7\.0 stop at it"):
+            _load(text, function_tmpdir)
+        return
+    cln = _load(text, function_tmpdir)
+    read = cln.node_prop[field.lower()][1]
+    assert float(read) == np.float32(value)
+    assert np.signbit(read) == np.signbit(value)  # "-" is +0, "--1" is -0
+
+
+@pytest.mark.parametrize(
+    "field,word,value",
+    [
+        ("FELEV", "nan", np.nan),
+        ("FELEV", "inf", np.inf),
+        ("FELEV", "Infinity", np.inf),
+        ("FELEV", "1_0.0", 10.0),
+        ("FELEV", "1234567890123456789012345678901", 1.2345678901234568e30),
+        ("IFTYP", "1.0", 1),
+        ("IFTYP", "1e0", 1),
+        ("IFTYP", "1_0", 10),
+        ("IFTYP", "0" * 30 + "1", 1),
+    ],
+    ids=[
+        "nan",
+        "inf",
+        "infinity",
+        "underscore",
+        "real31",
+        "decimal",
+        "exp",
+        "int_",
+        "int31",
+    ],
+)
+def test_cln_wellnames_words_read_as_before(function_tmpdir, field, word, value):
+    """Behaviour kept from earlier versions of FloPy: an unquoted word that
+    Python's float() reads is read so, although USG-T 2.8.1 and 2.7.0 stop
+    at it (ERROR CONVERTING; NaN and Inf are read and the run stops later,
+    gate 4-2 probe)."""
+    cln = _load(_word_in_node2(False, field, word), function_tmpdir)
+    np.testing.assert_equal(float(cln.node_prop[field.lower()][1]), np.float32(value))
+
+
+# T12 --------------------------------------------------------------------
+@pytest.mark.parametrize("free", [True, False], ids=["free", "fixed"])
+@pytest.mark.parametrize(
+    "tail,coords,name",
+    [
+        ("NaN", [0.0] * 6, "NaN"),
+        ("Inf Norte", [0.0] * 6, "Inf Norte"),
+        ("Infinity", [0.0] * 6, "Infinity"),
+        ("1_2 pozo", [0.0] * 6, "1_2 pozo"),
+        ("1Q2 pozo", [0.0] * 6, "1Q2 pozo"),
+        ("1.0+2 pozo", [0.0] * 6, "1.0+2 pozo"),
+        ("1.0D2 2 3 4 5 6 pozo", [100.0, 2, 3, 4, 5, 6], "pozo"),
+        ("-1.5d-1 pozo", [-0.15] + [0.0] * 5, "pozo"),
+    ],
+    ids=["nan", "inf", "infinity", "underscore", "qexp", "signexp", "dexp", "dlower"],
+)
+def test_cln_wellnames_coord_words(function_tmpdir, free, tail, coords, name):
+    """A coordinate is a number as a file writes it (digits, a sign, a
+    point, an exponent E or D); NaN, Inf, Infinity, a number with an
+    underscore, an exponent Q or with only a sign are part of the name."""
+    names = [tail] + [None] * 4
+    cln = _load(_hand(False, free, coords=False, names=names), function_tmpdir, free)
+    assert cln.well_names == [name] + [None] * 4
+    np.testing.assert_allclose(_coords(cln)[0], coords, rtol=1e-6)
+
+
+@pytest.mark.parametrize(
+    "names",
+    [dict(zip("abcde", "abcde")), set("abcde"), frozenset("abcde"), 5],
+    ids=["dict", "set", "frozenset", "int"],
+)
+def test_cln_wellnames_names_rejected(function_tmpdir, names):
+    """well_names: a mapping, a set (no order) and an object that is not
+    iterable raise ValueError."""
+    with pytest.raises(ValueError, match="well_names is a"):
+        _cln(_model(function_tmpdir), well_names=names)
+
+
+@pytest.mark.parametrize("kind", ["generator", "tuple", "array"])
+def test_cln_wellnames_names_iterable(function_tmpdir, kind):
+    """well_names: a generator, a tuple or an array is taken as a list."""
+    names = {
+        "generator": (n for n in NAMES),
+        "tuple": tuple(NAMES),
+        "array": np.array(NAMES),
+    }[kind]
+    cln = _cln(_model(function_tmpdir), well_names=names)
+    assert cln.well_names == NAMES
+
+
+def test_cln_wellnames_unencodable_name(function_tmpdir):
+    """A name the encoding of the file cannot write raises ValueError
+    before the first line is written: nothing is written to an open handle
+    (cp1252, as Windows opens a file with some locales), and a file given
+    by name is left empty (declared limit)."""
+    cln = _cln(_model(function_tmpdir), well_names=["井戸1", None, None, None, None])
+    raw = io.BytesIO()
+    handle = io.TextIOWrapper(raw, encoding="cp1252")
+    with pytest.raises(ValueError, match=r"node 1 '井戸1' cannot be written.*cp1252"):
+        cln.write_file(f=handle)
+    handle.flush()
+    assert raw.getvalue() == b""
+    cln.well_names = ["P\ud800", None, None, None, None]
+    out = function_tmpdir / "empty.cln"
+    with pytest.raises(ValueError, match=r"node 1 .* cannot be written"):
+        cln.write_file(f=str(out))
+    assert out.read_bytes() == b""
+
+
+def test_cln_wellnames_fixed_glued_coords(function_tmpdir):
+    """Declared limit: in fixed format, coordinates written without a blank
+    between them (a number wider than its 10 columns) are not numbers and
+    go into the name; X1 to Z2 are 0."""
+    glued = "".join(f"{c:10.3f}" for c in (1234567.891, 7654321.123, 1234.568))
+    name = f"{glued.strip()}  pozo"
+    cln = _load(
+        _hand(False, False, coords=False, names=[name] + [None] * 4),
+        function_tmpdir,
+        free=False,
+    )
+    assert cln.well_names == [name] + [None] * 4
+    assert _coords(cln)[0] == [0.0] * 6
+
+
+def test_cln_wellnames_docstring_example():
+    """The examples of the MfUsgCln docstring run and give the output shown
+    (the well table merged with the CLN wells of MfUsgWel)."""
+    finder = doctest.DocTestFinder()
+    (test,) = [t for t in finder.find(MfUsgCln, "MfUsgCln") if t.name == "MfUsgCln"]
+    result = doctest.DocTestRunner().run(test)
+    assert result.attempted > 0
+    assert result.failed == 0

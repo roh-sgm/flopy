@@ -21,6 +21,7 @@ Methods, book 6, chap. A45, 66 p.
 
 import re
 import warnings
+from collections.abc import Iterable, Mapping, Set
 
 import numpy as np
 
@@ -179,10 +180,14 @@ class MfUsgCln(Package):
         same name). Blanks at the ends are not kept. Written after the six
         coordinates of the node record, four blanks before the name, as
         Groundwater Vistas writes it; USG-T does not read past ICCWADI
-        (cln2basu1.f :336-375), in free and fixed format. ValueError for a
+        (cln2basu1.f :336-375), in free and fixed format. A list, a tuple,
+        an array or another iterable (taken as a list). ValueError for a
+        str, a mapping (dict), a set, an object that is not iterable, a
         length other than the number of CLN nodes, an entry that is not a
-        str or None, or a line break in a name. After construction or load,
-        a list with a str or None for each node.
+        str or None, or a line break in a name; ``write_file`` raises
+        ValueError, before it writes the first line, for a name the encoding
+        of the file cannot write. After construction or load, a list with a
+        str or None for each node.
 
     Notes
     -----
@@ -283,16 +288,33 @@ class MfUsgCln(Package):
     of MfUsgWel is 0-based: FloPy adds 1 when it writes it. The well table
     gives both numberings in columns named ``*_0based`` and ``*_1based``.
 
-    Well names. ``load`` reads after the fields USG-T reads (8 words, or 9
-    with RECTANGULAR or GENERAL_SEC, in free format; columns 1-80 or 1-90
-    in fixed format) up to six numbers as the coordinates X1 to Z2 (0 when
-    missing) and the rest of the line as the name, inner blanks included.
-    Any text there is a name, also descriptive text such as column
-    headers. Limit: with fewer than six coordinates, a name that starts
-    with a number gives that number as a coordinate (FloPy always writes
-    the six). In free format a word that is not a number in a field USG-T
-    reads raises ValueError (USG-T stops, utl7u1.f :100-149); earlier
-    versions of FloPy dropped it.
+    Well names. ``load`` reads the fields USG-T reads (8 words, or 9 with
+    RECTANGULAR or GENERAL_SEC, in free format; columns 1-80 or 1-90 in
+    fixed format), then up to six coordinates X1 to Z2 (0 when missing) and
+    the rest of the line as the name, inner blanks included. In free format
+    the fields are read as URWORD reads them (utl7u1.f :1-149): in columns
+    1-399, words separated by blanks, commas or tabs, a word in single
+    quotes, a real with an exponent E, D or Q or with only a sign, as USG-T
+    2.8.1 and 2.7.0 read them in the probes; the rest of the line starts
+    after the last field (after its closing quote), and is not cut at
+    column 400. In the rest, in both formats, the words are separated by
+    blanks, commas or tabs; a word written as a number (digits, a sign, a
+    point, an exponent E or D) is a coordinate, and the name starts at the
+    first other word (also NaN, Inf, 1_2 or a quoted word) and keeps its
+    inner commas and quotes. Any text there is a name, also descriptive
+    text such as column headers. ValueError, in free format, for a word in
+    a field that USG-T 2.8.1 and 2.7.0 stop at (for example abc, 1..0, a
+    tab inside quotes, an unclosed quote, a decimal number in an integer
+    field written with D, or a quoted word of more than 30 characters);
+    earlier versions of FloPy dropped it. An unquoted word that Python's
+    float() reads (NaN, Inf, 1_0, a word of more than 30 characters, a
+    decimal number in an integer field) is read as earlier versions of
+    FloPy read it, although USG-T stops at it. Limits: with fewer than six
+    coordinates, a name that starts with a number gives that number as a
+    coordinate (FloPy always writes the six); in fixed format, coordinates
+    written without a blank between them are not numbers and go into the
+    name; with a file name, a name the encoding cannot write leaves an
+    empty file.
 
     ``get_well_table`` returns a DataFrame with one row for each CLN node
     and connected groundwater cell (``cln_gwc``), in the order of
@@ -303,7 +325,7 @@ class MfUsgCln(Package):
     ``segment_0based``, ``segment_1based`` (empty with NCLN = 0),
     ``gw_node_0based``, ``gw_node_1based`` and, for DIS, ``layer_*``,
     ``row_*`` and ``column_*`` in both numberings; the DIS cell number is
-    the one USG-T computes (cln2basu1.f :589). ``write_well_table`` writes
+    the one USG-T computes (cln2basu1.f :595). ``write_well_table`` writes
     it as CSV.
 
     A comma or a tab inside a fixed format field raises ValueError. For a
@@ -339,6 +361,8 @@ class MfUsgCln(Package):
     >>> q = wel.cln_stress_period_data.data[0]
     >>> rates = pd.DataFrame({"cln_node_0based": q["node"], "flux": q["flux"]})
     >>> table.merge(rates, on="cln_node_0based")[["well_name", "flux"]]
+      well_name  flux
+    0      PW-1 -50.0
     """
 
     def __init__(
@@ -823,6 +847,7 @@ class MfUsgCln(Package):
         if f is None:
             f = self.fn_path
         f_cln = get_open_file_object(f, "w")
+        self._check_name_encoding(f_cln, f_cln is not f, well_names)
 
         if check:
             print("Warning: mfcln package check not yet implemented.")
@@ -1913,11 +1938,20 @@ class MfUsgCln(Package):
     def _well_names(names, nclnnds):
         """A str or None for each CLN node: blanks at the ends removed, an
         empty name is None; ValueError for a length other than nclnnds, an
-        entry that is not a str or None and a line break."""
+        entry that is not a str or None and a line break; also for a str, a
+        mapping, a set and an object that is not iterable (a generator or
+        another iterable is taken as a list)."""
         if names is None:
             return [None] * nclnnds
-        if isinstance(names, str) or len(names) != nclnnds:
-            got = "a str" if isinstance(names, str) else f"{len(names)} entries"
+        if isinstance(names, (str, Mapping, Set)) or not isinstance(names, Iterable):
+            kind = type(names).__name__
+            raise ValueError(
+                f"MfUsgCln: well_names is a {kind}; give a list with a str or "
+                f"None for each of the {nclnnds} CLN nodes."
+            )
+        names = list(names)
+        if len(names) != nclnnds:
+            got = f"{len(names)} entries"
             raise ValueError(
                 f"MfUsgCln: well_names has {got}; give a list with a str or "
                 f"None for each of the {nclnnds} CLN nodes."
@@ -1940,46 +1974,65 @@ class MfUsgCln(Package):
             out.append(name.strip() or None)
         return out
 
+    @staticmethod
+    def _check_name_encoding(f_cln, opened, well_names):
+        """ValueError, before the first line is written, for a well name the
+        encoding of the file cannot write; the file is closed if write_file
+        opened it (it is left empty)."""
+        encoding = getattr(f_cln, "encoding", None)
+        if not isinstance(encoding, str):
+            return
+        for node, name in enumerate(well_names, start=1):
+            if name is None:
+                continue
+            try:
+                name.encode(encoding, getattr(f_cln, "errors", None) or "strict")
+            except UnicodeEncodeError:
+                if opened:
+                    f_cln.close()
+                raise ValueError(
+                    f"MfUsgCln: the well name of CLN node {node} {name!r} cannot "
+                    f"be written in the encoding of the file ({encoding}); open "
+                    "the file with another encoding (for example utf-8) or "
+                    "change the name."
+                ) from None
+
     @classmethod
     def _read_node_prop(cls, f_obj, nrec, shape, free):
         """Node records and well names: the fields USG-T reads (cln2basu1.f
         :336-375), up to six numbers (X1 to Z2) and the rest of the line as
-        the name. ValueError, in free format, for a word that is not a
-        number in a field USG-T reads (USG-T stops, utl7u1.f :100-149)."""
+        the name. In free format the fields are the words URWORD finds in
+        columns 1-399 (_urword_fields); ValueError for a word USG-T 2.8.1
+        and 2.7.0 stop at (_urword_value)."""
         fields = ["IFNO", "ISHAPE", "IFTYPE", "IFDIR"] if shape else ["IFNO"]
         if not shape:
             fields += ["IFTYP", "IFDIR"]
         fields += ["FLENG", "FELEV", "FANGLE", "IFLIN", "ICCWADI"]
+        kinds = "I" * (len(fields) - 5) + "FFFII"
         rows, names = [], []
         for irec in range(nrec):
             line = cls._urdcom(f_obj).rstrip("\r\n")
             if free:
-                words = [(m.start(), m.group()) for m in re.finditer(r"\S+", line)]
-                rest = words[len(fields) :]
+                words, start = _urword_fields(line, len(fields))
                 prop = []
-                for (_, word), field in zip(words, fields):
-                    if not cls._is_float(word):
+                for i, (word, quoted) in enumerate(words):
+                    value = _urword_value(word, quoted, kinds[i])
+                    if value is None:
+                        shown = f"'{word}'" if quoted else word
                         raise ValueError(
-                            f"MfUsgCln: CLN node record {irec + 1}: field "
-                            f"{len(prop) + 1} ({field}) {word!r} is not a number "
-                            "(USG-T stops at such a word)."
+                            f"MfUsgCln: CLN node record {irec + 1}: field {i + 1} "
+                            f"({fields[i]}) {shown!r} is not a number USG-T reads: "
+                            "USG-T 2.8.1 and 2.7.0 stop at it (URWORD, utl7u1.f "
+                            ":100-149)."
                         )
-                    prop.append(float(word))
+                    prop.append(value)
             else:
                 layout = ("IIII" if shape else "III") + "FFFII"
-                prop, tail = _fixed_fields(line, layout, "property record")
+                prop, _ = _fixed_fields(line, layout, "property record")
                 start = 10 * len(layout)
-                rest = [
-                    (start + m.start(), m.group()) for m in re.finditer(r"\S+", tail)
-                ]
-            ncoord = 0
-            while ncoord < min(6, len(rest)) and cls._is_float(rest[ncoord][1]):
-                prop.append(float(rest[ncoord][1]))
-                ncoord += 1
-            name = line[rest[ncoord][0] :].strip() if ncoord < len(rest) else ""
-            # missing fields and coordinates are 0 (_make_recarray)
-            rows.append(prop[: len(fields)] + [0.0] * (len(fields) - len(prop)))
-            rows[-1] += prop[len(fields) :]
+            coords, name = _coords_and_name(line[start:])
+            # missing coordinates are 0 (_make_recarray)
+            rows.append(prop + coords)
             names.append(name)  # "" is no name (_well_names)
         return rows, names
 
@@ -2172,6 +2225,101 @@ def _fixed_fields(line, layout, name):
             number = f"{match['ip'] or '0'}e{exponent - 3}"
         values.append(float(match["sign"] + number))
     return values, line[10 * len(layout) :]
+
+
+# URWORD ends a word at a blank, a comma or a tab (utl7u1.f :52-54, :72-73)
+_URWORD_SEP = " ,\t"
+# a word read by URWORD with F30.0 and I30 (utl7u1.f :100-107), as gfortran
+# reads it in the gate 4-2 probes of USG-T 2.8.1 and 2.7.0: a sign, digits
+# with one point, and an exponent with E, D or Q and a sign, or only a sign;
+# a missing part is 0, so "+", ".", "E", "1E-" and "--1" are read
+_F30_WORD = re.compile(
+    r"(?P<sign>[+-]?)(?P<ip>[0-9]*)(?:\.(?P<fp>[0-9]*))?"
+    r"(?:(?:[EeDdQq](?P<es1>[+-]?)|(?P<es2>[+-]))(?P<ex>[0-9]*))?"
+)
+_I30_WORD = re.compile(r"[+-]?[0-9]+")
+# a coordinate X1 to Z2 as a file writes it (exponent E or D)
+_COORD_WORD = re.compile(r"[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[EeDd][+-]?[0-9]+)?")
+
+
+def _urword_fields(line, n):
+    """The first n words URWORD reads from a free format record, as (text,
+    quoted) pairs, and the index where the rest of the line starts, after
+    the last word (utl7u1.f :43-87). URWORD sees columns 1-399 of the 400
+    character LINE, padded with blanks: a word starts at a character that
+    is not a blank, comma or tab and ends at one; a word that starts with a
+    quote ends at the next quote, or at column 399 without one; a missing
+    word is blank."""
+    text = line[:399].ljust(399)
+    words, i = [], 0
+    for _ in range(n):
+        while i < 399 and text[i] in _URWORD_SEP:
+            i += 1
+        if i >= 399:
+            words.append(("", False))
+            continue
+        if text[i] == "'":
+            j = text.find("'", i + 1)
+            if j < 0:
+                words.append((text[i + 1 :], True))
+                i = 399
+                continue
+            words.append((text[i + 1 : j], True))
+            i = j + 1
+        else:
+            j = i
+            while j < 399 and text[j] not in _URWORD_SEP:
+                j += 1
+            words.append((text[i:j], False))
+            i = j
+    return words, i
+
+
+def _urword_value(word, quoted, kind):
+    """The value USG-T reads from a URWORD word with I30 (kind "I") or F30.0
+    (kind "F"), as in the gate 4-2 probes of 2.8.1 and 2.7.0: a word of
+    more than 30 characters stops USG-T; inside a quoted word blanks are
+    ignored and a comma ends the number; an empty number is 0. None for a
+    word USG-T stops at. An unquoted word that Python's float() reads (NaN,
+    Inf, 1_0, more than 30 characters, a decimal number in an integer
+    field) is read as earlier versions of FloPy read it, although USG-T
+    stops at it or, with NaN and Inf, stops later."""
+    number = word.replace(" ", "").split(",")[0]
+    if len(word) <= 30:
+        if kind == "I":
+            if not number:
+                return 0
+            if _I30_WORD.fullmatch(number):
+                return int(number)
+        elif number in ("+", "-"):
+            return 0.0  # a sign alone is +0 in the probes ("--1" is -0)
+        else:
+            m = _F30_WORD.fullmatch(number)
+            if m is not None:
+                sign = m["es1"] or m["es2"] or ""
+                exponent = int(sign + m["ex"]) if m["ex"] else 0
+                mantissa = f"{m['ip'] or '0'}.{m['fp'] or '0'}"
+                return float(f"{m['sign']}{mantissa}e{exponent}")
+    if not quoted:
+        try:
+            return float(word)
+        except ValueError:
+            pass
+    return None
+
+
+def _coords_and_name(rest):
+    """Up to six coordinates (X1 to Z2, 0 when missing) and the well name
+    from the rest of a node record. Its words are separated as URWORD
+    separates them (blank, comma, tab); a word written as a number
+    (_COORD_WORD) is a coordinate, and the name is the text from the first
+    other word to the end of the line, blanks at the ends removed."""
+    coords = []
+    for m in re.finditer(r"[^ ,\t]+", rest):
+        if len(coords) == 6 or not _COORD_WORD.fullmatch(m.group()):
+            return coords + [0.0] * (6 - len(coords)), rest[m.start() :].strip()
+        coords.append(float(m.group().replace("D", "E").replace("d", "e")))
+    return coords + [0.0] * (6 - len(coords)), ""
 
 
 class _LineBack:
