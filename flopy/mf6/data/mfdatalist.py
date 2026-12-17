@@ -701,7 +701,7 @@ class MFList(mfdata.MFMultiDimVar, DataListInterface):
 
     def append_list_as_record(self, record):
         """Appends the list `record` as a single record in this list's
-        recarray.  Assumes "data" has the correct dimensions.
+        recarray.  Assumes `record` has the correct dimensions.
 
         Parameters
         ----------
@@ -1090,18 +1090,8 @@ class MFList(mfdata.MFMultiDimVar, DataListInterface):
                                 and len(data_item.shape) > 0
                                 and data_item.shape[0] == "ncelldim"
                             ):
-                                model_num = DatumUtil.cellid_model_num(
-                                    data_item,
-                                    self.structure.model_data,
-                                    self.data_dimensions.package_dim.model_dim,
-                                )
-                                model_grid = data_dim.get_model_grid(model_num)
-                                cellid_size = (
-                                    model_grid.get_num_spatial_coordinates()
-                                )
-                                data_item.remove_cellid(
-                                    resolved_shape, cellid_size
-                                )
+                                # a cellid is a single entry (tuple) in the record
+                                resolved_shape = [1]
                         data_size = 1
                         if len(resolved_shape) == 1 and DatumUtil.is_int(
                             resolved_shape[0]
@@ -1549,16 +1539,20 @@ class MFTransientList(MFList, mfdata.MFTransient, DataListInterface):
     ----------
     sim_data : MFSimulationData
         data contained in the simulation
+    model_or_sim : MFSimulation or MFModel
+        parent model, or if not part of a model, parent simulation
     structure : MFDataStructure
         describes the structure of the data
-    data : list or ndarray
-        actual data
     enable : bool
         enable/disable the array
     path : tuple
         path in the data dictionary to this MFArray
     dimensions : MFDataDimensions
         dimension information related to the model, package, and array
+    package : MFPackage
+        parent package
+    block : MFBlock
+        parent block
 
     """
 
@@ -2131,12 +2125,12 @@ class MFTransientList(MFList, mfdata.MFTransient, DataListInterface):
         )
 
     def append_list_as_record(self, record, key=0):
-        """Appends the list `data` as a single record in this list's recarray
-        at time `key`.  Assumes `data` has the correct dimensions.
+        """Appends the list `record` as a single record in this list's recarray
+        at time `key`.  Assumes `record` has the correct dimensions.
 
         Parameters
         ----------
-            data : list
+            record : list
                 Data to append
             key : int
                 Zero based stress period to append data too.
@@ -2280,16 +2274,20 @@ class MFMultipleList(MFTransientList):
     ----------
     sim_data : MFSimulationData
         data contained in the simulation
+    model_or_sim : MFSimulation or MFModel
+        parent model, or if not part of a model, parent simulation
     structure : MFDataStructure
         describes the structure of the data
-    data : list or ndarray
-        actual data
     enable : bool
         enable/disable the array
     path : tuple
         path in the data dictionary to this MFArray
     dimensions : MFDataDimensions
         dimension information related to the model, package, and array
+    package : MFPackage
+        parent package
+    block : MFBlock
+        parent block
 
     """
 

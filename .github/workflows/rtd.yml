@@ -116,14 +116,6 @@ jobs:
           python3 flopy/flopy/utils/get_modflow.py ~/.local/bin/modflow --owner MODFLOW-ORG --repo executables --release-id 29.0 --downloads-dir "$dl"
           if [[ "$RUNNER_OS" == "Windows" ]]; then cygpath -w ~/.local/bin/modflow; else echo ~/.local/bin/modflow; fi >> "$GITHUB_PATH"
 
-      - name: Install triangle (macOS workaround)
-        if: runner.os == 'macOS'
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          python3 flopy/flopy/utils/get_modflow.py ~/.local/bin/modflow --owner MODFLOW-ORG --repo executables --release-id 29.0 --ostag mac --subset triangle --downloads-dir "$RUNNER_TEMP/modflow-downloads"
-
       - name: Install USG-Transport 2.8.1 (pinned asset)
         run: |
           set -euo pipefail
