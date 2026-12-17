@@ -297,27 +297,28 @@ class MfUsgCln(Package):
     the fields are read as URWORD reads them (utl7u1.f :1-149): in columns
     1-399, words separated by blanks, commas or tabs, a word in single
     quotes, a real with an exponent E, D or Q or with only a sign, as USG-T
-    2.8.1 and 2.7.0 read them; the rest of the line starts after the last
-    field (after its closing quote), and is not cut at column 400. In the
-    rest, in both formats, the words are separated by blanks, commas or
-    tabs; a word written as a number (digits, a sign, a point, an exponent
-    E or D) is a coordinate, and the name starts at the first other word
-    (also NaN, Inf, 1_2 or a quoted word) and keeps its inner commas and
-    quotes; so a name cannot start with a comma (ValueError in the
-    constructor). Any text there is a name, also descriptive text such as
-    column headers. ValueError, in free format, for a word in
-    a field that USG-T 2.8.1 and 2.7.0 stop at (for example abc, 1..0, a
-    tab inside quotes, an unclosed quote, a decimal number in an integer
-    field written with D, or a quoted word of more than 30 characters);
-    earlier versions of FloPy dropped it. An unquoted word that Python's
-    float() reads (NaN, Inf, 1_0, a word of more than 30 characters, a
-    decimal number in an integer field) is read as earlier versions of
-    FloPy read it, although USG-T stops at it. Limits: with fewer than six
-    coordinates, a name that starts with a number gives that number as a
-    coordinate (FloPy always writes the six); in fixed format, coordinates
-    written without a blank between them are not numbers and go into the
-    name; with a file name, a name the encoding cannot write leaves an
-    empty file.
+    2.8.1 and 2.7.0 read them (forms such as +, E, 1E-, --1 or a Q exponent
+    are read as the gfortran builds of USG-T that were tested read them;
+    builds made with another compiler were not tested); the rest of the line
+    starts after the last field (after its closing quote), and is not cut at
+    column 400. In the rest, in both formats, the words are separated by
+    blanks, commas or tabs; a word written as a number (digits, a sign, a
+    point, an exponent E or D) is a coordinate, and the name starts at the
+    first other word (also NaN, Inf, 1_2 or a quoted word) and keeps its
+    inner commas and quotes; so a name cannot start with a comma (ValueError
+    in the constructor). Any text there is a name, also descriptive text
+    such as column headers. ValueError, in free format, for a word in a
+    field that USG-T 2.8.1 and 2.7.0 stop at (for example abc, 1..0, a tab
+    inside quotes, an unclosed quote, a decimal number in an integer field
+    written with D, or a quoted word of more than 30 characters); earlier
+    versions of FloPy dropped it. An unquoted word that Python's float()
+    reads (NaN, Inf, 1_0, a word of more than 30 characters, a decimal
+    number in an integer field) is read as earlier versions of FloPy read
+    it, although USG-T stops at it. Limits: with fewer than six coordinates,
+    a name that starts with a number gives that number as a coordinate
+    (FloPy always writes the six); in fixed format, coordinates written
+    without a blank between them are not numbers and go into the name; with
+    a file name, a name the encoding cannot write leaves an empty file.
 
     ``get_well_table`` returns a DataFrame with one row for each CLN node
     and connected groundwater cell (``cln_gwc``), in the order of
@@ -2000,8 +2001,9 @@ class MfUsgCln(Package):
             except UnicodeEncodeError:
                 if opened:
                     f_cln.close()
+                encoding = codecs.lookup(encoding).name
                 hint = "change the name"
-                if codecs.lookup(encoding).name != "utf-8":
+                if encoding != "utf-8":
                     hint = (
                         "open the file with another encoding (for example "
                         "utf-8) or change the name"

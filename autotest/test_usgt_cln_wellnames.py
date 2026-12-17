@@ -168,7 +168,7 @@ def _hand(shape, free, coords=True, names=NAMES, gwc=GWC5):
 def _load(text, ws, free=True):
     ws = Path(ws)
     ws.mkdir(parents=True, exist_ok=True)
-    (ws / "h.cln").write_text(text)
+    (ws / "h.cln").write_text(text, encoding="utf-8")
     return MfUsgCln.load(str(ws / "h.cln"), _model(ws / "load", free=free))
 
 
@@ -179,7 +179,7 @@ def _coords(cln):
 
 def _node_lines(path, shape):
     """The five node records of a CLN file written for _cln."""
-    lines = Path(path).read_text().splitlines()
+    lines = Path(path).read_text(encoding="utf-8").splitlines()
     i = next(k for k, ln in enumerate(lines) if "#nndcln" in ln or "CONSTANT" in ln)
     return lines[i + 1 : i + 6]
 
@@ -305,7 +305,7 @@ def test_cln_wellnames_none_same_file(function_tmpdir, shape, free, names):
         _model(function_tmpdir / "b", free=free), shape=shape, well_names=names
     ).write_file(f=str(out))
     assert out.read_bytes() == ref.read_bytes()
-    body = out.read_text().split("\n", 1)[1].encode()
+    body = out.read_text(encoding="utf-8").split("\n", 1)[1].encode()
     form = FORM_IDS[FORMS.index((shape, free))]
     assert hashlib.sha256(body).hexdigest() == BASE_SHA256[form]
 
@@ -627,7 +627,7 @@ def _run(ml, cln_text=None):
     ml.write_input()
     ws = Path(ml.model_ws)
     if cln_text is not None:
-        (ws / "m.cln").write_text(cln_text)
+        (ws / "m.cln").write_text(cln_text, encoding="utf-8")
     success, buff = ml.run_model(silent=True, report=True)
     assert success and any("normal termination" in str(b).lower() for b in buff)
     return [(ws / name).read_bytes() for name in ("m.clnhd", "m.hds")]
@@ -653,7 +653,8 @@ def test_cln_wellnames_engine(function_tmpdir, shape, free):
         elif case == "hand_nocoords":
             text = _hand(shape, free, coords=False, names=NAMES)
         outs[case] = _run(ml, cln_text=text)
-    assert HASH_NAMES[1] in (function_tmpdir / "flopy_names" / "m.cln").read_text()
+    written = (function_tmpdir / "flopy_names" / "m.cln").read_text(encoding="utf-8")
+    assert HASH_NAMES[1] in written
     for case in ("flopy_names", "hand_names", "hand_nocoords"):
         assert outs[case] == outs["plain"], case
     assert outs["sens"][0] != outs["plain"][0]
@@ -983,7 +984,7 @@ def test_cln_wellnames_unencodable_name(function_tmpdir):
     cln.well_names = ["井戸1", None, None, None, None]
     out = function_tmpdir / "replaced.cln"
     cln.write_file(f=open(out, "w", encoding="cp1252", errors="replace"))
-    assert b"    ??1\n" in out.read_bytes()
+    assert "    ??1\n" in out.read_text(encoding="cp1252")
 
 
 def test_cln_wellnames_fixed_glued_coords(function_tmpdir):
@@ -1061,9 +1062,10 @@ def test_cln_wellnames_name_inner_comma_and_tab(function_tmpdir, free):
 
 
 def test_cln_wellnames_unencodable_name_file_closed(function_tmpdir, monkeypatch):
-    """With a file name, write_file closes the file it opened when a name
-    cannot be written in its encoding; the message suggests another
-    encoding only when the encoding is not utf-8."""
+    """With a file name, write_file raises ValueError and closes the file
+    it opened when a name cannot be written in its encoding (the default
+    encoding of the platform; the message is tested with fixed encodings
+    in test_cln_wellnames_unencodable_name_encoding_spelling)."""
     from flopy.utils import utils_def
 
     opened = []
@@ -1076,9 +1078,8 @@ def test_cln_wellnames_unencodable_name_file_closed(function_tmpdir, monkeypatch
     monkeypatch.setattr(utils_def, "open", recording_open, raising=False)
     cln = _cln(_model(function_tmpdir), well_names=["P\ud800", None, None, None, None])
     out = function_tmpdir / "empty.cln"
-    with pytest.raises(ValueError, match=r"\(utf-8\); change the name\.$") as err:
+    with pytest.raises(ValueError, match=r"cannot be written in the encoding"):
         cln.write_file(f=str(out))
-    assert "for example utf-8" not in str(err.value)
     assert len(opened) == 1 and opened[0].closed
     assert out.read_bytes() == b""
 
@@ -1100,3 +1101,34 @@ def test_cln_wellnames_fixed_coord_at_rest_start(function_tmpdir):
         np.testing.assert_allclose(
             _coords(cln)[0], [100.5, 200.25, 10, 1, 2, 3], rtol=1e-6
         )
+
+
+UTF8_MESSAGE = "(utf-8); change the name."
+CP1252_MESSAGE = (
+    "(cp1252); open the file with another encoding (for example utf-8) or "
+    "change the name."
+)
+
+
+@pytest.mark.parametrize(
+    "encoding,end",
+    [
+        ("UTF-8", UTF8_MESSAGE),
+        ("utf8", UTF8_MESSAGE),
+        ("utf-8", UTF8_MESSAGE),
+        ("cp1252", CP1252_MESSAGE),
+        ("CP1252", CP1252_MESSAGE),
+    ],
+)
+def test_cln_wellnames_unencodable_name_encoding_spelling(
+    function_tmpdir, encoding, end
+):
+    """The message gives the normalized name of the encoding, the same on
+    every platform however the file spells it, and suggests another
+    encoding only when it is not utf-8."""
+    cln = _cln(_model(function_tmpdir), well_names=["P\ud800", None, None, None, None])
+    handle = io.TextIOWrapper(io.BytesIO(), encoding=encoding)
+    with pytest.raises(ValueError) as err:
+        cln.write_file(f=handle)
+    message = str(err.value)
+    assert message.endswith(f"the encoding of the file {end}"), message
