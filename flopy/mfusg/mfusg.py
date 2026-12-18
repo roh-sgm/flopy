@@ -68,6 +68,9 @@ class MfUsg(Modflow):
     is copied to the same relative path (never replacing a different file),
     and an absolute path or a path outside the original workspace is written
     as an absolute reference, so the model still depends on that file.
+    An MfUsgRts or MfUsgEvs package in the model takes the place of the entry
+    of its type: that entry is then neither written nor copied (it stays in
+    ``preserved_nam_entries``).
 
     Examples
     --------
@@ -425,7 +428,13 @@ class MfUsg(Modflow):
         file at the copy destination, and the line length.
         """
         lines, copies = [], []
-        if not self._preserved_nam_entries:
+        # a series package of the same type takes the place of the entry
+        entries = [
+            e
+            for e in self._preserved_nam_entries
+            if self.get_package(e["filetype"]) is None
+        ]
+        if not entries:
             return lines, copies
         ws = os.path.realpath(self.model_ws)
         fold = sys.platform in ("darwin", "win32")  # case-insensitive by default
@@ -438,7 +447,7 @@ class MfUsg(Modflow):
         for u, fname, label in self._name_file_targets():
             units.setdefault(u, label)
             names.setdefault(key(fname), label)
-        for e in self._preserved_nam_entries:
+        for e in entries:
             ftype, unit = e["filetype"], e["unit"]
             if unit <= 0:
                 raise ValueError(
@@ -553,7 +562,9 @@ class MfUsg(Modflow):
             One package can also be specified, e.g. "rch". Default is None,
             which attempts to load all files. An empty list [] will not load
             any additional packages than is necessary. At a minimum, "dis" or
-            "disu" is always loaded.
+            "disu" is always loaded. "RTS" and "EVS" are accepted but do not
+            load MfUsgRts or MfUsgEvs: the entries stay opaque (see Notes of
+            the class); load the series with MfUsgRts.load or MfUsgEvs.load.
         forgive : bool, optional, default False
             Option to raise exceptions on package load failure, which can be
             useful for debugging. Default False.
