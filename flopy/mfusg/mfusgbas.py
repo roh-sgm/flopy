@@ -9,11 +9,13 @@ MODFLOW Guide
 """
 
 import re
+from warnings import warn
 
 import numpy as np
 
 from ..pakbase import Package
-from ..utils import Util3d
+from ..utils import Util2d, Util3d
+from ..utils.binaryfile import BinaryHeader
 
 
 class MfUsgBas(Package):
@@ -28,7 +30,10 @@ class MfUsgBas(Package):
     ibound : array of ints, optional
         The ibound array (the default is 1).
     strt : array of floats, optional
-        An array of starting heads (the default is 1.0).
+        An array of starting heads (the default is 1.0). Stored as float32,
+        or as float64 when double_prec (DPIN) or double_io (DPIO) is set:
+        USG-T then reads STRT in double precision (U2DREL8/U1DREL8,
+        gwf2basu1.f :236, :331). See Notes.
     ifrefm : bool, optional
         Indication if data should be read using free format (the default is
         True).
@@ -75,6 +80,58 @@ class MfUsgBas(Package):
 
     Notes
     -----
+    With DPIN or DPIO, starting heads are written with 17 significant
+    digits. CONSTANT values and array multipliers are read as REAL (single
+    precision): a value that is not exact in single precision is written
+    as an array, and ``how="constant"`` with such a value raises
+    ValueError before the file is opened.
+
+    With DPIN or DPIO, a layer with ``format.binary = True`` is written as
+    a REAL*8 record (52-byte header) to the file named as the layer's
+    Util2d external file (``strt_layer_<k>.ref`` by default, in model_ws
+    or external_path; an existing file of that name is overwritten), read
+    through a negative unit registered as DATA(BINARY), with the
+    multiplier applied to the values (U1DREL8 does not apply it to binary
+    records). With DPIN or DPIO, an unstructured binary STRT is loaded only
+    from a negative unit and without the multiplier, as U1DREL8 reads it.
+
+    With DPIN or DPIO the DATA(BINARY) entries are kept from one write to
+    the next (same units); in fixed format without DPIN and DPIO, Util2d
+    gives a binary layer a new unit on every write, as without this
+    package. The package removes the entries it registered when a layer
+    is no longer written that way (DPIN and DPIO off, or the layer as
+    text).
+    If the model already has an entry with the file name of a layer (for
+    example added with ``model.add_external``), its unit is used and the
+    entry is never removed by the package. In fixed format, a binary layer
+    written in single precision (DPIN and DPIO off) gets its own entry
+    from Util2d, which replaces any entry with the same file name, also
+    one added by the user; the package then takes that entry as its own.
+    Limits: an entry Util2d made in a fixed-format write while the package
+    had no entry of its own for STRT (the first write without DPIN and
+    DPIO) is not taken as the package's own: with DPIN set later its unit
+    is used, and when the layer is then written as text the entry stays
+    in the name file, unused, as without this package. An entry the user
+    adds again with the same file name and unit as one the package made
+    is taken as the package's own and removed with it.
+    The entries belong to the
+    package object: replacing BAS6 with a new MfUsgBas after a write with
+    a binary layer leaves the old entries in the name file; remove them
+    with ``model.remove_external(fname=...)`` or ``unit=...``. A 1-D
+    (unstructured) binary layer written in single precision from a copy or
+    after a REAL*8 write raises NotImplementedError before any file is
+    written (Util2d.write_bin does not write 1-D arrays). This applies to
+    layers built with a 1-D array; the layers of a loaded DISU model have
+    the shape (1, n), are not refused and are written as before, as
+    OPEN/CLOSE (BINARY), which the 1-D array readers of USG-T do not read.
+
+    When the stored precision does not match the options (for example
+    DPIN set after the package was built, or float64 values without DPIN
+    and DPIO), write_file writes a copy in the precision USG-T reads and
+    warns (UserWarning); the stored array is not changed. This differs
+    from HNEWIM of MfUsgDpf, which is rejected in that case: STRT belongs to
+    the package that holds the option, and the copy is exact (single to
+    double precision) or is what USG-T reads anyway (double to single).
 
     Examples
     --------
@@ -150,7 +207,7 @@ class MfUsgBas(Package):
         self.strt = Util3d(
             model,
             (nlay, nrow, ncol),
-            np.float32,
+            np.float64 if (double_prec or double_io) else np.float32,
             strt,
             name="strt",
             locat=self.unit_number[0],
@@ -169,6 +226,8 @@ class MfUsgBas(Package):
         self.double_prec = double_prec
         self.double_out = double_out
         self.double_io = double_io
+        # file name -> unit of the name-file entries made for STRT layers
+        self._strt_externals = {}
         self.ihm = ihm
         self.iuihm = iuihm
         self.sy_all = sy_all
@@ -256,6 +315,9 @@ class MfUsgBas(Package):
         # allows turning off package checks when writing files at model level
         if check:
             self.check(f=f"{self.name[0]}.chk", verbose=self.parent.verbose, level=1)
+        # starting heads in the precision USG-T reads; checked (and binary
+        # records written) before the package file is opened
+        strt_entry = self._strt_file_entry()
         # Open file for writing
         f_bas = open(self.fn_path, "w")
         # First line: heading
@@ -306,9 +368,156 @@ class MfUsgBas(Package):
             assert len(str_hnoflo) <= 10, str_hnoflo
         f_bas.write(str_hnoflo + "\n")
         # Starting heads array
-        f_bas.write(self.strt.get_file_entry())
+        if strt_entry is None:
+            strt_entry = self.strt.get_file_entry()
+        f_bas.write(strt_entry)
         # Close file
         f_bas.close()
+
+    def _strt_dtype(self):
+        """np.float64 when DPIN or DPIO is set (IDPIN=1), else np.float32."""
+        return np.float64 if (self.double_prec or self.double_io) else np.float32
+
+    def _strt_copy(self, u2d, dtype):
+        """Copy of a STRT layer in another precision (default format)."""
+        value = u2d.get_value()
+        if isinstance(value, str):
+            value = u2d._array
+        return Util2d(
+            self.parent,
+            u2d.shape,
+            dtype,
+            value,
+            name=u2d.name,
+            cnstnt=u2d.cnstnt,
+            iprn=u2d.iprn,
+            ext_filename=u2d.ext_filename,
+            locat=u2d.locat,
+            bin=u2d.format.binary,
+            how=u2d.how,
+            array_free_format=u2d.format.array_free_format,
+        )
+
+    def _strt_file_entry(self):
+        """STRT records when the stored precision or a REAL*8 binary layer
+        needs them; None when the stored float32 arrays are written as they
+        are (unchanged path)."""
+        dtype = self._strt_dtype()
+        layers = list(self.strt.util_2ds)
+        stored = [np.dtype(u2d.dtype) for u2d in layers]
+        if dtype == np.float32:
+            if all(dt == np.float32 for dt in stored) and not self._strt_externals:
+                return None
+            lossy = False
+            for k, u2d in enumerate(layers):
+                if stored[k] != np.float32:
+                    a = np.asarray(u2d._array, dtype=np.float64)
+                    lossy |= bool(np.any(a.astype(np.float32) != a))
+                    layers[k] = self._strt_copy(u2d, np.float32)
+            for k, u2d in enumerate(layers):
+                if u2d.format.binary and len(u2d.shape) == 1:
+                    # Util2d.write_bin fails on 1-D arrays after opening the
+                    # file: refuse before any file or name-file entry changes
+                    raise NotImplementedError(
+                        f"strt layer {k + 1}: single-precision binary output "
+                        "of a 1-D (unstructured) layer is not implemented; "
+                        "write it as text or set DPIN/DPIO"
+                    )
+            if lossy:
+                warn(
+                    "strt holds values that are not exact in single precision "
+                    "but BAS DPIN/DPIO is not active: written in single "
+                    "precision with the usual single-precision format"
+                )
+            model = self.parent
+            # the entries Util2d makes are found as new (file, unit) pairs:
+            # this relies on Util2d.get_external_cr asking for a new unit
+            # (next_ext_unit) on every write
+            before = set(zip(model.external_fnames, model.external_units))
+            entry = "".join(u2d.get_file_entry() for u2d in layers)
+            # only once every layer is written; the entries Util2d made in
+            # this write (fixed-format binary records) are kept as own
+            made = {
+                fname: unit
+                for fname, unit in zip(model.external_fnames, model.external_units)
+                if (fname, unit) not in before
+            }
+            self._strt_drop_externals()
+            self._strt_externals.update(made)
+            return entry
+        if any(dt != np.float64 for dt in stored):
+            warn(
+                "strt is stored in single precision but BAS DPIN/DPIO is "
+                "active: written in double precision as stored"
+            )
+        for k, u2d in enumerate(layers):
+            if stored[k] != np.float64 or (u2d.format.binary and u2d.vtype == str):
+                layers[k] = self._strt_copy(u2d, np.float64)
+        for u2d in layers:
+            if not u2d.format.binary:
+                u2d.check_real_fields()
+        entry = "".join(
+            self._strt_binary_record(u2d, k)
+            if u2d.format.binary
+            else u2d.get_file_entry()
+            for k, u2d in enumerate(layers)
+        )
+        self._strt_drop_externals(
+            {u2d.model_file_path for u2d in layers if u2d.format.binary}
+        )
+        return entry
+
+    def _strt_drop_externals(self, keep=()):
+        """Remove the name-file entries made for STRT layers whose file is
+        not in keep, so that the name file does not open a file the .bas
+        reads another way or no longer reads. An entry is removed only if
+        the model still has it with the same unit: one that another writer
+        replaced for the same file (Util2d, fixed format) is left."""
+        model = self.parent
+        for fname, unit in list(self._strt_externals.items()):
+            if fname in keep:
+                continue
+            del self._strt_externals[fname]
+            if (fname, unit) in zip(model.external_fnames, model.external_units):
+                model.remove_external(unit=unit)
+
+    def _strt_binary_record(self, u2d, k):
+        """Write a STRT layer as a REAL*8 record (U2DREL8/U1DREL8 binary
+        layout, multiplier applied) and return its control record, on a
+        negative unit registered as DATA(BINARY)."""
+        model = self.parent
+        values = np.asarray(u2d.array, dtype=np.float64)
+        # NCOL and NROW of the layer, as in a head file (1-D: NROW = 1)
+        nrow, ncol = values.shape if values.ndim == 2 else (1, values.size)
+        values = values.ravel()
+        header = BinaryHeader.create(
+            bintype="head",
+            precision="double",
+            kstp=1,
+            kper=1,
+            pertim=0.0,
+            totim=0.0,
+            text="INITIAL HEAD",
+            ncol=ncol,
+            nrow=nrow,
+            ilay=k + 1,
+        )
+        with open(u2d.python_file_path, "wb") as fbin:
+            header.tofile(fbin)
+            values.tofile(fbin)
+        # keep the unit of a file already registered, so that writing the
+        # model again gives the same name file and .bas
+        # (an entry of that name made elsewhere is used but not removed)
+        fname = u2d.model_file_path
+        if fname in model.external_fnames:
+            unit = model.external_units[model.external_fnames.index(fname)]
+        else:
+            unit = model.next_ext_unit()
+            self._strt_externals[fname] = unit
+        model.add_external(fname, unit, binflag=True)
+        if u2d.format.array_free_format:
+            return f"EXTERNAL {-unit:>10d} {'1.0':>15s} (BINARY) -1 #{u2d.name}\n"
+        return f"{-unit:10d}{'1.0':>10s}{'':>20s}{-1:10d} #{u2d.name}\n"
 
     @classmethod
     def load(cls, f, model, ext_unit_dict=None, check=True, **kwargs):
@@ -433,9 +642,31 @@ class MfUsgBas(Package):
         hnoflo = np.float32(line.strip().split()[0])
 
         # dataset 4 -- strt
-        strt = Util3d.load(
-            f, model, (nlay, nrow, ncol), np.float32, "strt", ext_unit_dict
-        )
+        if not (double_prec or double_io):
+            strt = Util3d.load(
+                f, model, (nlay, nrow, ncol), np.float32, "strt", ext_unit_dict
+            )
+        elif nrow is not None:
+            # U2DREL8 (gwf2basu1.f :236)
+            strt = Util3d.load(
+                f, model, (nlay, nrow, ncol), np.float64, "strt", ext_unit_dict
+            )
+        else:
+            # U1DREL8 by layer (gwf2basu1.f :331): binary only on a negative
+            # unit, without the multiplier
+            strt = [
+                Util2d.load(
+                    f,
+                    model,
+                    (1, ncol[k]),
+                    np.float64,
+                    f"strt_Layer_{k}",
+                    ext_unit_dict,
+                    binary_multiplier=False,
+                    binary_negative_unit_only=True,
+                )
+                for k in range(nlay)
+            ]
         if openfile:
             f.close()
 
