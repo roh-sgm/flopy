@@ -14,7 +14,7 @@ import flopy
 from autotest.test_grid_cases import GridCases
 from flopy.discretization.unstructuredgrid import UnstructuredGrid
 from flopy.discretization.vertexgrid import VertexGrid
-from flopy.utils.gridgen import Gridgen, get_ia_from_iac
+from flopy.utils.gridgen import Gridgen, features_to_shapefile, get_ia_from_iac
 
 
 @requires_exe("gridgen")
@@ -134,7 +134,7 @@ def test_add_refinement_feature(function_tmpdir, grid_type):
 
 @pytest.mark.slow
 @requires_exe("mf6", "gridgen")
-@requires_pkg("shapely", "geopandas")
+@requires_pkg("shapely", "geopandas", "pyshp", name_map={"pyshp": "shapefile"})
 def test_mf6disv(function_tmpdir):
     from shapely.geometry import Polygon
 
@@ -584,7 +584,7 @@ def test_mfusg(function_tmpdir):
 
 @pytest.mark.slow
 @requires_exe("mfusg", "gridgen")
-@requires_pkg("shapely")
+@requires_pkg("shapely", "pyshp", name_map={"pyshp": "shapefile"})
 def test_gridgen(function_tmpdir):
     # define the base grid and then create a couple levels of nested
     # refinement
@@ -933,7 +933,7 @@ def test_read_qtg_gnc_dat(function_tmpdir, nrec):
 
 
 @requires_exe("gridgen")
-@requires_pkg("shapely", "geopandas")
+@requires_pkg("shapely", "geopandas", "pyshp", name_map={"pyshp": "shapefile"})
 def test_gnc_data(function_tmpdir):
     g = build_gnc_gridgen(function_tmpdir)
     gnc = g.get_gnc()
@@ -972,7 +972,7 @@ def test_gnc_data(function_tmpdir):
 
 
 @requires_exe("gridgen")
-@requires_pkg("shapely", "geopandas")
+@requires_pkg("shapely", "geopandas", "pyshp", name_map={"pyshp": "shapefile"})
 def test_gridprops_gnc6_disv(function_tmpdir):
     g = build_gnc_gridgen(function_tmpdir)
     gnc = g.get_gnc()
@@ -998,7 +998,7 @@ def test_gridprops_gnc6_disv(function_tmpdir):
 
 
 @requires_exe("gridgen")
-@requires_pkg("shapely", "geopandas")
+@requires_pkg("shapely", "geopandas", "pyshp", name_map={"pyshp": "shapefile"})
 def test_gridprops_gnc6_disu(function_tmpdir):
     # refining a single layer gives a different number of nodes per layer
     g = build_gnc_gridgen(function_tmpdir, layers=[0])
@@ -1023,7 +1023,7 @@ def test_gridprops_gnc6_disu(function_tmpdir):
 
 
 @requires_exe("gridgen")
-@requires_pkg("shapely", "geopandas")
+@requires_pkg("shapely", "geopandas", "pyshp", name_map={"pyshp": "shapefile"})
 def test_gridprops_gnc6_invalid(function_tmpdir):
     g = build_gnc_gridgen(function_tmpdir, nlay=1)
 
@@ -1043,7 +1043,7 @@ def test_gridprops_gnc6_invalid(function_tmpdir):
 
 
 @requires_exe("gridgen")
-@requires_pkg("shapely", "geopandas")
+@requires_pkg("shapely", "geopandas", "pyshp", name_map={"pyshp": "shapefile"})
 def test_gridprops_gnc5(function_tmpdir):
     g = build_gnc_gridgen(function_tmpdir, nlay=1)
     gnc = g.get_gnc()
@@ -1072,7 +1072,7 @@ def test_gridprops_gnc5(function_tmpdir):
 
 @pytest.mark.slow
 @requires_exe("mf6", "gridgen")
-@requires_pkg("shapely", "geopandas")
+@requires_pkg("shapely", "geopandas", "pyshp", name_map={"pyshp": "shapefile"})
 def test_mf6disv_gnc(function_tmpdir):
     g = build_gnc_gridgen(function_tmpdir)
     disv_gridprops = g.get_gridprops_disv()
@@ -1121,7 +1121,7 @@ def test_mf6disv_gnc(function_tmpdir):
 
 @pytest.mark.slow
 @requires_exe("mfusg", "gridgen")
-@requires_pkg("shapely", "geopandas")
+@requires_pkg("shapely", "geopandas", "pyshp", name_map={"pyshp": "shapefile"})
 def test_mfusg_gnc(function_tmpdir):
     g = build_gnc_gridgen(function_tmpdir, nlay=1)
     disu_gridprops = g.get_gridprops_disu5()
@@ -1160,3 +1160,54 @@ def test_mfusg_gnc(function_tmpdir):
     expected = np.genfromtxt(function_tmpdir / "qtg.gnc.dat")
     assert np.array_equal(written[:, :4], expected[:, :4])
     assert np.allclose(written[:, 4:], expected[:, 4:], atol=1e-6)
+
+
+@requires_exe("gridgen")
+@requires_pkg("pyshp", "shapely", name_map={"pyshp": "shapefile"})
+@pytest.mark.parametrize(
+    "xoff, yoff, delr",
+    [(0.0, 0.0, 100.0), (500000.0, 4000000.0, 1.0)],
+    ids=["local", "utm"],
+)
+def test_gridprops_disv_different_layer_cells(function_tmpdir, xoff, yoff, delr):
+    """Layers with the same number of cells but different cells cannot be DISV."""
+    sim = flopy.mf6.MFSimulation(sim_ws=function_tmpdir)
+    gwf = flopy.mf6.ModflowGwf(sim, modelname="m")
+    flopy.mf6.ModflowGwfdis(
+        gwf,
+        nlay=2,
+        nrow=4,
+        ncol=4,
+        delr=delr,
+        delc=delr,
+        top=0.0,
+        botm=[-10.0, -20.0],
+    )
+    gwf.modelgrid.set_coord_info(xoff=xoff, yoff=yoff)
+    g = Gridgen(gwf.modelgrid, model_ws=function_tmpdir)
+    # refine neighboring cells, one in each layer
+    y = yoff + 3.5 * delr
+    g.add_refinement_features([[(xoff + 0.5 * delr, y)]], "point", 1, [0])
+    g.add_refinement_features([[(xoff + 1.5 * delr, y)]], "point", 1, [1])
+    g.build()
+
+    nodelay = g.get_nodelay()
+    assert nodelay[0] == nodelay[1]
+    with pytest.raises(ValueError, match="cells are not the same for all layers"):
+        g.get_gridprops_disv()
+    with pytest.raises(ValueError, match="cells are not the same for all layers"):
+        g.get_gridprops_gnc6(dis_type="disv")
+
+
+@requires_pkg("pyshp", name_map={"pyshp": "shapefile"})
+def test_features_to_shapefile_overwrites(function_tmpdir):
+    import shapefile
+
+    fname = function_tmpdir / "features"
+    features_to_shapefile([(0.0, 0.0), (1.0, 1.0)], "point", fname)
+    features_to_shapefile([(2.0, 3.0)], "point", fname)
+
+    with shapefile.Reader(str(fname)) as r:
+        assert len(r) == 1
+        assert r.shape(0).points == [(2.0, 3.0)]
+        assert r.record(0)["SHAPEID"] == 0
