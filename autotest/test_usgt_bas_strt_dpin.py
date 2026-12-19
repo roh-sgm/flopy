@@ -544,14 +544,6 @@ def test_bas_strt_double_without_dpin_written_single(function_tmpdir, grid, bina
     bas.double_prec = False
     if binary:
         bas.strt.util_2ds[0].format.binary = True
-    if grid == "disu" and binary:
-        # Util2d.write_bin cannot write a 1-D array (separate item):
-        # refused before any file is written
-        with pytest.raises(NotImplementedError, match="1-D"):
-            bas.write_file(check=False)
-        assert not list(Path(function_tmpdir).glob("*.bas"))
-        assert not list(Path(function_tmpdir).glob("strt*"))
-        return
     with pytest.warns(UserWarning, match="not exact"):
         _write_nam_and_bas(m)
     assert bas.strt.dtype == np.float64
@@ -805,11 +797,15 @@ def _entry_removed_when_layer_leaves(ws, grid, variant, fmt):
     _assert_nam_matches_bas(ws)
     _leave_binary(m, variant)
     if grid == "disu" and variant == "dpin_off":
-        # item (b): refused, the entry stays
-        with pytest.raises(NotImplementedError, match="1-D"):
+        # the layer stays binary, now a REAL*4 record (U1DREL) in the same
+        # file and on the same unit: the entry stays
+        entries = list(zip(m.external_fnames, m.external_units))
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
             _write_nam_and_bas(m)
-        assert len(m.external_fnames) == 1
+        assert list(zip(m.external_fnames, m.external_units)) == entries
         _assert_nam_matches_bas(ws)
+        assert (ws / "strt_layer_1.ref").stat().st_size == 44 + 3 * 4
         return
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
@@ -974,10 +970,10 @@ def test_bas_strt_single_dpin_on_then_off_entries(function_tmpdir, grid, fmt):
 
 
 @pytest.mark.parametrize("fmt", ["free", "fixed"])
-def test_bas_strt_disu_single_binary_refused_before_writing(function_tmpdir, fmt):
+def test_bas_strt_disu_single_binary_after_double(function_tmpdir, fmt):
     """Finding A: DISU, a binary layer written as REAL*8, then DPIN off.
-    The single-precision copy cannot be written (Util2d.write_bin, 1-D):
-    refused before the .ref, the .bas or the name-file entries change."""
+    The single-precision copy is written as a REAL*4 record (U1DREL) in
+    the same file, on the same unit: the name file does not change."""
     m = _flopy_model(function_tmpdir, "disu")
     m.array_free_format = fmt == "free"
     bas = _bas(m, "disu", ifrefm=(fmt == "free"), double_prec=True)
@@ -987,14 +983,21 @@ def test_bas_strt_disu_single_binary_refused_before_writing(function_tmpdir, fmt
     before = [(function_tmpdir / f).read_bytes() for f in files]
     entries = list(zip(m.external_fnames, m.external_units))
     bas.double_prec = False
-    with pytest.raises(NotImplementedError, match="1-D"):
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", UserWarning)
-            bas.write_file(check=False)
-    assert [(function_tmpdir / f).read_bytes() for f in files] == before
+    with pytest.warns(UserWarning, match="not exact"):
+        _write_nam_and_bas(m)
+    after = [(function_tmpdir / f).read_bytes() for f in files]
+    assert after[0] == before[0]
     assert list(zip(m.external_fnames, m.external_units)) == entries
+    unit = entries[0][1]
+    record = after[1].decode().splitlines()[-1]
+    if fmt == "free":
+        assert record.split()[:2] == ["EXTERNAL", str(-unit)], record
+    else:
+        assert int(record[:10]) == -unit, record
+    raw = after[2]
+    assert len(raw) == 44 + 3 * 4, len(raw)
     np.testing.assert_array_equal(
-        _read_bin8(function_tmpdir / "strt_layer_1.ref"), STRT
+        np.frombuffer(raw[44:], dtype="<f4"), STRT.astype(np.float32)
     )
 
 
