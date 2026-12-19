@@ -1,0 +1,436 @@
+name: UZF diag (temporary)
+
+# Temporary diagnostic workflow, not for merging. It reproduces the intermittent
+# SIGSEGV of the MODFLOW 6 Fortran unit test UzfCellGroup seen in the "Build MF6"
+# step of commit.yml on Windows and tries to symbolize the backtrace.
+# The same tester.exe runs with two PATHs: "ci" (the PATH that "pixi run" gives,
+# as in commit.yml) and "clean" (the gfortran toolchain first, never through
+# "pixi run"). The main reproduction is "meson test --repeat" in parallel, as in
+# the CI; serial loops of tester.exe are secondary.
+
+on:
+  push:
+    branches:
+      - diag/uzfcellgroup-win*
+  workflow_dispatch:
+    inputs:
+      blocks:
+        description: Blocks of "meson test --repeat" per PATH mode and kind
+        default: "10"
+      repeat:
+        description: Value of --repeat in each block (meson stops a block at its first failure)
+        default: "20"
+      iterations:
+        description: Serial runs of "tester UzfCellGroup" per PATH mode
+        default: "300"
+      full_runs:
+        description: Serial runs of "tester" (all suites) per PATH mode
+        default: "5"
+      gdb_max:
+        description: Maximum gdb attempts to catch the crash
+        default: "40"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: uzf-diag-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  diag:
+    name: UzfCellGroup gcc ${{ matrix.gcc }}
+    runs-on: windows-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        gcc: [ 13, 15 ]
+    defaults:
+      run:
+        shell: bash -l {0}
+    env:
+      MF6_SHA: 46aa862e3612fc5c927a91008c8887d88b70402d
+      BLOCKS: ${{ inputs.blocks || '10' }}
+      REPEAT: ${{ inputs.repeat || '20' }}
+      ITER: ${{ inputs.iterations || '300' }}
+      FULL_RUNS: ${{ inputs.full_runs || '5' }}
+      GDB_MAX: ${{ inputs.gdb_max || '40' }}
+    steps:
+      - name: Checkout MODFLOW 6
+        uses: actions/checkout@v7
+        with:
+          repository: MODFLOW-ORG/modflow6
+          ref: ${{ env.MF6_SHA }}
+          path: modflow6
+
+      - name: Setup GNU Fortran
+        uses: fortran-lang/setup-fortran@v1
+        with:
+          compiler: gcc
+          version: ${{ matrix.gcc }}
+
+      - name: Setup pixi
+        uses: prefix-dev/setup-pixi@v0.11.3
+        with:
+          pixi-version: v0.82.1
+          manifest-path: modflow6/pixi.toml
+
+      - name: Install dependencies (as commit.yml)
+        working-directory: modflow6
+        run: pixi add h5py scikit-learn
+
+      - name: Build tester
+        working-directory: modflow6
+        run: |
+          set -euo pipefail
+          pixi run meson setup builddir --buildtype=debugoptimized -Dunit_tests=enabled --prefix=$(pwd) --libdir=bin
+          pixi run meson compile -C builddir autotest/tester
+          ls -l builddir/autotest
+
+      - name: Record toolchain, PATHs and runtime DLLs
+        working-directory: modflow6
+        run: |
+          set -euo pipefail
+          WS=$(cygpath -u "$GITHUB_WORKSPACE")
+          OUT="$WS/uzf-diag-out"
+          mkdir -p "$OUT/runs" "$OUT/dlls" "$OUT/gdb" "$OUT/meson"
+          TESTER="$WS/modflow6/builddir/autotest/tester.exe"
+          GCC_BIN=$(cd "$(dirname "$(gfortran -print-libgcc-file-name)")/../../../../bin" && pwd)
+          PIXI_PREFIX=$(cygpath -u "$(pixi run printenv CONDA_PREFIX | tr -d '\r')")
+          PATH_CI=$(pixi run printenv PATH | tr -d '\r')
+          PATH_CLEAN="$GCC_BIN:/usr/bin:/c/Windows/System32:/c/Windows"
+          # meson needs the pixi python; its folders go last so that the gfortran
+          # runtime DLLs are found first in GCC_BIN (checked with ldd below)
+          PATH_CLEAN_MESON="$PATH_CLEAN:$PIXI_PREFIX/Library/bin:$PIXI_PREFIX/Scripts:$PIXI_PREFIX"
+          MESON=$(PATH="$PATH_CI" command -v meson)
+          {
+            echo "MF6_DIR=$WS/modflow6"
+            echo "OUT=$OUT"
+            echo "TESTER=$TESTER"
+            echo "GCC_BIN=$GCC_BIN"
+            echo "PIXI_PREFIX=$PIXI_PREFIX"
+            echo "PATH_CI=$PATH_CI"
+            echo "PATH_CLEAN=$PATH_CLEAN"
+            echo "PATH_CLEAN_MESON=$PATH_CLEAN_MESON"
+            echo "MESON=$MESON"
+          } >> "$GITHUB_ENV"
+          cp "$TESTER" "$OUT/"
+          {
+            echo "== gfortran --version"; gfortran --version
+            echo "== which -a"; which -a gfortran gcc gdb addr2line objdump nm ldd || true
+            echo "== GCC_BIN=$GCC_BIN"; ls -l "$GCC_BIN"/gdb* "$GCC_BIN"/addr2line* || true
+            echo "== PIXI_PREFIX=$PIXI_PREFIX"
+            echo "== MESON=$MESON"
+            echo "== PATH_CI"; echo "$PATH_CI" | tr ':' '\n'
+            echo "== PATH_CLEAN_MESON"; echo "$PATH_CLEAN_MESON" | tr ':' '\n'
+            echo "== DLL imports of tester.exe"; objdump -p "$TESTER" | grep "DLL Name" || true
+          } > "$OUT/toolchain.txt" 2>&1
+          nm "$TESTER" > "$OUT/tester.nm" 2>&1 || true
+          for d in "$GCC_BIN" /c/mingw64/bin "$PIXI_PREFIX/Library/bin" "$PIXI_PREFIX/Library/mingw-w64/bin" "$PIXI_PREFIX"; do
+            label=$(echo "$d" | tr '/:' '__')
+            for f in libgfortran-5.dll libgcc_s_seh-1.dll libquadmath-0.dll libwinpthread-1.dll; do
+              if [ -f "$d/$f" ]; then
+                mkdir -p "$OUT/dlls/$label"
+                cp "$d/$f" "$OUT/dlls/$label/"
+                sha256sum "$d/$f"
+              fi
+            done
+          done > "$OUT/dll_sha256.txt" 2>&1
+          PATH="$PATH_CI" ldd "$TESTER" > "$OUT/ldd_ci.txt" 2>&1 || true
+          PATH="$PATH_CLEAN" ldd "$TESTER" > "$OUT/ldd_clean.txt" 2>&1 || true
+          PATH="$PATH_CLEAN_MESON" ldd "$TESTER" > "$OUT/ldd_clean_meson.txt" 2>&1 || true
+          cat "$OUT/toolchain.txt" "$OUT/dll_sha256.txt"
+          for m in ci clean clean_meson; do echo "== ldd ($m)"; cat "$OUT/ldd_$m.txt"; done
+
+      - name: Reproduce with meson test --repeat (parallel, as in the CI)
+        run: |
+          set -uo pipefail
+          cd "$MF6_DIR"
+          echo "mode,kind,iter,rc" > "$OUT/runs.csv"
+          for b in $(seq 1 "$BLOCKS"); do
+            for kind in suite uzf; do
+              if [ "$kind" = uzf ]; then sel=UzfCellGroup; else sel=""; fi
+              for mode in ci clean; do
+                base="$OUT/meson/${mode}_${kind}_${b}"
+                if [ "$mode" = ci ]; then
+                  pixi run meson test --verbose --no-rebuild -C builddir --repeat "$REPEAT" $sel > "$base.txt" 2>&1
+                  rc=$?
+                  p=$PATH_CI
+                else
+                  PATH="$PATH_CLEAN_MESON" "$MESON" test --verbose --no-rebuild -C builddir --repeat "$REPEAT" $sel > "$base.txt" 2>&1
+                  rc=$?
+                  p=$PATH_CLEAN_MESON
+                fi
+                echo "$mode,meson-$kind,$b,$rc" >> "$OUT/runs.csv"
+                cp builddir/meson-logs/testlog.txt "${base}_testlog.txt" || true
+                if [ "$rc" -ne 0 ]; then
+                  PATH="$p" ldd "$TESTER" > "$base.ldd" 2>&1 || true
+                  echo "::warning::fail mode=$mode kind=meson-$kind block=$b rc=$rc"
+                fi
+              done
+            done
+          done
+
+      - name: Serial loops of tester.exe (secondary)
+        run: |
+          set -uo pipefail
+          cd "$MF6_DIR/builddir"
+          run() {
+            local mode=$1 kind=$2 it=$3 p out rc
+            shift 3
+            if [ "$mode" = ci ]; then p=$PATH_CI; else p=$PATH_CLEAN; fi
+            out=$(PATH="$p" /usr/bin/timeout 600 "$TESTER" "$@" 2>&1)
+            rc=$?
+            echo "$mode,$kind,$it,$rc" >> "$OUT/runs.csv"
+            if [ "$rc" -ne 0 ]; then
+              printf '%s\n' "$out" > "$OUT/runs/${mode}_${kind}_${it}.log"
+              PATH="$p" ldd "$TESTER" > "$OUT/runs/${mode}_${kind}_${it}.ldd" 2>&1 || true
+              echo "::warning::fail mode=$mode kind=$kind iter=$it rc=$rc"
+            fi
+          }
+          for i in $(seq 1 "$ITER"); do
+            run ci serial-uzf "$i" UzfCellGroup
+            run clean serial-uzf "$i" UzfCellGroup
+          done
+          for i in $(seq 1 "$FULL_RUNS"); do
+            run ci serial-all "$i"
+            run clean serial-all "$i"
+          done
+
+      - name: Summary
+        if: always()
+        run: |
+          set -uo pipefail
+          {
+            echo "== runs and failures by mode and kind (a meson block stops at its first failure)"
+            awk -F, 'NR>1 {n[$1" "$2]++; if ($4 != 0) f[$1" "$2]++} END {for (k in n) printf "%s: %d failed / %d\n", k, f[k]+0, n[k]}' "$OUT/runs.csv" | sort
+            echo "== exit codes of failures"
+            awk -F, 'NR>1 && $4 != 0 {print $1" "$2" rc="$4}' "$OUT/runs.csv" | sort | uniq -c
+          } | tee "$OUT/summary.txt"
+          cat "$OUT/summary.txt" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Symbolize the gfortran backtraces
+        if: always()
+        run: |
+          set -uo pipefail
+          cat > "$OUT/symbolize.py" <<'PY'
+          """Translate gfortran backtrace addresses of the failures into module+offset and symbols.
+
+          gfortran on Windows prints only the low 32 bits of each address. The bases come from
+          the ldd run made right after each failure (a DLL keeps its base until reboot).
+          Usage: python symbolize.py GCC_BIN CYGPATH OUT
+          """
+
+          import glob
+          import os
+          import re
+          import struct
+          import subprocess
+          import sys
+
+          M32 = 0xFFFFFFFF
+
+
+          def run(*args):
+              try:
+                  return subprocess.run(args, capture_output=True, text=True, errors="replace").stdout
+              except OSError as err:
+                  return "(cannot run %s: %s)" % (args[0], err)
+
+
+          def pe_info(path):
+              """ImageBase, SizeOfImage and sorted (rva, name) exports of a PE32+ file."""
+              data = open(path, "rb").read()
+              pe = struct.unpack_from("<I", data, 0x3C)[0]
+              nsec = struct.unpack_from("<H", data, pe + 6)[0]
+              optsize = struct.unpack_from("<H", data, pe + 20)[0]
+              opt = pe + 24
+              if struct.unpack_from("<H", data, opt)[0] != 0x20B:
+                  raise ValueError("not PE32+")
+              image_base = struct.unpack_from("<Q", data, opt + 24)[0]
+              size_of_image = struct.unpack_from("<I", data, opt + 56)[0]
+              exp_rva, exp_size = struct.unpack_from("<II", data, opt + 112)
+              secs = []
+              for i in range(nsec):
+                  s = opt + optsize + 40 * i
+                  vsize, va, rawsize, rawptr = struct.unpack_from("<IIII", data, s + 8)
+                  secs.append((va, max(vsize, rawsize), rawptr))
+
+              def off(rva):
+                  for va, size, rawptr in secs:
+                      if va <= rva < va + size:
+                          return rawptr + rva - va
+                  raise ValueError(hex(rva))
+
+              exports = []
+              if exp_rva:
+                  e = off(exp_rva)
+                  nfun, nnames, afun, anames, aord = struct.unpack_from("<IIIII", data, e + 20)
+                  funcs = struct.unpack_from("<%dI" % nfun, data, off(afun))
+                  for i in range(nnames):
+                      name_rva = struct.unpack_from("<I", data, off(anames) + 4 * i)[0]
+                      ordinal = struct.unpack_from("<H", data, off(aord) + 2 * i)[0]
+                      n = off(name_rva)
+                      name = data[n : data.index(b"\0", n)].decode("ascii", "replace")
+                      rva = funcs[ordinal]
+                      if not (exp_rva <= rva < exp_rva + exp_size):  # skip forwarders
+                          exports.append((rva, name))
+              exports.sort()
+              return image_base, size_of_image, exports
+
+
+          def nearest_export(exports, rva):
+              best = None
+              for erva, name in exports:
+                  if erva <= rva:
+                      best = (erva, name)
+                  else:
+                      break
+              return "%s+0x%x" % (best[1], rva - best[0]) if best else "?"
+
+
+          def parse_ldd(path, cyg):
+              mods = []
+              for line in open(path, errors="replace"):
+                  m = re.search(r"=>\s+(\S.*?)\s+\((0x[0-9a-fA-F]+)\)", line)
+                  if m:
+                      mods.append((run(cyg, "-w", m.group(1)).strip(), int(m.group(2), 16)))
+              return mods
+
+
+          def parse_backtraces(path):
+              """List of backtraces, each a list of (frame, low32 address)."""
+              traces, cur = [], None
+              for line in open(path, errors="replace"):
+                  if "Backtrace for this error" in line:
+                      cur = []
+                      traces.append(cur)
+                      continue
+                  m = re.match(r"\s*#(\d+)\s+0x([0-9a-fA-F]+)", line)
+                  if m and cur is not None:
+                      cur.append((int(m.group(1)), int(m.group(2), 16)))
+              return [t for t in traces if t]
+
+
+          def addr2line(tool, exe, vma):
+              out = run(tool, "-f", "-i", "-C", "-e", exe, hex(vma)).strip().splitlines()
+              return " / ".join(out) if out else "?"
+
+
+          def tester_base(frames, tester, tool, image_base, size):
+              """Find the 64 KiB aligned low32 base of tester.exe from its startup frames."""
+              syms = {}
+              for line in run(os.path.join(os.path.dirname(tool), "nm.exe"), tester).splitlines():
+                  p = line.split()
+                  if len(p) == 3 and p[2] in ("mainCRTStartup", "__tmainCRTStartup", "main"):
+                      syms[p[2]] = int(p[0], 16) - image_base
+              for _, a in reversed(frames):
+                  for name, rva in syms.items():
+                      for k in range(-2, 3):
+                          c = (((a - rva) & ~0xFFFF) + k * 0x10000) & M32
+                          o = (a - c) & M32
+                          if o < size and addr2line(tool, tester, image_base + o).split(" / ")[0] == name:
+                              return c
+              return None
+
+
+          def main():
+              gcc_bin, cyg, out = sys.argv[1:4]
+              tool = os.path.join(gcc_bin, "addr2line.exe")
+              tester = os.path.join(out, "tester.exe")
+              t_base, t_size, _ = pe_info(tester)
+              report = []
+              logs = sorted(glob.glob(os.path.join(out, "runs", "*.log")))
+              logs += sorted(glob.glob(os.path.join(out, "meson", "*_testlog.txt")))
+              for log in logs:
+                  traces = parse_backtraces(log)
+                  if not traces:
+                      continue
+                  ldd = re.sub(r"(_testlog\.txt|\.log)$", ".ldd", log)
+                  mods = []
+                  for path, base in parse_ldd(ldd, cyg) if os.path.exists(ldd) else []:
+                      try:
+                          ib, size, exports = pe_info(path)
+                      except Exception as err:  # noqa: BLE001
+                          report.append("  cannot read %s: %s" % (path, err))
+                          continue
+                      mods.append((path, base, size, exports))
+                  report.append("== %s (ldd: %s)" % (os.path.basename(log), os.path.exists(ldd)))
+                  for trace in traces:
+                      unknown = [f for f in trace if not any(((f[1] - (b & M32)) & M32) < s for _, b, s, _ in mods)]
+                      tb = tester_base(unknown, tester, tool, t_base, t_size) if unknown else None
+                      report.append("  tester.exe low32 base: %s" % (hex(tb) if tb is not None else "not found"))
+                      for frame, a in trace:
+                          where = "?"
+                          for path, base, size, exports in mods:
+                              o = (a - (base & M32)) & M32
+                              if o < size:
+                                  where = "%s+0x%x %s" % (os.path.basename(path), o, nearest_export(exports, o))
+                                  break
+                          else:
+                              if tb is not None and ((a - tb) & M32) < t_size:
+                                  o = (a - tb) & M32
+                                  where = "tester.exe+0x%x %s" % (o, addr2line(tool, tester, t_base + o))
+                          report.append("  #%-3d 0x%08x  %s" % (frame, a, where))
+              text = "\n".join(report) if report else "no gfortran backtraces found in the failure logs"
+              open(os.path.join(out, "symbolized.txt"), "w").write(text + "\n")
+              print(text)
+
+
+          if __name__ == "__main__":
+              main()
+          PY
+          PATH="$PATH_CI" "$PIXI_PREFIX/python.exe" "$(cygpath -w "$OUT/symbolize.py")" \
+            "$(cygpath -w "$GCC_BIN")" "$(cygpath -w "$(command -v cygpath)")" "$(cygpath -w "$OUT")" \
+            || echo "symbolize.py failed; inputs stay in the artifact"
+          if [ -f "$OUT/symbolized.txt" ]; then
+            { echo '```'; head -n 200 "$OUT/symbolized.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Catch the crash under gdb
+        run: |
+          set -uo pipefail
+          cd "$MF6_DIR/builddir"
+          nci=$(awk -F, 'NR>1 && $1=="ci" && $4 != 0' "$OUT/runs.csv" | wc -l)
+          nclean=$(awk -F, 'NR>1 && $1=="clean" && $4 != 0' "$OUT/runs.csv" | wc -l)
+          if [ "$nci" -eq 0 ] && [ "$nclean" -eq 0 ]; then
+            echo "no failures, gdb not run" | tee "$OUT/gdb/README.txt"
+            exit 0
+          fi
+          if [ "$nci" -gt 0 ]; then mode=ci; p=$PATH_CI; else mode=clean; p=$PATH_CLEAN; fi
+          GDB=""
+          for c in "$GCC_BIN/gdb.exe" /c/mingw64/bin/gdb.exe; do
+            if [ -x "$c" ]; then GDB=$c; break; fi
+          done
+          if [ -z "$GDB" ]; then
+            echo "gdb not found in $GCC_BIN nor /c/mingw64/bin" | tee "$OUT/gdb/README.txt"
+            exit 0
+          fi
+          echo "mode=$mode gdb=$GDB" | tee "$OUT/gdb/README.txt"
+          "$GDB" --version | tee -a "$OUT/gdb/README.txt"
+          for k in $(seq 1 "$GDB_MAX"); do
+            PATH="$p" /usr/bin/timeout 600 "$GDB" -batch \
+              -ex "set pagination off" \
+              -ex run \
+              -ex bt \
+              -ex "bt full" \
+              -ex "info sharedlibrary" \
+              -ex "info registers" \
+              -ex 'x/12i $pc' \
+              --args "$TESTER" UzfCellGroup > "$OUT/gdb/attempt_${k}.txt" 2>&1
+            if grep -q "SIGSEGV" "$OUT/gdb/attempt_${k}.txt"; then
+              echo "crash caught on attempt $k" | tee -a "$OUT/gdb/README.txt"
+              cat "$OUT/gdb/attempt_${k}.txt"
+              exit 0
+            fi
+          done
+          echo "no crash under gdb in $GDB_MAX attempts" | tee -a "$OUT/gdb/README.txt"
+
+      - name: Upload diagnostics
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: uzf-diag-gcc${{ matrix.gcc }}
+          path: uzf-diag-out
+          retention-days: 14
