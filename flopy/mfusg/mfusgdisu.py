@@ -3,6 +3,8 @@ mfdisu module.  Contains the MfUsgDisU class. Note that the user can access
 the MfUsgDisU class as `flopy.mfusg.MfUsgDisU`.
 """
 
+import warnings
+
 import numpy as np
 
 from ..discretization.unstructuredgrid import UnstructuredGrid
@@ -25,6 +27,34 @@ from .mfusgdis import (
 
 ITMUNI = {"u": 0, "s": 1, "m": 2, "h": 3, "d": 4, "y": 5}
 LENUNI = {"u": 0, "f": 1, "m": 2, "c": 3}
+
+_IDSYMRD_MATRIX_MSG = (
+    "IDSYMRD = 1 with CLN or with GNC with ISYMGNCn = 0: USG-T 2.7.0 and "
+    "2.8.1 can distribute the symmetric connection arrays (IVC, CL1, CL2, "
+    "FAHL, ANGLEX, KSAT) wrongly (the run stops, or gives wrong results "
+    "without a message); use IDSYMRD = 0"
+)
+
+
+def _connection_array_size(dis):
+    """Number of values of a connection array (IVC, FAHL, ANGLEX, KSAT):
+    NJAGS = (NJAG - NODES) / 2 when ``dis.idsymrd`` is 1, NJAG otherwise."""
+    if getattr(dis, "idsymrd", 0) == 1:
+        return (dis.njag - dis.nodes) // 2
+    return dis.njag
+
+
+def _gnc_isymgncn(filename):
+    """ISYMGNCn (6th value of item 1) of a GNC file; None if it cannot be
+    read."""
+    try:
+        with open(filename, errors="replace") as f:
+            for line in f:
+                if line.strip() and not line.lstrip().startswith("#"):
+                    return int(line.split()[5])
+    except (OSError, IndexError, ValueError):
+        return None
+    return None
 
 
 class MfUsgDisU(Package):
@@ -90,6 +120,35 @@ class MfUsgDisU(Package):
         organize. Only the non-zero upper triangular items of each row are
         read in sequence for all symmetric matrices.
         (default is 0).
+        With idsymrd = 1, IVC, CL1, CL2 and FAHL here, ANGLEX and KSAT of
+        the LPF and BCF packages and ANGLEX of the BCT package have
+        njags = (njag - nodes) / 2 values. The k-th value belongs to the
+        k-th connection (n, m) with m > n, taking n = 1 to nodes and,
+        within node n, the order of JA (not the order of the node numbers).
+        To write the same model with idsymrd = 0, give each array njag
+        values in the order of JA: USG-T uses only the entries with m > n
+        of IVC, FAHL, ANGLEX and KSAT (the entries with m < n and the
+        diagonal entries are read but not used), and CL12 takes CL1 for
+        the entries with m > n (upper triangle) and CL2 for the entries
+        with m < n (lower triangle). FloPy does not convert between the
+        two forms.
+        With CLN, or with GNC with ISYMGNCn = 0, USG-T 2.7.0 and 2.8.1 can
+        distribute the symmetric arrays wrongly: the run stops, or gives
+        wrong results without a message. ``write_file`` then raises
+        NotImplementedError (use idsymrd = 0) and ``load`` warns. The
+        check also refuses two cases that the engine reads correctly: GNC
+        with ISYMGNCn = 0 that adds no connection, and CL1, CL2 and FAHL
+        given as CONSTANT with CLN. ``load`` warns only when it gets
+        ``ext_unit_dict``. It reads ISYMGNCn as the sixth value of the
+        first line of the GNC file that is not blank and does not start
+        with "#", split at blanks, as ``MfUsgGnc.load`` reads item 1; a
+        GNC file it cannot read that way (commas, a short item 1) gives
+        no warning, and ``MfUsgGnc.load`` does not load it either.
+        Limit: the check is made when the DISU file is written. Writing
+        other packages without DISU does not make it, and ``write_input``
+        writes the packages placed before DISU (for example a CLN package
+        added first) before it raises. The check may move to the writing
+        of the whole model later.
     laycbd : int or array of ints (nlay), optional
         An array of flags indicating whether or not a layer has a Quasi-3D
         confining bed below it. 0 indicates no confining bed, and not zero
@@ -139,6 +198,7 @@ class MfUsgDisU(Package):
         to node n.  Note that if the CLN Process is active, the connection
         between two CLN cells has IVC = 2 and the connection between a CLN
         cell and a GWF cell has IVC = 3.
+        ivc has njag values, or njags values if idsymrd = 1.
         (default is None.  ivc must be provided if ivsd = 1)
     cl1 : float or array of floats
         is the perpendicular length between the center of a node (node 1) and
@@ -392,7 +452,7 @@ class MfUsgDisU(Package):
                 raise Exception("ivc must be provided if ivsd is 1.")
             self.ivc = Util2d(
                 model,
-                (self.njag,),
+                (_connection_array_size(self),),
                 np.int32,
                 ivc,
                 name="ivc",
@@ -704,7 +764,8 @@ class MfUsgDisU(Package):
         if ivsd == 1:
             if model.verbose:
                 print("   loading IVC...")
-            ivc = Util2d.load(f, model, (njag,), np.int32, "ivc", ext_unit_dict)
+            n = njags if idsymrd == 1 else njag
+            ivc = Util2d.load(f, model, (n,), np.int32, "ivc", ext_unit_dict)
             if model.verbose:
                 print(f"   IVC {ivc}")
 
@@ -784,6 +845,13 @@ class MfUsgDisU(Package):
                 ext_unit_dict, filetype=cls._ftype()
             )
 
+        if idsymrd == 1 and ext_unit_dict is not None:
+            entries = [e for e in ext_unit_dict.values() if hasattr(e, "filetype")]
+            if any(e.filetype == "CLN" for e in entries) or any(
+                e.filetype == "GNC" and _gnc_isymgncn(e.filename) == 0 for e in entries
+            ):
+                warnings.warn(_IDSYMRD_MATRIX_MSG, UserWarning, stacklevel=2)
+
         # create dis object instance
         disu = cls(
             model,
@@ -832,6 +900,12 @@ class MfUsgDisU(Package):
         trtoss = _trtoss_array(self.trtoss, self.nper, exact=False)
         steady = _check_period_types(self.steady.array, trtoss, self.nper, exact=False)
         flags = _period_flags(steady, trtoss)
+        if self.idsymrd == 1:
+            gnc = self.parent.get_package("GNC")
+            if self.parent.get_package("CLN") is not None or (
+                gnc is not None and gnc.isymgncn == 0
+            ):
+                raise NotImplementedError(_IDSYMRD_MATRIX_MSG)
 
         # Open file for writing
         f_dis = open(self.fn_path, "w")

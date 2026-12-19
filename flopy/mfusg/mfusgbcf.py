@@ -25,6 +25,7 @@ from ._tabrich import (
     write_tabrich,
 )
 from .mfusg import MfUsg
+from .mfusgdisu import _connection_array_size
 
 _RICHARDS_NAMES = ("alpha", "beta", "sr", "brook", "bp")
 
@@ -159,7 +160,7 @@ class MfUsgBcf(ModflowBcf):
         is directly input for the nodal connections. The easiest input format
         is to provide the hydraulic conductivity or transmissivity values to
         the cells using a zero value for IKCFLAG.
-    anglex : float or array of floats (njag)
+    anglex : float or array of floats (njag, or njags if idsymrd = 1 in DISU)
         is the angle (in radians) between the horizontal x-axis and the outward
         normal to the face between a node and its connecting nodes. The angle
         varies between zero and 6.283185 (two pi being 360 degrees).
@@ -183,7 +184,7 @@ class MfUsgBcf(ModflowBcf):
     wetdry : float
         a combination of the wetting threshold and a flag to indicate which
         neighboring cells can cause a cell to become wet (default is -0.01)
-    ksat : float or array of floats (njag)
+    ksat : float or array of floats (njag, or njags if idsymrd = 1 in DISU)
         inter-block saturated hydraulic conductivity or transmissivity
         (if IKCFLAG = 1) or the inter-block conductance (if IKCFLAG = - 1)
         of the connection between nodes n and m. Read for unstructured grids
@@ -344,7 +345,7 @@ class MfUsgBcf(ModflowBcf):
         self.ksat = ksat
 
         if not structured:
-            njag = dis.njag
+            njag = _connection_array_size(dis)
             self.anglex = Util2d(
                 model, (njag,), np.float32, anglex, "anglex", locat=self.unit_number[0]
             )
@@ -594,7 +595,7 @@ class MfUsgBcf(ModflowBcf):
         dis = model.get_package("DIS")
         if dis is None:
             dis = model.get_package("DISU")
-            njag = dis.njag
+            njag = _connection_array_size(dis)
 
         # Item 1: ipakcb, HDRY, IWDFLG, WETFCT, IWETIT, IHDWET, IKVFLAG, <IKCFLAG>
         if model.verbose:

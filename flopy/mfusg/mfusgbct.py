@@ -17,6 +17,7 @@ from ..utils.utils_def import (
     type_from_iterable,
 )
 from .mfusg import MfUsg
+from .mfusgdisu import _connection_array_size
 
 
 class MfUsgBct(Package):
@@ -79,7 +80,7 @@ class MfUsgBct(Package):
         is the porosity of the porous medium
     bulkd : float or array of floats (nlay, nrow, ncol), default is 157.0
         is the bulk density of the porous medium
-    anglex : float or array of floats (njag)
+    anglex : float or array of floats (njag, or njags if idsymrd = 1 in DISU)
         is the angle (in radians) between the horizontal x-axis and the outward
         normal to the face between a node and its connecting nodes. The angle
         varies between zero and 6.283185 (two pi being 360 degrees).
@@ -512,7 +513,7 @@ class MfUsgBct(Package):
             )
 
         if not structured and self.idisp:
-            njag = self.parent.get_package("DISU").njag
+            njag = _connection_array_size(self.parent.get_package("DISU"))
             self.anglex = Util2d(model, (njag,), np.float32, anglex, name="anglex")
 
         if self.idisp == 1:
@@ -1391,7 +1392,7 @@ class MfUsgBct(Package):
         dis = model.get_package("DIS")
         if dis is None:
             dis = model.get_package("DISU")
-            njag = dis.njag
+            njag = _connection_array_size(dis)
 
         if model.verbose:
             print("loading bct package file...")
