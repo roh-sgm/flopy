@@ -831,9 +831,9 @@ def _fixed_format_model(ws):
 
 
 def test_series_fixed_format_model(function_tmpdir):
-    """E/S with a structured model in fixed format: the RTS file loads back
-    with the number of zones of the RCH loaded from the fixed-format files,
-    and is written back the same."""
+    """E/S with a structured model in fixed format: MfUsg.load loads the RTS
+    file as a package with the number of zones of the RCH loaded from the
+    fixed-format files, and it is written back the same."""
     ws = function_tmpdir / "a"
     ml = _fixed_format_model(ws)
     _cls("rts")(ml, data=DATA["rts"])
@@ -841,9 +841,8 @@ def test_series_fixed_format_model(function_tmpdir):
     assert "FREE" not in (ws / "t.bas").read_text().upper()
     assert (ws / "t.rts").read_text() == TEXT["rts"]
     ml2 = MfUsg.load("t.nam", model_ws=str(ws), check=False)
-    assert not ml2.free_format_input and ml2.get_package("RTS") is None
-    with pytest.warns(UserWarning, match="rewritten"):
-        rts = _cls("rts").load(str(ws / "t.rts"), ml2)
+    rts = ml2.get_package("RTS")
+    assert not ml2.free_format_input and rts is not None
     np.testing.assert_array_equal(rts.data, DATA["rts"])
     ml2.change_model_ws(str(function_tmpdir / "b"))
     ml2.write_input()

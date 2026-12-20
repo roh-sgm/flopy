@@ -8,7 +8,7 @@ from inspect import getfullargspec
 from os import PathLike, curdir
 from pathlib import PurePosixPath, PureWindowsPath
 from typing import Union
-from warnings import warn
+from warnings import catch_warnings, filterwarnings, warn
 
 import numpy as np
 
@@ -70,7 +70,9 @@ class MfUsg(Modflow):
     as an absolute reference, so the model still depends on that file.
     An MfUsgRts or MfUsgEvs package in the model takes the place of the entry
     of its type: that entry is then neither written nor copied (it stays in
-    ``preserved_nam_entries``).
+    ``preserved_nam_entries``). :meth:`load` loads the entry as that package
+    when it can (see load_only there) and does not keep it in
+    ``preserved_nam_entries``; the others stay opaque.
 
     Examples
     --------
@@ -562,9 +564,18 @@ class MfUsg(Modflow):
             One package can also be specified, e.g. "rch". Default is None,
             which attempts to load all files. An empty list [] will not load
             any additional packages than is necessary. At a minimum, "dis" or
-            "disu" is always loaded. "RTS" and "EVS" are accepted but do not
-            load MfUsgRts or MfUsgEvs: the entries stay opaque (see Notes of
-            the class); load the series with MfUsgRts.load or MfUsgEvs.load.
+            "disu" is always loaded. An RTS or EVS entry is loaded as
+            MfUsgRts or MfUsgEvs when load_only selects it (None selects
+            all), its owner was loaded with the series option (RCH with RTS,
+            EVT with ETS: the number of zones is known), and its file exists
+            under a relative path inside the workspace that a package line
+            can carry (no spaces, commas, tabs or quotes, unit > 0) and has
+            no FLUSH or NO-ARCHIVE option; write_input then rewrites the file
+            with FloPy's format (one record per line, full precision). Any
+            other entry stays opaque (see Notes of the class) and is written
+            back unchanged. Before this version the entries always stayed
+            opaque. A series file that does not load raises ValueError, or,
+            with forgive=True, stays opaque and is listed as not loaded.
         forgive : bool, optional, default False
             Option to raise exceptions on package load failure, which can be
             useful for debugging. Default False.
@@ -659,6 +670,12 @@ class MfUsg(Modflow):
 
         files_successfully_loaded, files_not_loaded = cls._load_packages(
             model, ext_unit_dict, ext_pkg_d, load_only, forgive
+        )
+
+        # EVS/RTS entries whose owner (EVT with ETS, RCH with RTS) was loaded
+        # are loaded as MfUsgEvs/MfUsgRts; the others stay opaque
+        cls._load_series(
+            model, load_only, forgive, files_successfully_loaded, files_not_loaded
         )
 
         # set up binary output / external file units
@@ -778,6 +795,47 @@ class MfUsg(Modflow):
                 raise KeyError(f"unhandled case: {key}, {item}")
 
         return files_successfully_loaded, files_not_loaded
+
+    @classmethod
+    def _load_series(cls, model, load_only, forgive, loaded, not_loaded):
+        """Load the kept EVS/RTS entries as MfUsgEvs/MfUsgRts when load_only
+        selects them (None selects all), the owner package was loaded with
+        its time-series option (the number of zones is known), and the entry
+        is a relative path inside the workspace that a package line can
+        carry, without options. A loaded entry leaves the kept entries;
+        every other entry stays opaque."""
+        if load_only is None:
+            wanted = None
+        else:
+            items = load_only if isinstance(load_only, (list, tuple)) else [load_only]
+            wanted = {str(i).upper() for i in items}
+        classes = {"EVS": flopy.mfusg.MfUsgEvs, "RTS": flopy.mfusg.MfUsgRts}
+        for e in list(model._preserved_nam_entries):
+            ftype = e["filetype"]
+            pkg_cls = classes[ftype]
+            if wanted is not None and ftype not in wanted:
+                continue
+            if model.get_package(ftype) is not None or e["options"]:
+                continue
+            if e["unit"] <= 0 or not e["inside_ws"] or not os.path.isfile(e["source"]):
+                continue
+            if any(c in e["path"] for c in " ,\t'\""):
+                continue
+            if pkg_cls._model_nzones(model) is None:
+                continue
+            try:
+                with catch_warnings():
+                    filterwarnings("ignore", message=".*is now written by this package")
+                    pkg_cls.load(e["source"], model, check=False)
+            except (ValueError, OSError):
+                if not forgive:
+                    raise
+                model.load_fail = True
+                not_loaded.append(e["path"])
+                continue
+            # the package replaces the entry, which is no longer kept
+            model._preserved_nam_entries.remove(e)
+            loaded.append(e["path"])
 
     @staticmethod
     def _prepare_load_only(load_only, ext_pkg_d):

@@ -27,8 +27,10 @@ class MfUsgEvs(_MfUsgSeries):
     (a gap). The maximum ET rate of a node is value(zone) * area * factor:
     the series replaces EVTR (glo2basu1.f:3396). Nodes without a zone of the
     series (zone 0 or above nzones) keep the EVTR of the EVT file until the
-    first gap: a gap sets EVTR to 0 in every EVT node (glo2basu1.f:3382-3384)
-    and those nodes keep 0 for the rest of the run. The first and the last
+    first gap: a gap sets EVTR to 0 in the first INIEVT EVT nodes, those
+    without a zone included (glo2basu1.f:3379-3381), and those nodes keep 0
+    until a stress period of EVT reads EVTR again (probe v9_early_read: ET
+    0.14 instead of 0.20 after the gap). The first and the last
     tend, the text after the last value of a record, lines after the last
     complete record and numbers are as in :class:`MfUsgRts`.
 
@@ -38,15 +40,26 @@ class MfUsgEvs(_MfUsgSeries):
     EVT that changes it between periods reads records of another length,
     and this class cannot read that file.
 
-    MfUsgEvt does not support the ETS option, so a FloPy model reads an EVS
-    file only with an EVT file written outside FloPy; check() cannot compare
-    the number of zones with EVT. FloPy writes one record per line (USG-T
+    MfUsgEvt writes the ETS option (mxetzones, iznevt, inznevt); check()
+    warns when the model EVT has no ETS option or reads another number of
+    zones in stress period 1. FloPy writes one record per line (USG-T
     rereads a record after a gap with BACKSPACE, which goes back one line).
-    MfUsg.load keeps the EVS file as an opaque reference; load it with
-    :meth:`load`, giving nzones. A series package added to a model takes the
-    place of the EVS entry kept from the loaded name file; loaded from that
-    file, it takes its unit and relative path, and write_input then rewrites
-    the file with FloPy's format.
+    MfUsg.load loads the EVS file when it loads that EVT (see load_only of
+    :meth:`flopy.mfusg.MfUsg.load`); :meth:`load` without nzones takes
+    INEVTZONES of stress period 1 of the model EVT with the ETS option. A
+    series package added to a model takes the place of the EVS entry kept
+    from the loaded name file; loaded from that file, it takes its unit and
+    relative path, and write_input then rewrites the file with FloPy's
+    format.
+
+    USG-T reads the next record when a time step is planned past tend
+    (glo2basu1.f:3440-3446); when the end of a stress period then cuts the
+    step short, the next record is already read, and with a tstart after
+    the end of the period the series gives zero ET (a gap) from the end of
+    the period to that tstart. Probe 5a, DISU, records 0-6 and 6-1e6 with
+    two periods of 5 days: ET 0 from day 5 to 6 instead of the rate of the
+    first record (the same with RTS). Records whose tend falls on the end
+    of a stress period avoid it; FloPy does not check it.
 
     Parameters
     ----------
@@ -94,10 +107,24 @@ class MfUsgEvs(_MfUsgSeries):
     def _defaultunit():
         return 162
 
+    @classmethod
+    def _model_nzones(cls, model):
+        evt = model.get_package("EVT")
+        if not getattr(evt, "mxetzones", 0):
+            return None
+        return evt._ets_count()
+
     def _model_messages(self, nzones):
-        if isinstance(self.parent.get_package("EVT"), Package):
+        evt = self.parent.get_package("EVT")
+        if not isinstance(evt, Package):
+            return []
+        if not getattr(evt, "mxetzones", 0):
+            return ["the model EVT has no ETS option: USG-T does not read this file"]
+        count = evt._ets_count()
+        if count is not None and count != nzones:
             return [
-                "the model EVT package has no ETS option (MfUsgEvt does not "
-                "support it): USG-T does not read this file"
+                f"{nzones} zone values per record, but EVT reads {count} ETS "
+                "zones in stress period 1 (INEVTZONES); USG-T reads "
+                f"{count} values after tstart, tend and factor"
             ]
         return []

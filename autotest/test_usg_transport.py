@@ -11171,13 +11171,14 @@ def test_mfusgevt_transport_ietfactor_roundtrip(function_tmpdir):
 
 
 def test_mfusgevt_rejects_invalid(function_tmpdir):
-    """EVT fails explicitly on invalid NEVTOP, unsupported ETS, and bad inputs."""
+    """EVT fails explicitly on invalid NEVTOP, ETS without zones in period 1,
+    and bad inputs."""
     from flopy.mfusg import MfUsgEvt
 
     with pytest.raises(ValueError, match="NEVTOP"):
         MfUsgEvt(_evt_struct_model(function_tmpdir, "b1"), nevtop=5)
 
-    with pytest.raises(NotImplementedError, match="ETS"):
+    with pytest.raises(ValueError, match="period 1"):
         MfUsgEvt(_evt_struct_model(function_tmpdir, "b2"), nevtop=1, mxetzones=3)
 
     def tm(name, mcomp=2):
@@ -11488,31 +11489,35 @@ def test_mfusgevt_npevt_parameter0_loads_nonparametric(function_tmpdir):
 
 
 def test_mfusgevt_ets_zonal_deferred(function_tmpdir):
-    """EVT ETS zonal time-series ('ETS MXZNEVT' / per-SP 'INEVTZONES') is a
-    dynamic ATS-coupled mode (external IUETS time-series superseding EVTR), not
-    static I/O. It is deferred (Stage 4.6F-B): authoring and load fail explicitly,
-    per branch, with no partial parse — while plain EVT is unaffected."""
+    """EVT ETS zonal time-series ('ETS MXZNEVT' / per-SP 'INEVTZONES'): period
+    1 must read the zones (gwf2evt8u1.f :428-449), a file with the option
+    loads with its zones, and 'INEVTZONES' before the INSURF... flags is not
+    a valid period line (the flags are read from the start of the line,
+    :229-249) -- while plain EVT is unaffected."""
     from flopy.mfusg import MfUsgEvt
 
-    # authoring with mxetzones>0 -> specific NotImplementedError (cites the spec)
-    with pytest.raises(NotImplementedError, match="ATS"):
+    # authoring with mxetzones>0 and no zones for period 1 -> ValueError
+    with pytest.raises(ValueError, match="period 1"):
         MfUsgEvt(_evt_struct_model(function_tmpdir, "z1"), nevtop=1, mxetzones=3)
 
-    # load: 'ETS MXZNEVT' in item 2 fails before any stress-period parse
+    # load: 'ETS MXZNEVT' in item 2 and 'INEVTZONES' after the flags
     f1 = function_tmpdir / "ets.evt"
     f1.write_text(
         "# x\n         1         0 ETS         3\n"
-        "         0         0         0  # SP1 must not be parsed\n"
+        "         0         0         0 INEVTZONES 3\n"
+        "CONSTANT 5.0\nCONSTANT 0.0\nCONSTANT 1.0\n"
+        "INTERNAL 1 (FREE) -1\n 1 2\n 3 0\n"
     )
-    with pytest.raises(NotImplementedError, match="ETS"):
-        MfUsgEvt.load(str(f1), _evt_struct_model(function_tmpdir, "z2"))
+    evt = MfUsgEvt.load(str(f1), _evt_struct_model(function_tmpdir, "z2"))
+    assert evt.mxetzones == 3
+    np.testing.assert_array_equal(evt.iznevt[0].array, [[1, 2], [3, 0]])
 
-    # load: a per-SP 'INEVTZONES' flag fails explicitly
+    # load: 'INEVTZONES' before the flags is rejected
     f2 = function_tmpdir / "inz.evt"
     f2.write_text(
         "# x\n         1         0\nINEVTZONES 1         0         1         1\n"
     )
-    with pytest.raises(NotImplementedError, match="INEVTZONES"):
+    with pytest.raises(ValueError):
         MfUsgEvt.load(str(f2), _evt_struct_model(function_tmpdir, "z3"))
 
     # plain EVT (no ETS option) is unaffected and still round-trips

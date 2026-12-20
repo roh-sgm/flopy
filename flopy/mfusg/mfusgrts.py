@@ -524,7 +524,14 @@ class MfUsgRts(_MfUsgSeries):
     example), USG-T reads one more record and stops at the end of the file.
     Write a last tend far after the end of the simulated time (1.0e6 for a
     10-day run, for example); check() warns only when the last tend does not
-    reach the end. The first tend must be after the end of the first time
+    reach the end. When the end of a stress period cuts such a planned step
+    short, the next record is already read, and with a tstart after the end
+    of the period the series gives no recharge (a gap) from the end of the
+    period to that tstart. Probe 5a, DISU, records 0-6 and 6-1e6 with two
+    periods of 5 days: series recharge 0 from day 5 to 6 instead of the
+    rate of the first record (the same with EVS). Records whose tend falls
+    on the end of a stress period avoid it; FloPy does not check it. The
+    first tend must be after the end of the first time
     step (DELTAT of OC): with a first tend before it USG-T reports a negative
     time step and ends the run early with normal termination, and with a
     first tend equal to it the gfortran builds of USG-T stop with an error;
@@ -546,10 +553,12 @@ class MfUsgRts(_MfUsgSeries):
     read that file.
 
     FloPy writes one record per line (USG-T rereads a record after a gap with
-    BACKSPACE, which goes back one line). MfUsg.load keeps the RTS file as an
-    opaque reference; load it with :meth:`load` (without nzones, the number
-    of zones is INRCHZONES of stress period 1 of the model RCH with the RTS
-    option). A series package added to a
+    BACKSPACE, which goes back one line). MfUsg.load loads the RTS file as a
+    package when it loads the model RCH with the RTS option and the entry is
+    a relative path inside the workspace without options (see load_only of
+    :meth:`flopy.mfusg.MfUsg.load`); any other entry stays an opaque
+    reference. :meth:`load` without nzones takes INRCHZONES of stress
+    period 1 of the model RCH with the RTS option. A series package added to a
     model takes the place of the RTS entry kept from the loaded name file;
     loaded from that file, it takes its unit and relative path, and
     write_input then rewrites the file with FloPy's format.

@@ -47,6 +47,17 @@ from .mfusg import (
 from .mfusgevt import _ini_plan, _ini_values, _ini_warning
 
 
+def _segment_entry(t2d, kper):
+    """File entry of a PXDP or PETM array in a period that reads them
+    (INSGDF >= 0, gwf2ets8u1.f :422-449): its data, or, without data of its
+    own, the current array (the last given before kper)."""
+    flag, entry = t2d.get_kper_entry(kper)
+    if flag >= 0:
+        return entry
+    last = max(k for k in t2d.transient_2ds if k < kper)
+    return t2d.transient_2ds[last].get_file_entry()
+
+
 class MfUsgEts(Package):
     """
     MODFLOW-USG-T Segmented Evapotranspiration (ETS) Package Class.
@@ -74,8 +85,8 @@ class MfUsgEts(Package):
         A period without surf, evtr, exdp or ievt data writes INETSS,
         INETSR, INETSX or INIETS = -1 and USG-T reuses the array
         (gwf2ets8u1.f :253-256, :274-277, :325-328, :346-350); a period
-        without pxdp data writes INSGDF = -1 and reuses PXDP and PETM
-        (:413-418). Load keeps that: a period with a flag < 0 has no data
+        without pxdp or petm data writes INSGDF = -1 and reuses PXDP and
+        PETM (:413-418). Load keeps that: a period with a flag < 0 has no data
         for those arrays, so the file is written again with the same reuse.
         With NETSOP=2 see iniets for the count.
     netseg : int
@@ -97,9 +108,13 @@ class MfUsgEts(Package):
     pxdp : list of (float or array or dict keyed on kper) or None
         Proportional extinction depth at each of the (netseg-1) segment
         intersections. Length must equal netseg-1. Default 0.5 for each.
+        USG-T reads PXDP and PETM together: a period where any pxdp or petm
+        array has data writes INSGDF = 0 and every PXDP and PETM array, the
+        ones without data of their own with the current array (the last
+        given before the period) (gwf2ets8u1.f :422-449).
     petm : list of (float or array or dict keyed on kper) or None
         ET rate multiplier at each of the (netseg-1) segment intersections.
-        Length must equal netseg-1. Default 0.5 for each.
+        Length must equal netseg-1. Default 0.5 for each. See pxdp.
     extension : str
         Filename extension. Default 'ets'.
     unitnumber : int or None
@@ -125,9 +140,10 @@ class MfUsgEts(Package):
         without it, or, with transport, a value above NROW*NCOL raises
         ValueError at write time. On a structured grid with netsop=2 the
         IETS layer check of USG-T (gwf2ets8u1.f :357) uses an NLAY that the
-        reader does not take from the grid (:192-193); the 2.8.1 and 2.7.0
-        builds tested stop there, so FloPy writes the file but such a model
-        did not run with them (default is None).
+        reader does not take from the grid (:192-193), so its value depends
+        on the build: the gfortran builds of 2.8.1 and 2.7.0 that were
+        measured stop there with a runtime error, another build may run.
+        FloPy writes the file without a check (default is None).
 
     parameters : flopy.modflow.ModflowParBc or dict or None
         ETS array-parameter definitions. Set by :meth:`load` as a parsed
@@ -527,8 +543,8 @@ class MfUsgEts(Package):
                     ievt_str = ievt_t2d.get_kper_entry(src)[1]
 
             if nseg_int > 0:
-                # insgdf >= 0 if any segment data needs writing this period
-                flags = [self.pxdp[i].get_kper_entry(n)[0] for i in range(nseg_int)]
+                # insgdf >= 0 if any PXDP or PETM has data this period
+                flags = [t.get_kper_entry(n)[0] for t in self.pxdp + self.petm]
                 insgdf = 0 if any(v >= 0 for v in flags) else -1
 
             comment = f"ETS dataset 5 for stress period {n + 1}"
@@ -558,10 +574,8 @@ class MfUsgEts(Package):
             # (NETSEG-1) repetitions of PXDP + PETM
             if nseg_int > 0 and insgdf >= 0:
                 for i in range(nseg_int):
-                    _, pxdp_str = self.pxdp[i].get_kper_entry(n)
-                    _, petm_str = self.petm[i].get_kper_entry(n)
-                    f.write(pxdp_str)
-                    f.write(petm_str)
+                    f.write(_segment_entry(self.pxdp[i], n))
+                    f.write(_segment_entry(self.petm[i], n))
 
         if close_on_exit:
             f.close()
@@ -730,8 +744,10 @@ class MfUsgEts(Package):
                 else:
                     records = read_active_array_parameters(f, inevtr, pak_parms)
                     evtr_parm_d[iper] = records
+                    # ModflowParBc keeps names and instances in lower case
+                    # (mfparbc.py :102), as ModflowEvt.load reads them
                     parm_dict = {
-                        name.lower(): (inst if inst else "static")
+                        name.lower(): (inst.lower() if inst else "static")
                         for name, inst in records
                     }
                     cur_evtr = mfparbc.parameter_bcfill(

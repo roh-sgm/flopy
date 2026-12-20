@@ -4,7 +4,9 @@ the MfUsgEvt class as `flopy.mfusg.MfUsgEvt`.
 
 """
 
+import re
 import warnings
+from itertools import pairwise
 
 import numpy as np
 
@@ -28,7 +30,7 @@ from .mfusg import (
     _read_free_values,
     _transport_factors,
 )
-from .mfusgrch import _period_flags
+from .mfusgrch import _array_keys, _as_transient2d, _is_int, _period_flags, _words
 
 
 def _ini_values(model, nop, value, nper, name, opt):
@@ -122,6 +124,232 @@ def _ini_warning(who, name, count, array, cite, low, reuse, ncpl):
     )
 
 
+def _word_int(words, word, kper, f):
+    """The integer after word (0 when no word follows, as URWORD reads a
+    blank field); f is closed before a ValueError."""
+    rest = words[words.index(word) + 1 :]
+    try:
+        return int(rest[0]) if rest else 0
+    except ValueError:
+        if f is not None:
+            f.close()
+        where = f" in stress period {kper}" if kper else ""
+        raise ValueError(
+            f"MfUsgEvt.load: {word}{where} must be followed by an integer, "
+            f"got {rest[0]!r}"
+        )
+
+
+def _item2_words(line):
+    """Upper-case words of the NEVTOP line that USG-T scans for ETS: the
+    line is read into 400 characters, the last one blanked, and URWORD looks
+    for the next word while the search starts before column 200 (LLOC < 200,
+    gwf2evt8u1.f :33, :74-96); after a word that ends at column e the search
+    goes on from e + 2, and the word after ETS is always read (its count)."""
+    text = line.rstrip("\r\n")[:399].upper()
+    tokens = [(m.group(), m.end()) for m in re.finditer(r"[^ ,\t]+", text)]
+    words = []
+    i = 0
+    while i < len(tokens):
+        word, end = tokens[i]
+        words.append(word)
+        i += 1
+        if word == "ETS" and i < len(tokens):
+            word, end = tokens[i]
+            words.append(word)
+            i += 1
+        if end + 2 >= 200:
+            break
+    return words
+
+
+def _short_inievt_warning(model, inievt):
+    """Warn when a loaded EVT with ETS and NEVTOP 2 has an INIEVT that is
+    not the full count in some stress period."""
+    nrow, ncol = model.nrow_ncol_nlay_nper[:2]
+    ncpl = nrow * ncol if model.structured else None
+    short = [
+        (k, n)
+        for k, n in sorted(inievt.items())
+        if n < 0 or (ncpl is not None and n != ncpl)
+    ]
+    if not short:
+        return
+    periods = ", ".join(f"{k + 1} (INIEVT {n})" for k, n in short)
+    warnings.warn(
+        f"MfUsgEvt.load: ETS with NEVTOP 2 and stress period {periods}: "
+        "USG-T applies the ET series records read after the first one only to "
+        "the first INIEVT cells of IEVT, and to none for INIEVT < 0 "
+        "(glo2basu1.f :3392), so the other EVT cells keep the rate of an "
+        "earlier record. write_file raises ValueError until inievt of those "
+        "periods is None (ievt with its full count).",
+        UserWarning,
+    )
+
+
+def _ievt_reread(model, nevtop, arrays):
+    """Stress periods after the first that read, on an unstructured grid
+    with nevtop=2, an ievt of the same size as the current one with other
+    nodes (arrays: {kper: ndarray}). USG-T sets EVTR(NN) of IEVT position
+    NN from the zone of its node only when it reads zones (gwf2evt8u1.f
+    :452-457) or a series record, so with INEVTZONES < 0 each position keeps
+    the rate of its old node (Gate 5, N-1). On a structured grid position
+    NN is always the same row and column."""
+    if model.structured or nevtop != 2:
+        return set()
+    out = set()
+    keys = sorted(arrays)
+    for prev, kper in pairwise(keys):
+        a, b = np.asarray(arrays[prev]), np.asarray(arrays[kper])
+        if a.shape == b.shape and not np.array_equal(a, b):
+            out.add(kper)
+    return out
+
+
+def _not_given(value):
+    """None for a value not given: None or the scalar 0 of the signature."""
+    if value is None or (_is_int(value) and value == 0):
+        return None
+    return value
+
+
+def _zone_shape(model, nevtop, ievt, kper):
+    """Shape of IZNEVT in stress period kper: NROW x NCOL on a structured
+    grid; on an unstructured one NIEVT nodes, NODLAY(1) or, with NEVTOP 2,
+    the size of the current ievt array (gwf2evt8u1.f :436-438)."""
+    nrow, ncol = model.nrow_ncol_nlay_nper[:2]
+    if model.structured:
+        return (nrow, ncol)
+    if nevtop != 2:
+        return (1, ncol[0])
+    keys = ievt.transient_2ds
+    src = max((k for k in keys if k <= kper), default=min(keys, default=None))
+    return None if src is None else tuple(keys[src].shape)
+
+
+def _ets_zone_plan(
+    model, nevtop, ievt, mxetzones, iznevt, inznevt, evtr_read=(), strict=True
+):
+    """Check the ETS option (mxetzones), the zones (iznevt) and INEVTZONES
+    (inznevt), and return INEVTZONES of every stress period, or None
+    without the option.
+
+    USG-T RP (gwf2evt8u1.f): with ETS every period has INEVTZONES c, 0 when
+    the keyword is missing (:213); c >= 0 reads IZNEVT and sets the number
+    of zones to c, c < 0 reuses IZNEVT (:428-438). The series values are
+    allocated with the period 1 count (:440-450), so period 1 must read
+    zones (with c < 0 there USG-T runs with no ET and no message, probe E3)
+    and later values >= 0 must keep that count. A period after the first
+    that reads EVTR or, with nevtop=2 on an unstructured grid, an ievt of
+    the same size with other nodes (evtr_read) and has no iznevt data
+    writes the current zones again: with c < 0 USG-T keeps that EVTR in
+    place of the series (:273-300, :428-433; probe o9a7), with the zones it
+    applies the current record (:452-457). Without values: a period that
+    writes zones writes the period 1 count (mxetzones in period 1), any
+    other period -1.
+
+    With strict (write_file) two more forms raise ValueError: a value < 0
+    given for a period after the first in evtr_read, and a period without
+    iznevt data whose zone shape (the ievt of the period with nevtop=2 on
+    an unstructured grid) is not that of the current zones (IZNEVT holds
+    the values read with the earlier NIEVT, :105, :438); with more ievt
+    nodes the message says FloPy cannot write that ievt at all.
+    Without strict (the constructor, so load keeps what it reads) both are
+    let through."""
+    nper = model.nrow_ncol_nlay_nper[3]
+    if not _is_int(mxetzones) or mxetzones < 0:
+        raise ValueError(f"mxetzones = {mxetzones!r} must be an integer >= 0")
+    izn = _period_flags(inznevt, nper, "inznevt")
+    if mxetzones == 0:
+        if iznevt is not None or izn:
+            raise ValueError("iznevt/inznevt need the ETS option (mxetzones > 0)")
+        return None
+    defined = set()
+    if iznevt is not None:
+        for kper, u2d in iznevt.transient_2ds.items():
+            shape = _zone_shape(model, nevtop, ievt, kper)
+            if tuple(u2d.shape) != shape:
+                raise ValueError(
+                    f"iznevt of stress period {kper + 1} has shape {u2d.shape}, "
+                    f"EVTR {shape}"
+                )
+            if u2d.array.size and u2d.array.min() < 0:
+                raise ValueError(
+                    f"iznevt of stress period {kper + 1} has a zone below 0"
+                )
+            defined.add(kper)
+    plan = []
+    count = None  # number of zones set in period 1
+    current = None  # stress period of the current zones
+    for kper in range(nper):
+        if kper in defined:
+            current = kper
+        again = kper > 0 and kper not in defined and kper in evtr_read
+        new = kper in defined or again
+        default = (mxetzones if count is None else count) if new else -1
+        n = izn.get(kper, default)
+        if n >= 0:
+            if not new:
+                raise ValueError(
+                    f"INEVTZONES {n} in stress period {kper + 1} needs iznevt data"
+                )
+            if count is None:
+                count = n
+            elif n != count:
+                raise ValueError(
+                    f"INEVTZONES {n} in stress period {kper + 1}: the number of "
+                    f"ETS zones is fixed in stress period 1 to {count}"
+                )
+        elif again:
+            if strict:
+                raise ValueError(
+                    f"INEVTZONES {n} in stress period {kper + 1}, which reads "
+                    "EVTR or IEVT with other nodes: USG-T keeps the EVTR of "
+                    "each IEVT position in place of the ET series until it "
+                    "reads the next series record (gwf2evt8u1.f :273-300, "
+                    ":428-433, :452-457). Leave the value of that period out "
+                    "of inznevt (the current zones are then written again) "
+                    f"or give iznevt for stress period {kper + 1}."
+                )
+        elif new:
+            raise ValueError(
+                f"iznevt is given for stress period {kper + 1} but INEVTZONES "
+                f"{n} does not read it"
+            )
+        elif kper == 0:
+            raise ValueError(
+                "ETS needs iznevt and INEVTZONES >= 0 in stress period 1: with "
+                "INEVTZONES < 0 there USG-T reuses zones never read and runs "
+                "with no ET (probe E3)"
+            )
+        if strict and kper not in defined and current is not None:
+            shape = _zone_shape(model, nevtop, ievt, kper)
+            zshape = tuple(iznevt.transient_2ds[current].shape)
+            if shape is not None and shape[-1] > zshape[-1]:
+                raise ValueError(
+                    f"stress period {kper + 1} has no iznevt and takes the zones "
+                    f"of stress period {current + 1}, with {zshape[-1]} "
+                    f"positions, but its ievt has {shape[-1]} nodes: USG-T "
+                    "looks up the zone of a larger IEVT node at a position of "
+                    "IZNEVT that was not read (gwf2evt8u1.f :105, :438, "
+                    ":453-455). FloPy cannot write an ievt that grows on an "
+                    "unstructured grid with ETS (Transient2d keeps the shape of "
+                    "the first ievt array), with or without iznevt."
+                )
+            if zshape != shape:
+                raise ValueError(
+                    f"stress period {kper + 1} has no iznevt and takes the zones "
+                    f"of stress period {current + 1}, with shape "
+                    f"{iznevt.transient_2ds[current].shape}, but its ievt has "
+                    f"{shape}: USG-T looks up the zone of an IEVT node at a "
+                    "position of IZNEVT that may not have been read "
+                    "(gwf2evt8u1.f :105, :438, :453-455); give iznevt for "
+                    f"stress period {kper + 1}"
+                )
+        plan.append(n)
+    return plan
+
+
 class MfUsgEvt(Package):
     """
     MODFLOW Evapotranspiration Package Class.
@@ -179,10 +407,95 @@ class MfUsgEvt(Package):
         3 significant digits (format 10.2e). On load, null values (empty
         fields between commas, ``r*``) and ``/`` in a free-format factor
         record are not supported and raise ValueError.
-    iznevt : float of array (mcomp) (default is 1.0)
-        array of zonal indices for applying a PET time series to zones.
-        This PET input is independent of the stress period input, which
-        is ignored when the zonal time series are provided.
+    mxetzones : int
+        > 0 writes the ETS option ('ETS mxetzones' after NEVTOP IEVTCB
+        [IETFACTOR]): the maximum ET rate of each EVT cell comes from the
+        zone values of an EVS time-series file (:class:`MfUsgEvs`) instead
+        of EVTR (gwf2evt8u1.f :452-457, glo2basu1.f :3392-3397). USG-T only
+        prints the number; the number of zones is INEVTZONES of stress
+        period 1 (see inznevt). The option needs adaptive time stepping
+        (ATSA, NPTIMES or NPSTPS in OC): without it USG-T stops (:80-85);
+        check() warns (also without an OC package, or with an OC that is not
+        MfUsgOc), writing is not refused (default is 0). USG-T sets the
+        option on the word ETS whatever its number (:78, :93): load reads
+        'ETS', 'ETS 0' or a negative number as the option with mxetzones =
+        INEVTZONES of stress period 1, or 1 when that count is not > 0
+        (USG-T runs the file then); the file is written again with
+        'ETS mxetzones'.
+    inznevt : dict {kper: int} or one int per stress period, optional
+        INEVTZONES of each stress period (ETS option). With ETS every period
+        writes 'INEVTZONES c' after the flags: c >= 0 reads iznevt of the
+        period and sets the number of zones to c, c < 0 reuses the zones
+        (:212-227, :428-438). A period with iznevt data and without a value
+        writes the number of zones (mxetzones in period 1), a period without
+        iznevt data -1. A period after the first that reads EVTR (evtr data,
+        or evtr_parm records with parameters) or, with nevtop=2 on an
+        unstructured grid, an ievt of the same size with other nodes (USG-T
+        sets the rate of each IEVT position from the zone of its node only
+        when it reads zones or a series record, :452-457, so with c < 0 each
+        position keeps the rate of its old node; Gate 5 probe: 0.04 instead
+        of 0.05) and has no iznevt data writes the number of zones and the
+        current zones again: with c < 0 USG-T
+        keeps that EVTR in place of the series until it reads the next
+        series record (:273-300, :428-433; probe o9a7: 0.90 instead of
+        0.30), so write_file raises ValueError, before the file is opened,
+        for a value < 0 given for such a period (FloPy rejects more than
+        needed there: when a series record starts just at the beginning of
+        that period USG-T applies it at once and the result is the same).
+        Load keeps the values read and warns, naming the period, for c < 0
+        in a period that reads EVTR; leave that value out of inznevt, or
+        give iznevt, to write the file. With nevtop=2 on an unstructured
+        grid a period without iznevt data whose ievt has another number of
+        nodes than the current zones also raises ValueError in write_file
+        (USG-T keeps the IZNEVT values read with the earlier NIEVT and looks
+        up a larger node at a position never read, :105, :438; with fewer
+        nodes the positions were read, and FloPy rejects more than needed).
+        Give iznevt for such a period when its ievt has fewer nodes; FloPy
+        cannot write an ievt that grows on an unstructured grid with ETS
+        (Transient2d keeps the shape of the first ievt array), with or
+        without iznevt.
+        Period 1 must read zones (with INEVTZONES < 0 there
+        USG-T runs with no ET and no message, probe E3) and later values
+        >= 0 must keep the period 1 number (the series values are allocated
+        then, :440-450). c = 0 is what USG-T reads when the keyword is
+        missing (load keeps it): the records of the series then have no
+        zone values and the series is not applied (EVTR is kept until the
+        first gap of the series, see :class:`MfUsgEvs`). A ValueError is
+        raised before the file is opened otherwise. 0 or None as the whole
+        value means no values (default is 0).
+    iznevt : int or ndarray or dict keyed on kper (zero-based), optional
+        ETS zone of each EVT cell (0 = no zone), with the shape of EVTR:
+        NROW x NCOL, or on an unstructured grid NODLAY(1) nodes or, with
+        nevtop=2, the nodes of ievt of the period (:436-438). With nevtop=2
+        on an unstructured grid USG-T takes the zone of IEVT node n from
+        position n of IZNEVT, not from the position of the entry. Needs
+        mxetzones > 0; 0 or None means no zones (default is 0). A zone below
+        0 raises ValueError, although USG-T runs it as zone 0 (the cell keeps
+        EVTR, :455; probe o9a9): FloPy rejects more than USG-T there. A zone
+        above INEVTZONES is written, and check() warns (USG-T also leaves
+        that cell on EVTR).
+
+        USG-T finds the words ETS and INEVTZONES on their line, in any case
+        and also after '#' (URWORD); FloPy writes no such word in its
+        comments. The flags line is read into 200 characters and the last
+        one is blanked, so INEVTZONES and its value count up to column 199
+        (probes K1-K4c); USG-T reads INEVTZONES with or without ETS and
+        stops on a value that is not an integer, and load raises ValueError
+        then. On the NEVTOP line (400 characters) USG-T looks for the next
+        word while the search starts before column 200: after a word that
+        ends at column 198 or later the search stops, and an ETS after it is
+        not seen (probe v9_item2, both engines); load reads both lines in
+        the same way.
+
+        With nevtop=2 and ETS two forms are not written
+        (NotImplementedError, before the file is opened): an ievt layer
+        above 1 on a structured grid (IZNEVT has NROW*NCOL positions and
+        USG-T looks up the zone of that cell at a position outside that
+        array, :453-455, so the result depends on the build: the gfortran
+        builds measured give no ET there, probe E5b), and an ievt node above
+        the number of ievt nodes of the period on an unstructured grid (the
+        zone of that node is read outside the array, probe E7). See also
+        inievt.
     extension : string
         Filename extension (default is 'evt')
     unitnumber : int
@@ -216,6 +529,17 @@ class MfUsgEvt(Package):
         negative value in a period with ievt data, a value >= 0 in a period
         without it, or, with transport, a value above NROW*NCOL raises
         ValueError at write time (default is None).
+        With the ETS option (mxetzones > 0) the periods without ievt data
+        also write the current ievt again with its full count, and a value
+        < 0, or on a structured grid a value other than NROW*NCOL, raises
+        ValueError at write time: USG-T applies the series records read
+        after the first one only to the first INIEVT cells of IEVT and to
+        none for INIEVT < 0 (glo2basu1.f :3392), so the other cells keep the
+        rate of an earlier record (probes X3: 1 x 3 grid, INIEVT 1 gives
+        0.06 / 0.05 / 0.08 where the full count gives 0.02 / 0 / 0.06).
+        Load keeps the values read and warns. The check also rejects files
+        where the count does not change the result, such as a series of one
+        record.
 
     Attributes
     ----------
@@ -236,6 +560,13 @@ class MfUsgEvt(Package):
     >>> import flopy
     >>> m = flopy.mfusg.MfUsg()
     >>> evt = flopy.mfusg.MfUsgEvt(m, nevtop=3, evtr=1.2e-4)
+
+    ETS option, one zone on every cell of a 2 x 2 grid (the model needs
+    an EVS file and ATS in OC):
+
+    >>> m = flopy.mfusg.MfUsg()
+    >>> dis = flopy.modflow.ModflowDis(m, nrow=2, ncol=2)
+    >>> evt = flopy.mfusg.MfUsgEvt(m, nevtop=1, mxetzones=1, iznevt=1)
 
     """
 
@@ -299,23 +630,14 @@ class MfUsgEvt(Package):
         _ini_values(self.parent, nevtop, inievt, nper, "inievt", "nevtop")
         self.inievt = inievt
 
-        self.mxetzones = int(mxetzones) if mxetzones else 0
-        if self.mxetzones > 0:
-            raise NotImplementedError(
-                "EVT ETS zonal time-series ('ETS MXZNEVT') is not supported by "
-                "MfUsgEvt. It is a dynamic, ATS-coupled execution mode, not "
-                "static array I/O (gwf2evt8u1.f): (1) it requires adaptive "
-                "time-stepping -- the Fortran STOPs when IATS==0; (2) the ET "
-                "rates come from a separate external ETS time-series file "
-                "(unit IUETS) read progressively during the run, one "
-                "'Tstart Tend Factor Ets(1..MXZNEVT)' record at a time as the "
-                "simulation time reaches Tend; (3) IETSOPT=1 means the "
-                "time-series SUPERSEDES the array EVTR -- EVTR is recomputed each "
-                "step as etsevt(IZNEVT(n))*AREA*Factor, so it is not a "
-                "preservable array; and (4) per stress period an 'INEVTZONES' "
-                "flag (re)reads the IZNEVT zone-index array. FloPy models static "
-                "EVT I/O only; remove the ETS option (deferred -- Stage 4.6F-B)."
-            )
+        self.mxetzones = 0 if mxetzones is None else mxetzones
+        iznevt = _not_given(iznevt)
+        _array_keys(iznevt, nper, "iznevt")
+        try:
+            self.iznevt = _as_transient2d(model, iznevt, np.int32, "iznevt")
+        except Exception as e:  # Transient2d raises Exception on a bad shape
+            raise ValueError(f"iznevt: {e}") from e
+        self.inznevt = _not_given(inznevt)
 
         self.ietfactor = int(ietfactor or 0)
         # kept as given (scalar or sequence); expanded to MCOMPT values when
@@ -339,12 +661,6 @@ class MfUsgEvt(Package):
         self.exdp = Transient2d(model, exdp_u2d_shape, np.float32, exdp, name="exdp")
         self.ievt = Transient2d(model, ievt_u2d_shape, np.int32, ievt, name="ievt")
 
-        # self.inznevt = [inznevt]*nper
-        # self.iznevt = iznevt
-        # iznevt_u2d_shape = get_pak_vals_shape(model, iznevt)
-        # self.iznevt = Transient2d(model, iznevt_u2d_shape,
-        # np.int32, iznevt, name="iznevt")
-
         # NPEVT array parameters (preserved from load, or authored from scratch).
         # Like ETS, EVT parameterizes only the EVTR (max ET-rate) array via the
         # MODFLOW array-parameter machinery (UPARARRAL/UPARARRRP/UPARARRSUB2,
@@ -353,7 +669,152 @@ class MfUsgEvt(Package):
         self.parameters = parameters
         self.evtr_parm = evtr_parm if evtr_parm is not None else {}
         self.np = 0
+        # the ETS option is checked now and again, with the forms of
+        # _ets_zone_plan(strict=True), when the file is written
+        self._ets_plan(strict=False)
         self.parent.add_package(self)
+
+    def _ets_plan(self, strict=True):
+        """INEVTZONES of every stress period, or None without ETS; strict
+        is False in the constructor (see _ets_zone_plan)."""
+        return _ets_zone_plan(
+            self.parent,
+            self.nevtop,
+            self.ievt,
+            self.mxetzones,
+            self.iznevt,
+            self.inznevt,
+            (self._evtr_periods() | self._ievt_periods()) if self.mxetzones else (),
+            strict,
+        )
+
+    def _evtr_periods(self):
+        """Stress periods that read EVTR: with parameters the periods with
+        active records (INEVTR = their count), else the periods with evtr
+        data (INEVTR >= 0)."""
+        if self.parameters is not None:
+            recs = self.evtr_parm if isinstance(self.evtr_parm, dict) else {}
+            return {k for k, r in recs.items() if r}
+        nper = self.parent.nrow_ncol_nlay_nper[3]
+        return {k for k in range(nper) if self.evtr.get_kper_entry(k)[0] >= 0}
+
+    def _ievt_periods(self):
+        """Stress periods that read an ievt of the same size with other
+        nodes (see _ievt_reread)."""
+        keys = self.ievt.transient_2ds
+        arrays = {k: u2d.array for k, u2d in keys.items()}
+        return _ievt_reread(self.parent, self.nevtop, arrays)
+
+    def _zone_entry(self, kper):
+        """File entry of the zones written in stress period kper: its iznevt
+        data, else the current zones (a period that reads EVTR)."""
+        keys = self.iznevt.transient_2ds
+        return keys[max(k for k in keys if k <= kper)].get_file_entry()
+
+    def _ets_count(self):
+        """INEVTZONES of stress period 1 with ETS (the number of values per
+        record of the EVS file), else None."""
+        try:
+            plan = self._ets_plan(strict=False)
+        except (ValueError, AttributeError):
+            return None
+        return plan[0] if plan else None
+
+    def _ets_ievt_checks(self, values):
+        """With ETS and NEVTOP 2: an IEVT cell whose zone USG-T reads outside
+        the IZNEVT array raises NotImplementedError, and an INIEVT that is
+        not the full count raises ValueError."""
+        structured = self.parent.structured
+        for kper, u2d in sorted(self.ievt.transient_2ds.items()):
+            arr = u2d.array
+            if not arr.size:
+                continue
+            if structured and arr.max() > 0:
+                raise NotImplementedError(
+                    "MfUsgEvt: ETS with NEVTOP 2 and an IEVT layer above 1 in "
+                    f"stress period {kper + 1}: IZNEVT has NROW*NCOL positions "
+                    "(gwf2evt8u1.f :436) and USG-T looks up the zone of a cell "
+                    "below layer 1 at a position outside that array (:453-455), "
+                    "so the result depends on the build (the gfortran builds "
+                    "measured give no ET there, probe E5b)"
+                )
+            if not structured and arr.max() + 1 > arr.size:
+                raise NotImplementedError(
+                    f"MfUsgEvt: ETS with NEVTOP 2 and IEVT node {arr.max() + 1} "
+                    f"above the NIEVT = {arr.size} nodes of stress period "
+                    f"{kper + 1}: USG-T takes the zone of IEVT node n from "
+                    "position n of IZNEVT, which has NIEVT positions, so it "
+                    "reads the zone of that node outside the array "
+                    "(gwf2evt8u1.f :438, :453-455) and the result depends on "
+                    "the build (probe E7)"
+                )
+        nrow, ncol = self.parent.nrow_ncol_nlay_nper[:2]
+        ncpl = nrow * ncol if structured else None
+        keys = self.ievt.transient_2ds
+        first = min(keys) if keys else 0
+        for kper, n in sorted(values.items()):
+            if n >= 0 and (ncpl is None or n == ncpl):
+                continue
+            # a count >= 0 in a period without ievt data needs that data
+            data = kper in keys or kper < first
+            fix = "None" if ncpl is None or n < 0 or not data else f"{ncpl} or None"
+            raise ValueError(
+                f"MfUsgEvt: ETS with NEVTOP 2 and INIEVT {n} in stress period "
+                f"{kper + 1}: USG-T applies the ET series records read after "
+                "the first one only to the first INIEVT cells of IEVT, and to "
+                "none for INIEVT < 0 (glo2basu1.f :3392), so the other EVT "
+                "cells keep the rate of an earlier record. Set inievt of "
+                f"stress period {kper + 1} to {fix} (None writes ievt with its "
+                "full count)."
+            )
+
+    def check(self, f=None, verbose=True, level=1, checktype=None):
+        """Check package data; with the ETS option also warn when the model
+        has no adaptive time stepping: no OC package, an OC that is not
+        MfUsgOc (it cannot write ATS) or an MfUsgOc without ATSA, NPTIMES or
+        NPSTPS (USG-T stops, gwf2evt8u1.f :80-85), and when an ETS zone is
+        above INEVTZONES (USG-T leaves that cell on EVTR, as zone 0, :455).
+        See :meth:`flopy.pakbase.Package.check`."""
+        from .mfusgoc import MfUsgOc
+
+        chk = super().check(f=f, verbose=verbose, level=level, checktype=checktype)
+        if not self.mxetzones:
+            return chk
+        oc = self.parent.get_package("OC")
+        need = (
+            "MfUsgEvt: the ETS option needs adaptive time stepping (ATSA, "
+            "NPTIMES or NPSTPS in OC); "
+        )
+        if oc is None:
+            warnings.warn(
+                need + "the model has no OC package, and USG-T without OC "
+                "stops (the gfortran builds measured with a runtime error)",
+                UserWarning,
+            )
+        elif not isinstance(oc, MfUsgOc):
+            warnings.warn(
+                need + f"the model OC is {type(oc).__name__}, not MfUsgOc, and "
+                "cannot write ATS: USG-T stops (gwf2evt8u1.f :80-85)",
+                UserWarning,
+            )
+        elif not (oc.atsa or oc.nptimes > 0 or oc.npsteps > 0):
+            warnings.warn(
+                need + "without it USG-T stops (gwf2evt8u1.f :80-85)",
+                UserWarning,
+            )
+        count = self._ets_count()
+        if count is not None and self.iznevt is not None:
+            for kper, u2d in sorted(self.iznevt.transient_2ds.items()):
+                top = int(u2d.array.max()) if u2d.array.size else 0
+                if top > count:
+                    warnings.warn(
+                        f"MfUsgEvt: iznevt of stress period {kper + 1} has zone "
+                        f"{top} above INEVTZONES {count}: USG-T applies the ET "
+                        "series only to zones 1 to INEVTZONES (gwf2evt8u1.f "
+                        ":455) and leaves those cells on EVTR, as zone 0",
+                        UserWarning,
+                    )
+        return chk
 
     def _ncells(self):
         """Maximum number of cells that have evapotranspiration (developed for
@@ -554,19 +1015,23 @@ class MfUsgEvt(Package):
             elif self.parent._transport_context()[0] == "removed":
                 self.parent._transport_mcompt("MfUsgEvt")  # raises ValueError
         nrow, ncol, nlay, nper = self.parent.nrow_ncol_nlay_nper
+        # INEVTZONES of every period with the ETS option, else None
+        zones = self._ets_plan()
         # INIEVT of every period, checked before the file is opened; with
-        # transport (header: IETFACTOR is written) the periods without data
-        # write IEVT again
+        # transport (header: IETFACTOR is written) or ETS the periods without
+        # data write IEVT again
         if self.nevtop == 2:
             values = _ini_values(
                 self.parent, self.nevtop, self.inievt, nper, "inievt", "nevtop"
             )
+            if zones is not None:
+                self._ets_ievt_checks(values)
             plan, low, reuse = _ini_plan(
                 self.parent,
                 self.ievt,
                 values,
                 nper,
-                header,
+                header or zones is not None,
                 "INIEVT",
                 "IEVT(MXNDEVT), MXNDEVT = NODLAY(1), gwf2evt8u1.f :101, :137; "
                 "DO L=1,INIEVT, gwt2bndsu1.f :3177-3182",
@@ -596,6 +1061,9 @@ class MfUsgEvt(Package):
         # BCT is in the name file, so IETFACTOR must always be present then.
         if header:
             f_evt.write(f"{self.ietfactor:10d}")
+        # ETS option: USG-T finds the word anywhere on the line (:75-96)
+        if zones is not None:
+            f_evt.write(f" ETS {self.mxetzones}")
         f_evt.write("\n")
 
         if self.nevtop == 2:
@@ -657,8 +1125,10 @@ class MfUsgEvt(Package):
                     file_entry_ievt = ievt.get_kper_entry(src)[1]
             comment = f"Evapotranspiration dataset 5 for stress period {n + 1}"
             f_evt.write(f"{insurf:10d}{inevtr:10d}{inexdp:10d}{inievt:10d} ")
-            # if self.inznevt[n] > 0:
-            #     f_evt.write(f"INEVTZONES {self.inznevt[n]:10d}\n")
+            # with ETS the keyword goes in every period: without it USG-T
+            # reads IZNEVT with 0 zones (gwf2evt8u1.f :213, :434)
+            if zones is not None:
+                f_evt.write(f"INEVTZONES {zones[n]} ")
             f_evt.write(f"#{comment}\n")
 
             if insurf >= 0:
@@ -673,10 +1143,10 @@ class MfUsgEvt(Package):
                 f_evt.write(exdp)
             if self.nevtop == 2 and inievt >= 0:
                 f_evt.write(file_entry_ievt)
-
-            # if self.inznevt[n] > 0:
-            #     iznevt = self.iznevt.get_kper_entry(n)
-            #     f_evt.write(iznevt)
+            # IZNEVT after IEVT (gwf2evt8u1.f :435-438); a period that reads
+            # EVTR without iznevt data writes the current zones
+            if zones is not None and zones[n] >= 0:
+                f_evt.write(self._zone_entry(n))
 
         f_evt.close()
 
@@ -759,21 +1229,14 @@ class MfUsgEvt(Package):
             nevtop, ipakcb = ints[0], ints[1]
             ietfactor = ints[2] if header else 0
 
-        # Options. ETS zonal time-series is a dynamic ATS-coupled execution mode
-        # (external IUETS time-series superseding the EVTR array), not static I/O;
-        # fail here, before reading any stress-period data, so nothing is parsed
-        # partially (see __init__ and Stage 4.6F-B for the full spec).
-        mxetzones = 0
-        if any(tok.upper() == "ETS" for tok in t):
-            if openfile:
-                f.close()
-            raise NotImplementedError(
-                "MfUsgEvt.load: EVT ETS zonal time-series ('ETS MXZNEVT') is not "
-                "supported -- it is an ATS-coupled dynamic mode reading an "
-                "external time-series file (IUETS) that supersedes the EVTR "
-                "array; FloPy models static EVT I/O only (deferred, Stage "
-                "4.6F-B)."
-            )
+        # ETS option: URWORD finds the word ETS on the line, comments
+        # included, in any case, while the search starts before column 200
+        # (gwf2evt8u1.f :74-96); the word sets the option whatever its number
+        # (:78, :93), which only USG-T prints: without a number > 0 the number
+        # of zones is INEVTZONES of stress period 1 (:434)
+        words = _item2_words(line)
+        ets = "ETS" in words
+        mxetzones = _word_int(words, "ETS", 0, f if openfile else None) if ets else 0
 
         # dataset 2b for mfusg
         if not model.structured and nevtop == 2:
@@ -814,31 +1277,35 @@ class MfUsgEvt(Package):
         exdp = {}
         ievt = {}
         evtr_parm_d = {}
-        # iznevt = {}
+        iznevt = {}
+        inznevt = {}
         current_surf = []
         current_evtr = []
         current_exdp = []
         current_ievt = []
-        current_iznevt = []
         # NEVTOP=2: the INIEVT read in every period
         inievt_read = {}
-        # inznevt = [0] * nper
+        # stress periods that read EVTR (an array or parameter records)
+        evtr_read = set()
         for iper in range(nper):
             line = f.readline()
             t = line.strip().split()
-            # The per-SP INEVTZONES flag belongs to the ETS zonal time-series
-            # mode (it (re)reads the IZNEVT zone-index array and drives the
-            # external ETS file). That mode is not modeled; fail explicitly here
-            # rather than mis-parsing the header (deferred, Stage 4.6F-B).
-            if any(tok.upper() == "INEVTZONES" for tok in t):
-                if openfile:
-                    f.close()
-                raise NotImplementedError(
-                    "MfUsgEvt.load: the per-stress-period 'INEVTZONES' flag is "
-                    "part of the EVT ETS zonal time-series mode (IZNEVT zone "
-                    "array + external ETS file), which is not supported -- FloPy "
-                    "models static EVT I/O only (deferred, Stage 4.6F-B)."
-                )
+            # INEVTZONES c (0 without the word): RP reads the line into 200
+            # characters and URWORD blanks the last one, so the word counts up
+            # to column 199 (gwf2evt8u1.f :195, :212-227); USG-T reads the
+            # value with or without ETS and stops if it is not an integer,
+            # and without ETS does not use it (:427)
+            words = _words(line[:199])
+            if "INEVTZONES" in words:
+                n = _word_int(words, "INEVTZONES", iper + 1, f if openfile else None)
+                if ets:
+                    inznevt[iper] = n
+            elif ets:
+                inznevt[iper] = 0
+            if ets and iper == 0 and mxetzones <= 0:
+                # USG-T only prints the number after ETS; the number of
+                # zones is INEVTZONES (gwf2evt8u1.f :434)
+                mxetzones = inznevt[0] if inznevt[0] > 0 else 1
             insurf = int(t[0])
             inevtr = int(t[1])
             inexdp = int(t[2])
@@ -860,6 +1327,7 @@ class MfUsgEvt(Package):
                 surf[iper] = current_surf
 
             if inevtr >= 0:
+                evtr_read.add(iper)
                 if npar == 0:
                     if model.verbose:
                         print(f"   loading evtr stress period {iper + 1:3d}...")
@@ -874,8 +1342,10 @@ class MfUsgEvt(Package):
                 else:
                     records = read_active_array_parameters(f, inevtr, pak_parms)
                     evtr_parm_d[iper] = records
+                    # ModflowParBc keeps names and instances in lower case
+                    # (mfparbc.py :102), as ModflowEvt.load reads them
                     parm_dict = {
-                        name.lower(): (inst if inst else "static")
+                        name.lower(): (inst.lower() if inst else "static")
                         for name, inst in records
                     }
                     t = mfparbc.parameter_bcfill(model, u2d_shape, parm_dict, pak_parms)
@@ -899,12 +1369,17 @@ class MfUsgEvt(Package):
                         model, u2d_shape, np.int32, t.array - 1, "ievt"
                     )
                     ievt[iper] = current_ievt
-            # if inznevt[iper] > 0:
-            #     if model.verbose:
-            #         print(f"   loading iznevt stress period {iper + 1:3d}...")
-            #     current_iznevt = Util2d.load(f, model,
-            #     (inznevt[iper],), np.int32, "iznevt", ext_unit_dict)
-            # iznevt[iper] = current_iznevt
+            if ets and inznevt[iper] >= 0:
+                if model.verbose:
+                    print(f"   loading iznevt stress period {iper + 1:3d}...")
+                try:
+                    iznevt[iper] = Util2d.load(
+                        f, model, u2d_shape, np.int32, "iznevt", ext_unit_dict
+                    )
+                except Exception:
+                    if openfile:
+                        f.close()
+                    raise
 
         if openfile:
             f.close()
@@ -927,8 +1402,31 @@ class MfUsgEvt(Package):
             args["inievt"] = inievt_read
         elif nevtop == 2:
             args["inievt"] = {k: n for k, n in inievt_read.items() if n < 0} or None
-        # args["inznevt"] = inznevt
-        # args["iznevt"] = iznevt
+        if ets:
+            # a period after the first that reads EVTR, or IEVT with other
+            # nodes, and reuses the zones keeps that EVTR in place of the
+            # series (gwf2evt8u1.f :273-300, :428-433, :452-457): the value
+            # is kept, and write_file rejects it until it is left out of
+            # inznevt or iznevt is given
+            reread = _ievt_reread(model, nevtop, {k: u.array for k, u in ievt.items()})
+            again = sorted(k for k in evtr_read | reread if k > 0 and inznevt[k] < 0)
+            if again:
+                periods = ", ".join(str(k + 1) for k in again)
+                warnings.warn(
+                    f"MfUsgEvt.load: ETS and stress period {periods} read EVTR "
+                    "or IEVT with other nodes, with INEVTZONES < 0: USG-T keeps "
+                    "the EVTR of each IEVT position in place of the ET series "
+                    "until it reads the next series record (gwf2evt8u1.f "
+                    ":273-300, :428-433, :452-457). The values are kept "
+                    "and write_file rejects them (ValueError) until they are "
+                    "left out of inznevt (the current zones are then written) "
+                    "or iznevt is given for those periods.",
+                    UserWarning,
+                )
+            args["iznevt"] = iznevt
+            args["inznevt"] = inznevt
+            if nevtop == 2:
+                _short_inievt_warning(model, inievt_read)
 
         # If the file is parameterized, either preserve the parameter syntax
         # (default) or expand it to concrete EVTR arrays (expand_parameters=True
