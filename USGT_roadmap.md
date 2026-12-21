@@ -653,7 +653,11 @@ with three significant digits.
   has no solver for it), record 1b beyond column 200, lines of 400
   characters or more, words between apostrophes in the blocks, HCLOSE <= 0
   in a block (no check), and the option word after a comment character in
-  `options2` given through the API (checked on load only).
+  `options2` given through the API (checked on load only). USG-T reads
+  bytes and FloPy decoded text, so a word with a letter outside ASCII is
+  judged by how the file was decoded: read as cp1252, the default on
+  Windows, such a word in record 1b is not the option for FloPy either,
+  and the file loads without it, as USG-T runs it.
 - `SOLVEROUTPUTFILE n` warns on load and is not kept (the separate solver
   output is not written).
 - load and write check the option words the same way: split on spaces,
