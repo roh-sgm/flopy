@@ -706,7 +706,8 @@ OC with transport, CLN, DPF, FASTFORWARD or BOOTSTRAPPING; IHDDFL = 0 in
 numeric OC without ATS (unchanged); fixed-format numeric ATS records.
 
 Since O10-A the conversion of numeric ATS records covers more of what USG-T
-reads, and the list of rejected cases above is replaced by this one. USG-T
+reads; the list of rejected cases above and its "Not covered" sentence are
+replaced by what follows. USG-T
 reads one ATS record and one set of flags per stress period. Loaded as
 words (free-format flow models):
 
@@ -752,9 +753,12 @@ drawdowns from before the failed step; the word form writes none of them.
 Tested with hand-written numeric files against their FloPy rewrite (heads,
 cell-by-cell budget, time steps) with USG-T 2.8.1 and 2.7.0, on DISU models
 of one and two layers in free format, with sensitivity controls. Not run
-with an engine: a numeric file with NPSTPS 0 (USG-T evaluates MOD(KSTP,0)),
-structured grids and fixed format. Still open: NPSTPS that changes between
-periods (needs a numeric writer); numeric OC without ATS, which keeps the
+with an engine: a numeric file with NPSTPS 0 (USG-T evaluates MOD(KSTP,0))
+and fixed format. The tests in the repository use no structured grid;
+hand-written structured models of two and three layers were run outside
+the tests, with the same result. Still open: NPSTPS that changes between
+periods and NPTIMES on in some records and off in others (both need a
+numeric writer); numeric OC without ATS, which keeps the
 upstream behavior (a time step with INCODE < 0 loses its flags, IHDDFL = 0
 still writes the head actions, ICBCFL = 2 loads non-compact); a words OC
 with FASTFORWARD on the ATSA line loses it on load, and the writer puts
