@@ -5,6 +5,7 @@ Contains the MfUsgSms class. Note that the user can access
 the MfUsgSms class as `flopy.mfusg.MfUsgSms`.
 """
 
+import re
 import warnings
 
 import numpy as np
@@ -27,7 +28,29 @@ _SMS_OPTIONS = (
     "SHIFT",
     "TRUNCATEDNEWTON",
     "TRUNCATEDNEWTONCUTOFF",
+    "STRESSPERIODSETTINGS",
 )
+
+# Words of the PERIOD blocks, in the order SMS_PERSP_READ checks them
+# (glo2sms-u1.f:477-510); the three INTEGER ones are rounded with NINT when
+# applied (SMS_PERSP_APPLY, :563, :573, :578).
+_SPS_WORDS = (
+    "HCLOSE",
+    "HICLOSE",
+    "MXITER",
+    "ITER1",
+    "THETA",
+    "AKAPPA",
+    "GAMMA",
+    "AMOMENTUM",
+    "NUMTRACK",
+    "BTOL",
+    "BREDUC",
+    "RESLIM",
+    "TRUNCATEDNEWTONCUTOFF",
+    "RCLOSE",
+)
+_SPS_INTEGER = ("MXITER", "ITER1", "NUMTRACK")
 
 
 def _real(word, name):
@@ -49,6 +72,8 @@ def _check_real(value, name):
         x = float(value)
     except (TypeError, ValueError):
         raise ValueError(f"MfUsgSms: {name} must be a number, got {value!r}")
+    except OverflowError:
+        raise ValueError(f"MfUsgSms: {name}={value} is beyond the REAL range")
     if not np.isfinite(x) or _real32(x) is None:
         raise ValueError(f"MfUsgSms: {name}={x} is not a finite REAL value")
     return x
@@ -61,8 +86,8 @@ def _scan_options(words):
     upper case. TRUNCATEDNEWTONCUTOFF takes the next word as a REAL (every
     occurrence is checked; a missing word is read as 0.0, another word stops
     USG-T), SOLVEROUTPUTFILE takes the next word as its unit, other words
-    are ignored like in USG-T. STRESSPERIODSETTINGS raises. Returns the
-    (option, value) pairs in their order, duplicates included.
+    are ignored like in USG-T. Returns the (option, value) pairs in their
+    order, duplicates included.
     """
     words = [w.upper() for w in words]
     found = []
@@ -70,11 +95,6 @@ def _scan_options(words):
     while i < len(words):
         word = words[i]
         i += 1
-        if word == "STRESSPERIODSETTINGS":
-            raise NotImplementedError(
-                "MfUsgSms: STRESSPERIODSETTINGS (per-stress-period solver "
-                "settings in PERIOD blocks) is not supported"
-            )
         if word in ("TRUNCATEDNEWTONCUTOFF", "SOLVEROUTPUTFILE"):
             value = 0.0 if word == "TRUNCATEDNEWTONCUTOFF" else ""
             if i < len(words):
@@ -95,6 +115,171 @@ def _real_text(value):
     if np.float32(float(text)) == np.float32(value):
         return text
     return f"{_stofrac_word(value):>9s}"
+
+
+def _words(line):
+    """Words of a line split like URWORD: spaces, tabs and commas."""
+    return line.replace(",", " ").replace("\t", " ").split()
+
+
+_AZ = str.maketrans("abcdefghijklmnopqrstuvwxyz", "ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+
+
+def _upper_az(word):
+    """Upper case of a-z only, as URWORD does (not other letters)."""
+    return word.translate(_AZ)
+
+
+def _urwords(line):
+    """Words of a line as URWORD takes them (utl7u1.f:50-87): separated by
+    spaces, commas and tabs; a word that starts with an apostrophe ends at
+    the next apostrophe (or the end of the line) and may hold spaces and
+    commas. Only a-z are put in upper case (NCODE 1), and trailing blanks
+    are dropped, as the Fortran comparison ignores them."""
+    line = line.rstrip("\r\n")
+    words, i, n = [], 0, len(line)
+    while i < n:
+        if line[i] in " ,\t":
+            i += 1
+        elif line[i] == "'":
+            j = line.find("'", i + 1)
+            j = n if j < 0 else j
+            words.append(_upper_az(line[i + 1 : j].rstrip(" ")))
+            i = j + 1
+        else:
+            j = i
+            while j < n and line[j] not in " ,\t":
+                j += 1
+            words.append(_upper_az(line[i:j]))
+            i = j
+    return words
+
+
+def _blank(line):
+    """True for a line USG-T skips as blank: spaces only (LEN_TRIM 0); the
+    line end is not part of it. Tabs and commas are not blank."""
+    return not line.rstrip("\r\n").strip(" ")
+
+
+def _nint(value):
+    """Fortran NINT of the REAL USG-T reads for value (half away from 0)."""
+    x = float(np.float32(value))
+    return int(np.copysign(np.floor(abs(x) + 0.5), x))
+
+
+def _check_sps_value(word, value, iper):
+    """Checks of a PERIOD block value shared by load and write_file:
+    ValueError for an INTEGER word outside INTEGER after NINT (G6) and for
+    MXITER <= 0 (G5); UserWarning for ITER1 <= 0 (G7) and for HICLOSE or
+    RCLOSE <= 0 (G8)."""
+    where = f"MfUsgSms: {word} {value} in PERIOD {iper}"
+    if word in _SPS_INTEGER:
+        n = _nint(value)
+        if not -(2**31) <= n <= 2**31 - 1:
+            raise ValueError(
+                f"{where} is {n} as USG-T reads it (single-precision REAL "
+                "rounded with NINT), outside the INTEGER range"
+            )
+        if word == "MXITER" and n <= 0:
+            raise ValueError(
+                f"{where} is {n} after NINT: USG-T makes no outer iteration "
+                "and ends without solving that stress period"
+            )
+        if word == "ITER1" and n <= 0:
+            warnings.warn(
+                f"{where} is {n} after NINT: PCGU and IMS ignore it and keep "
+                "their ITER1; XMD uses it and makes no inner iteration"
+            )
+    elif word in ("HICLOSE", "RCLOSE") and np.float32(value) <= 0:
+        warnings.warn(
+            f"{where} is <= 0 as the REAL USG-T reads: PCGU and IMS ignore "
+            "it and keep their own value; XMD uses it"
+        )
+
+
+def _read_periods(readline, nline, nper):
+    """PERIOD blocks read like SMS_PERSP_READ (glo2sms-u1.f:451-517).
+
+    ``readline`` reads the next line and counts it in ``nline[0]``. Blank
+    lines (spaces only: LEN_TRIM 0, :453 and :471) and lines whose first
+    word starts with '#' are skipped. A line of tabs or commas is not blank
+    for USG-T and has no word. The first other line that is not BEGIN ends
+    the reading (USG-T ignores it and the rest of the file): a UserWarning
+    names it. Inside a block a line with no word stops USG-T (UNKNOWN
+    KEYWORD): ValueError. BEGIN, END and the words are compared with only
+    a-z in upper case, like URWORD. Returns {kper: {WORD: value}} with
+    zero-based kper; a value is an int when its text is an integer.
+    """
+    settings = {}
+    while True:
+        line = readline()
+        if not line:
+            return settings
+        if _blank(line):
+            continue
+        words = _words(line)
+        if words and words[0].startswith("#"):
+            continue
+        if not words or _upper_az(words[0]) != "BEGIN":
+            text = line.strip() or line.rstrip("\r\n")
+            warnings.warn(
+                f"MfUsgSms.load: line {nline[0]} {text!r} is not a "
+                "BEGIN line: USG-T stops reading the PERIOD blocks there and "
+                "ignores that line and the rest of the file. FloPy reads the "
+                "same: what follows is not kept and is not written again"
+            )
+            return settings
+        # the word after BEGIN is not checked by USG-T (:458)
+        text = words[2] if len(words) > 2 else "0"
+        # sign and ASCII digits (Python int() also reads 1_0 and digits of
+        # other scripts, which stop USG-T)
+        if not re.fullmatch(r"[+-]?[0-9]+", text):
+            raise ValueError(
+                f"MfUsgSms.load: line {nline[0]}: the PERIOD number {text!r} "
+                "is not an INTEGER (USG-T stops)"
+            )
+        iper = int(text)
+        if iper < 1 or (nper > 0 and iper > nper):
+            raise ValueError(
+                f"MfUsgSms.load: line {nline[0]}: PERIOD {iper} is out of "
+                f"range 1 to NPER={nper} (USG-T stops)"
+            )
+        block = settings.setdefault(iper - 1, {})
+        while True:
+            line = readline()
+            if not line:
+                return settings
+            if _blank(line):
+                continue
+            words = _words(line)
+            if not words:
+                text = line.rstrip("\r\n")
+                raise ValueError(
+                    f"MfUsgSms.load: line {nline[0]} {text!r} has no word: only "
+                    "a line of spaces is blank for USG-T, which stops with "
+                    "UNKNOWN KEYWORD"
+                )
+            if words[0].startswith("#"):
+                continue
+            word = _upper_az(words[0])
+            if word == "END":
+                break
+            if word not in _SPS_WORDS:
+                raise ValueError(
+                    f"MfUsgSms.load: line {nline[0]}: {word} is not a word of "
+                    f"a PERIOD block (USG-T stops): {', '.join(_SPS_WORDS)}"
+                )
+            if len(words) < 2:
+                # USG-T reads a missing value as 0.0 without a message
+                raise ValueError(
+                    f"MfUsgSms.load: line {nline[0]}: {word} has no value "
+                    "(USG-T would read 0.0 without a message)"
+                )
+            value = _real(words[1], word)
+            if re.fullmatch(r"[+-]?\d+", words[1]):
+                value = int(words[1])
+            _check_sps_value(word, value, iper)
+            block[word] = value
 
 
 class MfUsgSms(Package):
@@ -304,8 +489,24 @@ class MfUsgSms(Package):
         nonlinear (item 2) and XMD/PCGU parameter records are not written.
     options2 : str or list of str, optional
         Options of record 1b, after LINMETH: SOLVEACTIVE, DAMPBOT, SHIFT,
-        TRUNCATEDNEWTON and TRUNCATEDNEWTONCUTOFF value (case-insensitive in
-        USG-T). STRESSPERIODSETTINGS is not supported.
+        TRUNCATEDNEWTON, TRUNCATEDNEWTONCUTOFF value and STRESSPERIODSETTINGS
+        (case-insensitive in USG-T).
+    stress_period_settings : dict, optional
+        Solver settings by stress period, written as the PERIOD blocks of
+        the STRESSPERIODSETTINGS option of USG-T 2.8.1:
+        ``{kper: {word: value}}`` with zero-based kper (``{1: ...}`` is
+        ``BEGIN PERIOD 2``) and the words HCLOSE, HICLOSE, MXITER, ITER1,
+        THETA, AKAPPA, GAMMA, AMOMENTUM, NUMTRACK, BTOL, BREDUC, RESLIM,
+        TRUNCATEDNEWTONCUTOFF and RCLOSE (any case). USG-T reads every value
+        as a single-precision REAL and rounds MXITER, ITER1 and NUMTRACK with
+        NINT. A word keeps its value in the next stress periods until another
+        block changes it. None (default) writes no blocks and does not add
+        the option; the option is still written when STRESSPERIODSETTINGS is
+        in options2 (as after loading a file that has it): then None writes
+        the option without blocks, like ``{}``. With a dict,
+        STRESSPERIODSETTINGS is added to record 1b, before the options of
+        options2, when it is not in options2. The Fortran calls the
+        option name provisional; it is the one USG-T 2.8.1 reads.
 
     Attributes
     ----------
@@ -321,8 +522,55 @@ class MfUsgSms(Package):
     Loading follows SMS7U1AR (USG-T 2.8.1): option words of record 1b are
     read in any case and kept in their order (SHIFT included); other words
     of that record are ignored like in USG-T. SOLVEROUTPUTFILE n is not kept
-    (warning: the separate solver output is not written) and
-    STRESSPERIODSETTINGS raises NotImplementedError on load and write.
+    (warning: the separate solver output is not written).
+
+    PERIOD blocks (STRESSPERIODSETTINGS) follow SMS_PERSP_READ and
+    SMS_PERSP_APPLY of USG-T 2.8.1. They start after the lines USG-T takes
+    for the solver records: PCGU reads one line also with a preset (so with
+    SIMPLE, MODERATE or COMPLEX and LINMETH 2 a line must come before the
+    first block; FloPy writes a blank one), IMS (LINMETH 5) one line without
+    a preset. Blank lines (spaces only; a line of tabs or commas is not
+    blank for USG-T) and lines whose first word starts with '#' are
+    skipped; repeated blocks for a period are merged. STRESSPERIODSETTINGS
+    in record 1b in these forms raises ValueError on load: after a comment
+    character (#, ;, !), between apostrophes (closed or not, with trailing
+    blanks), glued to other text, with letters other than a-z, or after
+    SOLVEROUTPUTFILE (USG-T stops). This holds also when the file runs:
+    FloPy is stricter than USG-T there so that the blocks are not lost
+    without a message; the message says how to fix the file. USG-T
+    compares whole words as URWORD takes them, so a longer word or a quoted
+    text that holds the word does not turn the option on and loads without
+    it. Errors that stop
+    USG-T or that it reads without a message as another value (a period out
+    of range, an unknown word, a missing value read as 0.0, a value that is
+    not a number, MXITER <= 0 or an INTEGER word outside the INTEGER range
+    after NINT) raise ValueError, on load and before the file is opened on
+    write. The first line that is not BEGIN ends the reading without an
+    error in USG-T, which ignores that line and the rest of the file:
+    FloPy reads the same and warns, and does not write that part again.
+    Warnings name what USG-T does with ITER1 <= 0, HICLOSE <= 0 or
+    RCLOSE <= 0 (PCGU and IMS keep their own value, XMD uses it) and with a
+    MXITER above the one of record 1b (USG-T uses that one). A
+    TRUNCATEDNEWTONCUTOFF <= 0 turns the truncated Newton off for that
+    stress period, and a THETA of a block is used as given (USG-T does not
+    correct it). Values of words that are not INTEGER are written as REAL
+    text, also when given as Python ints. USG-T 2.7 ignores the option and
+    the blocks without an error (warning on write); it has no IMS solver
+    either. Not handled: record 1b beyond column 200 (USG-T reads 200
+    columns, glo2sms-u1.f:32 and :157; FloPy does not check it, and the
+    option added on write takes 21 more), lines of 400 characters or more (USG-T drops
+    column 400, FloPy reads the whole line), words between apostrophes in
+    the blocks (a quoted BEGIN is taken as a line that is not BEGIN: FloPy
+    warns and drops what USG-T reads; a quoted value raises ValueError)
+    and HCLOSE <= 0 in a block (no check).
+
+    Order with the solver words of the OC file (MfUsgOc): without ATS the
+    OC record of a time step is read after that step is solved, so an OC
+    value applies from the next time step on, until the start of the next
+    stress period, where each word set by a block of that or an earlier
+    stress period is applied again (a word no block sets keeps the OC
+    value); with ATS the OC is read at the start of the stress period,
+    before the SMS settings, and the SMS value wins.
     BTOL, BREDUC and RES_LIM are read and written only when NUMTRACK > 0.
     REAL values accept E, D or Q exponents; they are written with 9.2e when
     that keeps the single-precision value USG-T reads, otherwise with the
@@ -375,6 +623,7 @@ class MfUsgSms(Package):
         options2=None,
         unitnumber=None,
         filenames=None,
+        stress_period_settings=None,
     ):
         msg = (
             "Model object must be of type flopy.mfusg.MfUsg\n"
@@ -447,6 +696,7 @@ class MfUsgSms(Package):
             if not isinstance(options2, list):
                 options2 = [options2]
             self.options2 = options2
+        self.stress_period_settings = stress_period_settings
 
         self.parent.add_package(self)
         return
@@ -461,7 +711,14 @@ class MfUsgSms(Package):
 
         """
         nopt = len(self.options)
-        self._check_before_writing(nopt)
+        blocks = self._check_before_writing(nopt)
+        # the added option goes first: after a TRUNCATEDNEWTONCUTOFF without
+        # a value USG-T would read it as the cutoff REAL and stop
+        options2 = self.options2
+        if blocks is not None and not self._sps_in_options2():
+            options2 = ["STRESSPERIODSETTINGS"] + options2
+        # record 1b as written, read like load (before the file is opened)
+        _scan_options(line_parse(" ".join(str(o) for o in options2)))
         f = open(self.fn_path, "w")
         f.write(f"{self.heading}\n")
         if nopt > 0:
@@ -471,8 +728,8 @@ class MfUsgSms(Package):
             f" {r(self.hclose)} {r(self.hiclose)} {self.mxiter:9d} {self.iter1:9d}"
             f" {self.iprsms:9d} {self.nonlinmeth:9d} {self.linmeth:9d} "
         )
-        if len(self.options2) > 0:
-            f.write(" ".join(self.options2))
+        if len(options2) > 0:
+            f.write(" ".join(options2))
         f.write("\n")
 
         if self.nonlinmeth != 0 and nopt == 0:
@@ -497,12 +754,93 @@ class MfUsgSms(Package):
                 f" {r(self.rclosepcgu)} {r(self.relaxpcgu)}\n"
             )
         f.write("\n")
+        # PERIOD blocks, read by SMS_PERSP_READ after the records above
+        for kper, words in (blocks or {}).items():
+            f.write(f"BEGIN PERIOD {kper + 1}\n")
+            for word, value in words.items():
+                # a REAL word is written as REAL text also for an int (an int
+                # of more than 30 characters stops USG-T, URWORD F30.0)
+                if word in _SPS_INTEGER and isinstance(value, (int, np.integer)):
+                    text = str(int(value))
+                else:
+                    text = _real_text(value).strip()
+                f.write(f"  {word} {text}\n")
+            f.write("END PERIOD\n")
         f.close()
 
+    def _sps_in_options2(self):
+        """True when options2 holds STRESSPERIODSETTINGS (read like load)."""
+        words = line_parse(" ".join(str(o) for o in self.options2))
+        return "STRESSPERIODSETTINGS" in [w for w, _ in _scan_options(words)]
+
+    def _check_sps(self):
+        """PERIOD blocks to write, checked before the file is opened: None
+        without the option, else {kper: {WORD: value}} sorted by period and
+        with the words in the order of USG-T. ValueError for guards G1, G2,
+        G4, G5, G6 and G9; UserWarning for A1, A2, G7 and G8."""
+        for option in self.options:
+            if "STRESSPERIODSETTINGS" in [w.upper() for w in _words(str(option))]:
+                raise ValueError(
+                    "MfUsgSms: STRESSPERIODSETTINGS goes in options2 (record "
+                    "1b); in options (record 1a) USG-T does not read it"
+                )
+        settings = self.stress_period_settings
+        if settings is None:
+            if not self._sps_in_options2():
+                return None
+            settings = {}
+        if not isinstance(settings, dict):
+            raise ValueError(
+                "MfUsgSms: stress_period_settings must be None or a dict "
+                f"{{kper: {{word: value}}}}, got {type(settings).__name__}"
+            )
+        nper = self.parent.nper
+        blocks = {}
+        for kper in sorted(settings, key=repr):
+            words = settings[kper]
+            if (
+                not isinstance(kper, (int, np.integer))
+                or isinstance(kper, (bool, np.bool_))
+                or kper < 0
+                or (nper > 0 and kper >= nper)
+            ):
+                raise ValueError(
+                    f"MfUsgSms: stress_period_settings key {kper!r} is not a "
+                    f"zero-based PERIOD number from 0 to nper-1={nper - 1}"
+                )
+            if not isinstance(words, dict):
+                raise ValueError(
+                    f"MfUsgSms: stress_period_settings[{kper}] (PERIOD "
+                    f"{kper + 1}) must be a dict {{word: value}}"
+                )
+            block = {}
+            for word, value in words.items():
+                name = word.upper() if isinstance(word, str) else None
+                if name not in _SPS_WORDS:
+                    raise ValueError(
+                        f"MfUsgSms: {word!r} in PERIOD {kper + 1} is not a word "
+                        f"of a PERIOD block: {', '.join(_SPS_WORDS)}"
+                    )
+                _check_real(value, name)
+                _check_sps_value(name, value, kper + 1)
+                if name == "MXITER" and _nint(value) > self.mxiter:
+                    warnings.warn(
+                        f"MfUsgSms: MXITER {value} in PERIOD {kper + 1} is "
+                        f"above the MXITER of record 1b ({self.mxiter}): "
+                        "USG-T uses that one"
+                    )
+                block[name] = value
+            blocks[int(kper)] = {w: block[w] for w in _SPS_WORDS if w in block}
+        warnings.warn(
+            "MfUsgSms: STRESSPERIODSETTINGS and its PERIOD blocks are read by "
+            "USG-T 2.8.1; USG-T 2.7 ignores them without an error"
+        )
+        return dict(sorted(blocks.items()))
+
     def _check_before_writing(self, nopt):
-        """Reject, before the file is opened, STRESSPERIODSETTINGS (not
-        supported) and REAL values that are missing, not finite or beyond
-        the REAL range in the records that will be written."""
+        """Reject, before the file is opened, REAL values that are missing,
+        not finite or beyond the REAL range in the records that will be
+        written and wrong PERIOD blocks; returns the blocks (_check_sps)."""
         # same reading as load (separators, every option with its value)
         _scan_options(line_parse(" ".join(str(o) for o in self.options2)))
         names = ["hclose", "hiclose"]
@@ -516,6 +854,7 @@ class MfUsgSms(Package):
             names += ["rclosepcgu", "relaxpcgu"]
         for name in names:
             _check_real(getattr(self, name), name.upper())
+        return self._check_sps()
 
     @classmethod
     def load(cls, f, model, ext_unit_dict=None):
@@ -572,9 +911,16 @@ class MfUsgSms(Package):
             filename = f
             f = open(filename, "r")
 
+        # lines read so far, for the line numbers of the PERIOD blocks
+        nline = [0]
+
+        def readline():
+            nline[0] += 1
+            return f.readline()
+
         # dataset 0 -- header
         while True:
-            line = f.readline()
+            line = readline()
             if line[0] != "#":
                 break
 
@@ -587,7 +933,7 @@ class MfUsgSms(Package):
         nopt = len(options)
 
         if nopt > 0:
-            line = f.readline()
+            line = readline()
 
         # Record 1b -- line will have already been read
         if model.verbose:
@@ -609,7 +955,40 @@ class MfUsgSms(Package):
         # OPTIONS2
         options2 = []
         dropped = []
-        for word, value in _scan_options(ll):
+        scanned = _scan_options(ll)
+        # STRESSPERIODSETTINGS where USG-T and the reading of options above
+        # disagree (after a comment character, between apostrophes, glued
+        # to other text): USG-T compares the whole words URWORD takes. Even
+        # when the file runs, this is an error, so that the blocks are not
+        # lost (or added) without a message
+        found = "STRESSPERIODSETTINGS" in [w for w, _ in scanned]
+        urwords = _urwords(line)
+        if found != ("STRESSPERIODSETTINGS" in urwords):
+            k = urwords.index("STRESSPERIODSETTINGS") if not found else 0
+            if found:
+                how = (
+                    "USG-T does not read STRESSPERIODSETTINGS there (glued "
+                    "to other text, or with letters other than a-z) and "
+                    "FloPy would: remove the word or write it alone, in "
+                    "letters a-z"
+                )
+            elif k > 0 and urwords[k - 1] == "SOLVEROUTPUTFILE":
+                how = (
+                    "USG-T stops there: after SOLVEROUTPUTFILE it reads "
+                    "STRESSPERIODSETTINGS as the unit number; write the unit "
+                    "number after SOLVEROUTPUTFILE"
+                )
+            else:
+                how = (
+                    "USG-T reads STRESSPERIODSETTINGS there and FloPy would "
+                    "not: remove the comment character or the apostrophes "
+                    "before or around the word"
+                )
+            raise ValueError(
+                f"MfUsgSms.load: record 1b {line.strip()!r}: {how}. FloPy "
+                "cannot keep the option and its PERIOD blocks in that form"
+            )
+        for word, value in scanned:
             if word == "TRUNCATEDNEWTONCUTOFF":
                 options2.append(f" {word} {_real_text(value).strip()}")
             elif word == "SOLVEROUTPUTFILE":
@@ -638,7 +1017,7 @@ class MfUsgSms(Package):
                     "NUMTRACK BTOL BREDUC RESLIM..."
                 )
             while True:
-                line = f.readline()
+                line = readline()
                 if line[0] != "#":
                     break
             ll = line_parse(line)
@@ -672,7 +1051,7 @@ class MfUsgSms(Package):
                     "   loading IACL NORDER LEVEL NORTH IREDSYS RRCTOL IDROPTOL EPSRN"
                 )
             while True:
-                line = f.readline()
+                line = readline()
                 if line[0] != "#":
                     break
             ll = line_parse(line)
@@ -701,7 +1080,7 @@ class MfUsgSms(Package):
             if model.verbose:
                 print("   loading [CLIN] IPC ISCL IORD RCLOSEPCGU [RELAXPCGU]")
             while True:
-                line = f.readline()
+                line = readline()
                 if line[0] != "#":
                     break
             ll = line_parse(line)
@@ -718,6 +1097,18 @@ class MfUsgSms(Package):
                     f"   CLIN {clin} IPC {ipc} ISCL {iscl} IORD {iord} "
                     f"   RCLOSEPCGU {rclosepcgu}  RELAXPCGU {relaxpcgu}"
                 )
+
+        # PERIOD blocks (STRESSPERIODSETTINGS), read after the lines USG-T
+        # takes for the solver records: PCGU reads one line also with a
+        # preset (pcgu7.f:174) and IMS one line without a preset
+        stress_period_settings = None
+        if "STRESSPERIODSETTINGS" in [w for w, _ in scanned]:
+            if (linmeth == 2 and nopt > 0) or (linmeth == 5 and nopt == 0):
+                while True:
+                    line = readline()
+                    if not line or line[0] != "#":
+                        break
+            stress_period_settings = _read_periods(readline, nline, model.nper)
 
         if openfile:
             f.close()
@@ -765,6 +1156,7 @@ class MfUsgSms(Package):
             relaxpcgu=relaxpcgu,
             unitnumber=unitnumber,
             filenames=filenames,
+            stress_period_settings=stress_period_settings,
         )
 
     @staticmethod

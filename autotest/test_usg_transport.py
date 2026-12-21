@@ -14049,11 +14049,7 @@ def test_mfusg_sms_invalid_real_on_load(function_tmpdir, word):
             ValueError,
             "TRUNCATEDNEWTONCUTOFF",
         ),
-        (
-            ("options2", ["stressperiodsettings"]),
-            NotImplementedError,
-            "STRESSPERIODSETTINGS",
-        ),
+        (("stress_period_settings", {-1: {}}), ValueError, "PERIOD"),
     ],
     ids=[
         "hclose_inf",
@@ -14062,7 +14058,7 @@ def test_mfusg_sms_invalid_real_on_load(function_tmpdir, word):
         "btol_none",
         "epsrn_text",
         "cutoff_text",
-        "stressperiodsettings",
+        "sps_period_negative",
     ],
 )
 def test_mfusg_sms_checked_before_writing(function_tmpdir, change, error, match):
@@ -14080,13 +14076,15 @@ def test_mfusg_sms_checked_before_writing(function_tmpdir, change, error, match)
 
 
 def test_mfusg_sms_unsupported_options(function_tmpdir):
-    """STRESSPERIODSETTINGS is rejected; SOLVEROUTPUTFILE n warns and is not
-    kept; other words of record 1b (labels) are ignored like in USG-T."""
-    with pytest.raises(NotImplementedError, match="STRESSPERIODSETTINGS"):
-        _g04_load(
-            function_tmpdir / "a",
-            " 1.0E-6 1.0E-6 100 200 1 0 1 StressPeriodSettings\n" + _G04_XMD,
-        )
+    """STRESSPERIODSETTINGS is read (no PERIOD block here); SOLVEROUTPUTFILE
+    n warns and is not kept; other words of record 1b (labels) are ignored
+    like in USG-T."""
+    sms = _g04_load(
+        function_tmpdir / "a",
+        " 1.0E-6 1.0E-6 100 200 1 0 1 StressPeriodSettings\n" + _G04_XMD,
+    )
+    assert sms.stress_period_settings == {}
+    assert [w.strip().upper() for w in sms.options2] == ["STRESSPERIODSETTINGS"]
     with pytest.warns(UserWarning, match="solver output file is not written"):
         sms = _g04_load(
             function_tmpdir / "b",
@@ -14139,6 +14137,7 @@ _G04_SIGNATURE = [
     "options2",
     "unitnumber",
     "filenames",
+    "stress_period_settings",
 ]
 
 
@@ -14274,13 +14273,6 @@ def _g04_sentinel(sms):
 @pytest.mark.parametrize(
     "options2, error, match",
     [
-        (["SHIFT,STRESSPERIODSETTINGS"], NotImplementedError, "STRESSPERIODSETTINGS"),
-        (["shift\tstressperiodsettings"], NotImplementedError, "STRESSPERIODSETTINGS"),
-        (
-            ["SHIFT", "dampbot, StressPeriodSettings"],
-            NotImplementedError,
-            "STRESSPERIODSETTINGS",
-        ),
         (["TRUNCATEDNEWTONCUTOFF,NaN"], ValueError, "TRUNCATEDNEWTONCUTOFF"),
         (
             ["TRUNCATEDNEWTONCUTOFF 0.1 TRUNCATEDNEWTONCUTOFF NaN"],
@@ -14297,9 +14289,6 @@ def _g04_sentinel(sms):
         (["TRUNCATEDNEWTONCUTOFF SHIFT"], ValueError, "TRUNCATEDNEWTONCUTOFF"),
     ],
     ids=[
-        "comma_sps",
-        "tab_sps",
-        "elements_sps",
         "comma_nan",
         "second_nan",
         "first_inf",
@@ -14326,10 +14315,9 @@ def test_mfusg_sms_options2_rejected_before_writing(
 @pytest.mark.parametrize(
     "added, error",
     [
-        (["DAMPBOT,stressperiodsettings"], NotImplementedError),
         (["TRUNCATEDNEWTONCUTOFF\tNaN"], ValueError),
     ],
-    ids=["sps", "cutoff_nan"],
+    ids=["cutoff_nan"],
 )
 def test_mfusg_sms_options2_changed_after_load(function_tmpdir, added, error):
     sms = _g04_load(function_tmpdir, " 1.0E-6 1.0E-6 100 200 1 0 1 SHIFT\n" + _G04_XMD)
