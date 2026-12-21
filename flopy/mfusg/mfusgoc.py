@@ -193,10 +193,36 @@ def _first_record_words(line):
 class _NumericAts:
     """Numeric output control with ATS records (ATS1RP) written as words.
 
-    The word form keeps the values USG-T uses: ATS1RP replaces values below
-    its limits by the defaults and sets DELTAT=PERLEN in steady-state periods,
-    which the word form does not do. Cases the word form cannot represent are
-    rejected before anything is lost.
+    USG-T reads one ATS record and one set of flags per stress period
+    (GWF2BAS7OC once per period with ATS, mfusg.f 158-165). The word form
+    keeps the values USG-T uses: ATS1RP replaces values below its limits by
+    the defaults, sets DELTAT=PERLEN in steady-state periods and caps DELTAT
+    by TIMOT when the record has NPTIMES > 0, which the word form does not
+    do. The record NPTIMES only switches TIMOT on or off (in the flow models
+    loaded here its value is not used otherwise; transport and FASTFORWARD
+    use it, and are rejected) and the record NPSTPS is used as
+    MOD(KSTP,NPSTPS), so a negative value acts as its absolute value. IBOOT
+    acts when it is 1 and IBOOTSCALE when it is not 0, and only with
+    BOOTSTRAPPING; they become BOOTSTRAP, NOBOOTSTRAP, BOOTSTRAPSCALE and
+    NOBOOTSTRAPSCALE when they change (SGWF2BAS7N keeps them between
+    periods). INCODE < 0 reuses the head and drawdown flags of the previous
+    period; ICBCFL = 2 makes every later budget compact (IBDOPT = 2).
+
+    Rejected because the word form cannot represent what USG-T reads: a
+    DELTAT capped by TIMOT to a value that is not a REAL, and ICBCFL other
+    than 0 before the first ICBCFL = 2. Not supported in general, because
+    the word form has one NPTIMES and one NPSTPS for all periods: records
+    with NPTIMES on and off, and NPSTPS that changes between periods. Some
+    of these the words would represent (NPSTPS that differs only in
+    steady-state periods; NPTIMES off only in periods where TIMOT would not
+    cap DELTAT and no TIMOT not yet reached falls before the period end plus
+    TMINAT), but they are rejected too. Rejected because USG-T crashes:
+    NPTIMES > 0 in a record without TIMOT (not allocated). Rejected because
+    USG-T ends normally with wrong results: a first transient time step
+    beyond NPTIMES+1 (TIMOT read out of bounds; the period is not
+    simulated) and INCODE < 0 in stress period 1 (IOFLG not set; undefined
+    output, no heads written). Also rejected: fixed format, FASTFORWARD(C),
+    transport, CLN and DPF (not validated).
     """
 
     def __init__(self, model, kwargs, words):
@@ -205,7 +231,7 @@ class _NumericAts:
                 "MfUsgOc: numeric OC with ATS records in fixed format "
                 "(5F10.3,4I10) is not supported"
             )
-        for name in ("FASTFORWARD", "FASTFORWARDC", "BOOTSTRAPPING"):
+        for name in ("FASTFORWARD", "FASTFORWARDC"):
             if name in words:
                 raise NotImplementedError(
                     f"MfUsgOc: numeric OC with ATS records and {name} is not supported"
@@ -224,6 +250,12 @@ class _NumericAts:
         # TIMOT(1..NPTIMES+1) as ATS1RP reads it
         self.timot = [None] + list(kwargs["timot"] or []) + [_TIMOT_END]
         self.npstps = set()
+        self.timot_on = []
+        self.iboot = 0
+        self.ibootscale = 0
+        self.head = None  # head and drawdown words of the last IOFLG
+        self.compact = False
+        self.cbc_before = 0  # first ICBCFL other than 0 before an ICBCFL = 2
 
     def record(self, line, kper):
         """Word actions for the ATS record of stress period kper."""
@@ -235,30 +267,27 @@ class _NumericAts:
                 "DELTAT TMINAT TMAXAT TADJAT TCUTAT"
             )
         nptk, npsk, iboot, ibootscale = [int(w) for w in (words[5:9] + ["0"] * 4)[:4]]
-        if nptk != self.nptimes:
+        kp = kper + 1
+        on = nptk > 0
+        if on and self.nptimes <= 0:
             raise NotImplementedError(
-                f"MfUsgOc: ATS record of stress period {kper + 1} has NPTIMES "
-                f"{nptk}, but the first line has NPTIMES {self.nptimes}; "
-                "per-period values are not supported"
+                f"MfUsgOc: ATS record of stress period {kp} has NPTIMES {nptk} "
+                "but the first line gives no NPTIMES and TIMOT: USG-T reads "
+                "TIMOT, which it did not allocate (it crashes)"
             )
-        if iboot or ibootscale:
-            raise NotImplementedError(
-                f"MfUsgOc: ATS record of stress period {kper + 1}: IBOOT and "
-                "IBOOTSCALE other than 0 are not supported"
-            )
-        self.npstps.add(npsk)
+        self.timot_on.append(on)
+        self.npstps.add(abs(npsk))
         text = {}
         for name, word in zip(_ATS_WORDS, words[:5]):
             limit, default = _ATS_LIMITS[name]
             if _ats_real(word, name) < limit:
                 word = default
             text[name] = word
-        kp = kper + 1
         if self.steady[kper]:
             # DELTAT = PERLEN; a value at or above PERLEN is cut to PERLEN
             up = np.nextafter(np.float32(self.perlen[kper]), np.float32(np.inf))
             text["DELTAT"] = _stofrac_word(up).upper()
-        elif self.nptimes > 0:
+        elif on:
             if kp > self.nptimes + 1:
                 raise NotImplementedError(
                     f"MfUsgOc: ATS record of stress period {kp}: USG-T reads "
@@ -266,35 +295,70 @@ class _NumericAts:
                 )
             cap = self.timot[1] if kp == 1 else self.timot[kp] - self.timot[kp - 1]
             if _ats_real(text["DELTAT"], "DELTAT") > cap:
-                raise NotImplementedError(
-                    f"MfUsgOc: ATS record of stress period {kp}: DELTAT is "
-                    "limited by TIMOT in numeric OC only (not supported)"
-                )
-        return [f"{name} {text[name]}" for name in _ATS_WORDS]
+                if float(np.float32(cap)) != cap:
+                    raise NotImplementedError(
+                        f"MfUsgOc: ATS record of stress period {kp}: USG-T "
+                        f"caps DELTAT by TIMOT to {cap!r}, which is not a REAL "
+                        "value; USG-T reads it, but the word form cannot "
+                        "represent it"
+                    )
+                text["DELTAT"] = _stofrac_word(np.float32(cap)).upper()
+        actions = [f"{name} {text[name]}" for name in _ATS_WORDS]
+        boot, scale = int(iboot == 1), int(ibootscale != 0)
+        if boot != self.iboot:
+            actions.append("BOOTSTRAP" if boot else "NOBOOTSTRAP")
+            self.iboot = boot
+        if scale != self.ibootscale:
+            actions.append("BOOTSTRAPSCALE" if scale else "NOBOOTSTRAPSCALE")
+            self.ibootscale = scale
+        return actions
 
-    def flags(self, kper, words, incode, ihddfl, icbcfl, ioflg=()):
-        """Reject numeric flags the word form would change."""
+    def flags(self, kper, incode, icbcfl):
+        """Check the flags of stress period kper before they are used."""
         msg = f"MfUsgOc: numeric OC with ATS records, stress period {kper + 1}: "
-        if len(words) > 4:
-            raise NotImplementedError(msg + "transport flags are not supported")
-        if incode < 0:
-            raise NotImplementedError(msg + "INCODE < 0 is not supported")
-        if icbcfl == 2:
-            raise NotImplementedError(msg + "ICBCFL = 2 is not supported")
-        if ihddfl == 0 and any(ioflg):
+        if incode < 0 and self.head is None:
             raise NotImplementedError(
-                msg + "IHDDFL = 0 with head or drawdown flags is not supported"
+                msg + "INCODE < 0 reuses IOFLG, which USG-T has not set before "
+                "(undefined output)"
             )
+        if icbcfl == 2:
+            if self.cbc_before:
+                raise NotImplementedError(
+                    msg + f"ICBCFL = 2 after ICBCFL = {self.cbc_before} in an "
+                    "earlier period: USG-T writes the earlier budget "
+                    "non-compact and the later ones compact; it reads this, "
+                    "but the word form cannot represent it"
+                )
+            self.compact = True
+        elif icbcfl != 0 and not self.compact and not self.cbc_before:
+            self.cbc_before = icbcfl
 
-    def npsteps(self):
-        """NPSTPS common to all ATS records (it replaces the first-line value
-        from stress period 1 on); 0 means no output cadence."""
+    def finish(self, kwargs):
+        """Set NPTIMES, TIMOT and NPSTPS once all ATS records are read."""
+        on = self.timot_on
+        if any(on) and not all(on):
+            raise NotImplementedError(
+                "MfUsgOc: ATS records with NPTIMES > 0 in some stress periods "
+                "and NPTIMES <= 0 in others: USG-T reads them, but the word "
+                "form has one NPTIMES for all periods"
+            )
         if len(self.npstps) > 1:
             raise NotImplementedError(
-                f"MfUsgOc: ATS records with different NPSTPS {sorted(self.npstps)} "
-                "are not supported"
+                f"MfUsgOc: ATS records with different NPSTPS {sorted(self.npstps)}: "
+                "USG-T reads them, but the word form has one NPSTPS for all "
+                "periods"
             )
-        return self.npstps.pop() if self.npstps else 0
+        kwargs["npsteps"] = self.npstps.pop() if self.npstps else 0
+        if on and not any(on) and kwargs["nptimes"] > 0:
+            # TIMOT is read and checked (PTIMES1RP) but not used
+            for a, b in pairwise(kwargs["timot"]):
+                if not b - a > _TIMOT_GAP:
+                    raise ValueError(
+                        f"MfUsgOc: TIMOT values {a!r} and {b!r} are not "
+                        "increasing by more than TMINAT=1.0E-10 (USG-T stops)"
+                    )
+            kwargs["nptimes"] = 0
+            kwargs["timot"] = None
 
 
 class MfUsgOc(Package):
@@ -382,11 +446,40 @@ class MfUsgOc(Package):
     one non-empty stress_period_data entry per stress period is written, as
     ``PERIOD k [DDREFERENCE]``. DELTAT, TMINAT, TMAXAT, TADJAT and TCUTAT
     actions keep their REAL text. Numeric output control with ATS records is
-    loaded as words for flow models in free format; per-period NPTIMES,
-    NPSTPS that changes between periods, IBOOT/IBOOTSCALE, INCODE < 0,
-    ICBCFL = 2, IHDDFL = 0 with head or drawdown flags, transport, CLN, DPF,
-    FASTFORWARD and BOOTSTRAPPING raise NotImplementedError. A common NPSTPS
-    of 0 is loaded as no output cadence.
+    loaded as words for flow models in free format (one ATS record and one
+    set of flags per stress period). The record NPTIMES switches TIMOT on
+    (> 0) or off (<= 0): all off loads without NPTIMES and TIMOT, and a DELTAT
+    that TIMOT caps is written as the cap when the cap is a REAL value. A
+    negative NPSTPS is loaded as its absolute value. IBOOT and IBOOTSCALE
+    become BOOTSTRAP/NOBOOTSTRAP and BOOTSTRAPSCALE/NOBOOTSTRAPSCALE where they
+    change; BOOTSTRAPPING is kept, and FloPy neither writes nor checks the
+    head file it reads. INCODE < 0 reuses the head and drawdown flags of the
+    previous period, IHDDFL = 0 writes no head or drawdown action, ICBCFL = 2
+    loads as COMPACT BUDGET without AUX, and the transport columns of the
+    flags are ignored. Known limit: when the run stops in a period with
+    IHDDFL = 0 (a steady-state period that does not converge, or a time step
+    cut below TMINAT), USG-T sets IHDDFL = 1 (ATS1CT) and prints and saves
+    as IOFLG asks the heads and drawdowns from before the failed step
+    (ATS1CT restores HOLD), labeled with that step and the time at its
+    start, also when INCODE < 0 reuses IOFLG; the word form writes none of
+    them. A transient time step that fails and is retried writes nothing.
+    NotImplementedError is raised where the word form cannot represent what
+    USG-T reads (a TIMOT cap that is not a REAL value, ICBCFL other than 0
+    before the first ICBCFL = 2), for forms not supported in general (NPTIMES
+    on in some records and off in others, NPSTPS that changes between
+    periods; also the cases of these that words would represent), where
+    USG-T crashes (NPTIMES in a record without TIMOT), where USG-T ends
+    normally with wrong results (a first time step beyond NPTIMES+1, which
+    is not simulated; INCODE < 0 in stress period 1, undefined output with
+    no heads written), and for fixed format, FASTFORWARD(C), transport, CLN
+    and DPF. A common NPSTPS of 0 is loaded as no output cadence; in the
+    numeric file USG-T then evaluates MOD(KSTP,0) at every step, which was
+    not checked with the official binary.
+
+    Known limit of numeric output control without ATS (behavior kept as in
+    the upstream code): a time step with INCODE < 0 loses its flags (no
+    output is written for it), IHDDFL = 0 with head flags still writes SAVE
+    HEAD or PRINT HEAD, and ICBCFL = 2 loads as a non-compact budget.
 
     HCLOSE, BTOL, THETA, AKAPPA, GAMMA, AMOMENTUM, NUMTRACK, BREDUC, RESLIM and
     TRUNCATEDNEWTONCUTOFF actions keep their value as written. FloPy requires
@@ -1456,9 +1549,18 @@ class MfUsgOc(Package):
                     incode, ihddfl = int(lnlst[0]), int(lnlst[1])
                     ibudfl, icbcfl = int(lnlst[2]), int(lnlst[3])
                     ispcfl = type_from_iterable(lnlst, index=4)
-                    ioflg = []
                     if kwargs["atsa"]:
-                        atsconv.flags(iperoc, lnlst, incode, ihddfl, icbcfl)
+                        atsconv.flags(iperoc, incode, icbcfl)
+                        if incode < 0:
+                            # USG-T reuses IOFLG; the budget flags are read
+                            if ibudfl != 0:
+                                lines.append("PRINT BUDGET")
+                            if icbcfl != 0:
+                                lines.append("SAVE BUDGET")
+                            if ihddfl != 0:
+                                lines += atsconv.head
+                            stress_period_data[iperoc, itsoc] = list(lines)
+                            continue
 
                     # new print and save flags are needed if incode is not
                     #  less than 0.
@@ -1471,14 +1573,18 @@ class MfUsgOc(Package):
                         lines.append("PRINT BUDGET")
                     if icbcfl != 0:
                         lines.append("SAVE BUDGET")
+                    nbud = len(lines)
                     if incode == 0:
                         line = f.readline()
                         lnlst = line.strip().split()
+                        if kwargs["atsa"]:
+                            # flow only: USG-T reads 4 values (the rest is
+                            # skipped by the list-directed READ)
+                            lnlst = lnlst[:4]
                         hdpr, ddpr = int(lnlst[0]), int(lnlst[1])
                         hdsv, ddsv = int(lnlst[2]), int(lnlst[3])
                         cnpr = type_from_iterable(lnlst, index=4)
                         cnsv = type_from_iterable(lnlst, index=5)
-                        ioflg += [hdpr, ddpr, hdsv, ddsv]
                         if hdpr != 0:
                             lines.append("PRINT HEAD")
                         if ddpr != 0:
@@ -1501,11 +1607,12 @@ class MfUsgOc(Package):
                         for k in range(nlay):
                             line = f.readline()
                             lnlst = line.strip().split()
+                            if kwargs["atsa"]:
+                                lnlst = lnlst[:4]
                             hdpr, ddpr = int(lnlst[0]), int(lnlst[1])
                             hdsv, ddsv = int(lnlst[2]), int(lnlst[3])
                             cnpr = type_from_iterable(lnlst, index=4)
                             cnsv = type_from_iterable(lnlst, index=5)
-                            ioflg += [hdpr, ddpr, hdsv, ddsv]
                             if hdpr != 0:
                                 headprint += f" {k + 1}"
                             if ddpr != 0:
@@ -1531,10 +1638,16 @@ class MfUsgOc(Package):
                         if len(spcsave) > 0:
                             lines.append(f"SAVE CONC{spcsave}")
                     if kwargs["atsa"]:
-                        atsconv.flags(iperoc, [], incode, ihddfl, icbcfl, ioflg)
+                        # IHDDFL = 0: no head or drawdown output this period
+                        atsconv.head = lines[nbud:]
+                        if ihddfl == 0:
+                            del lines[nbud:]
                     stress_period_data[iperoc, itsoc] = list(lines)
             if kwargs["atsa"]:
-                kwargs["npsteps"] = atsconv.npsteps()
+                atsconv.finish(kwargs)
+                if atsconv.compact:
+                    compact = True
+                    kwargs["compact_aux"] = False
 
         # Output Control Using Words
         else:

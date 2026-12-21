@@ -14811,39 +14811,9 @@ def test_mfusg_oc_numeric_ats_load(function_tmpdir, text, periods, spd, npsteps)
     [
         (
             _g05_num(
-                " NPTIMES 3",
-                "3.5 6.25 11.0\n",
-                " 1.0 1.0E-5 10.0 2.0 5.0",
-                " 0.5 1.0E-5 2.0 2.0 5.0",
-            ),
-            "has NPTIMES 0",
-        ),
-        (
-            _g05_num(
-                " NPTIMES 3",
-                "3.5 6.25 11.0\n",
-                " 1.0 1.0E-5 10.0 2.0 5.0 3",
-                " 0.5 1.0E-5 2.0 2.0 5.0 2",
-            ),
-            "has NPTIMES 2",
-        ),
-        (
-            _g05_num(
                 "", "", " 1.0 1.0E-5 10.0 2.0 5.0 0 2", " 0.5 1.0E-5 2.0 2.0 5.0 0 3"
             ),
             r"different NPSTPS \[2, 3\]",
-        ),
-        (
-            _g05_num(
-                "", "", " 1.0 1.0E-5 10.0 2.0 5.0 0 0 1 0", " 0.5 1.0E-5 2.0 2.0 5.0"
-            ),
-            "IBOOT",
-        ),
-        (
-            _g05_num(
-                "", "", " 1.0 1.0E-5 10.0 2.0 5.0", " 0.5 1.0E-5 2.0 2.0 5.0 0 0 0 1"
-            ),
-            "IBOOT",
         ),
         (
             _g05_num(
@@ -14857,46 +14827,6 @@ def test_mfusg_oc_numeric_ats_load(function_tmpdir, text, periods, spd, npsteps)
         ),
         (
             _g05_num(
-                "",
-                "",
-                " 1.0 1.0E-5 10.0 2.0 5.0",
-                " 0.5 1.0E-5 2.0 2.0 5.0",
-                flags=" 0 1 1 2\n 0 0 1 0\n",
-            ),
-            "ICBCFL = 2",
-        ),
-        (
-            _g05_num(
-                "",
-                "",
-                " 1.0 1.0E-5 10.0 2.0 5.0",
-                " 0.5 1.0E-5 2.0 2.0 5.0",
-                flags=" 0 0 1 1\n 0 0 1 0\n",
-            ),
-            "IHDDFL = 0",
-        ),
-        (
-            _g05_num(
-                "",
-                "",
-                " 1.0 1.0E-5 10.0 2.0 5.0",
-                " 0.5 1.0E-5 2.0 2.0 5.0",
-                flags=" 1 0 1 1\n 1 0 0 0\n",
-            ),
-            "IHDDFL = 0",
-        ),
-        (
-            _g05_num(
-                "",
-                "",
-                " 1.0 1.0E-5 10.0 2.0 5.0",
-                " 0.5 1.0E-5 2.0 2.0 5.0",
-                flags=" 0 1 1 1 0\n 0 0 1 0 0 0\n",
-            ),
-            "transport flags",
-        ),
-        (
-            _g05_num(
                 " FASTFORWARD 1 1 60",
                 "",
                 " 1.0 1.0E-5 10.0 2.0 5.0",
@@ -14905,42 +14835,14 @@ def test_mfusg_oc_numeric_ats_load(function_tmpdir, text, periods, spd, npsteps)
             "FASTFORWARD",
         ),
         (
-            _g05_num(
-                " BOOTSTRAPPING 60",
-                "",
-                " 1.0 1.0E-5 10.0 2.0 5.0",
-                " 0.5 1.0E-5 2.0 2.0 5.0",
-            ),
-            "BOOTSTRAPPING",
-        ),
-        (
-            _g05_num(
-                " NPTIMES 3",
-                "3.5 6.25 11.0\n",
-                " 1.0 1.0E-5 10.0 2.0 5.0 3",
-                " 5.0 1.0E-5 10.0 2.0 5.0 3",
-            ),
-            "limited by TIMOT",
-        ),
-        (
             _g05_num("", "", " 1.0 1.0E-5 10.0 2.0", " 0.5 1.0E-5 2.0 2.0 5.0"),
             "must give DELTAT TMINAT",
         ),
     ],
     ids=[
-        "nptimes_missing",
-        "nptimes_differs",
         "npstps_varies",
-        "iboot",
-        "ibootscale",
         "incode_negative",
-        "icbcfl_2",
-        "ihddfl0",
-        "ihddfl0_layers",
-        "transport",
         "fastforward",
-        "bootstrapping",
-        "deltat_capped",
         "four_reals",
     ],
 )
