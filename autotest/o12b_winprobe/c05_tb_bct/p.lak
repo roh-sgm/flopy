@@ -1,0 +1,17 @@
+# hand-written LAK from gwf2lak7u1.f (USG-T 2.8.1)
+TRANSPORTBOUNDARY
+1 0
+1.0
+8.0
+1 1 0
+INTERNAL 1 (FREE) -1
+0 0 0 0 0
+0 0 0 0 0
+0 0 1 0 0
+0 0 0 0 0
+0 0 0 0 0
+CONSTANT 1.0
+0
+0.01 0.0 0.0 0.0
+100.0
+-1 -1 0
