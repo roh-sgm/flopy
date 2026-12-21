@@ -43,7 +43,7 @@ def _load(ws, text, nper=3):
     ws = Path(ws)
     ws.mkdir(parents=True, exist_ok=True)
     p = ws / "in.sms"
-    p.write_text("# SMS\n" + text)
+    p.write_text("# SMS\n" + text, encoding="utf-8")
     return MfUsgSms.load(str(p), _model(ws, nper))
 
 
@@ -63,7 +63,7 @@ def _written(sms):
 
 def _sentinel(sms):
     p = Path(sms.fn_path)
-    p.write_text("SENTINEL\n")
+    p.write_text("SENTINEL\n", encoding="utf-8")
     return p, p.stat().st_mtime_ns
 
 
@@ -266,18 +266,8 @@ _LOAD_REJECTED = {
     "period_not_integer": ("BEGIN PERIOD 2.0\n  HCLOSE 1.0E-6\nEND PERIOD\n", "PERIOD"),
     # Python int() reads these as 2; USG-T stops (verifier finding 5)
     "period_underscore": ("BEGIN PERIOD 0_2\n  HCLOSE 1.0E-6\nEND PERIOD\n", "PERIOD"),
-    "period_not_ascii": (
-        "BEGIN PERIOD \u0662\n  HCLOSE 1.0E-6\nEND PERIOD\n",
-        "PERIOD",
-    ),
     "begin_options": ("BEGIN OPTIONS\nEND OPTIONS\n", "PERIOD"),
     "unknown_word": ("BEGIN PERIOD 2\n  HCLOSEX 1.0E-6\nEND PERIOD\n", "HCLOSEX"),
-    # HCLO\u017fE (long s) is not HCLOSE for USG-T (only a-z in upper case): it stops
-    # with UNKNOWN KEYWORD (Gate 4b addendum)
-    "word_long_s": (
-        "BEGIN PERIOD 2\n  HCLO\u017fE 1.0E-6\nEND PERIOD\n",
-        "not a word of",
-    ),
     "endperiod": ("BEGIN PERIOD 2\n  HCLOSE 1.0E-6\nENDPERIOD\n", "ENDPERIOD"),
     "nested_begin": (
         "BEGIN PERIOD 2\n  HCLOSE 1.0E-6\nBEGIN PERIOD 3\nEND PERIOD\n",
@@ -330,8 +320,8 @@ def test_sms_periods_load_rejected(function_tmpdir, case):
     block, match = _LOAD_REJECTED[case]
     ws = Path(function_tmpdir)
     p = ws / "in.sms"
-    p.write_text("# SMS\n" + _H + block)
-    with open(p) as fh:
+    p.write_text("# SMS\n" + _H + block, encoding="utf-8")
+    with open(p, encoding="utf-8") as fh:
         with pytest.raises(ValueError, match=match) as e:
             _quiet(MfUsgSms.load, fh, _model(ws))
         assert not fh.closed
@@ -379,15 +369,6 @@ _STOPS = {
         {1: {"HCLOSE": 1.0e-6}},
         8,
         "','",
-    ),
-    # URWORD puts only a-z in upper case (utl7u1.f:89-96): BEG\u0131N
-    # (dotless i) is not BEGIN for USG-T, which stops reading the blocks
-    # (Gate 4b addendum)
-    "begin_dotless_i": (
-        _H + _B2 + "BEG\u0131N PERIOD 3\n  HCLOSE 1.0E-2\nEND PERIOD\n",
-        {1: {"HCLOSE": 1.0e-6}},
-        8,
-        "BEG\u0131N PERIOD 3",
     ),
     "preset_pcgu_without_blank": (
         "SIMPLE\n 1.0E-3 1.0E-4 50 100 1 1 2 STRESSPERIODSETTINGS\n" + _B2,
@@ -438,11 +419,9 @@ _OPTION_FORMS = {
     # Gate 4b (verifier delta, designer probe_g4_v3): USG-T reads the word
     # with trailing blanks between apostrophes (Fortran ignores them in the
     # comparison) and up to the end of the line after an apostrophe that is
-    # not closed; it does not read letters that are not a-z in upper case
+    # not closed (letters that are not a-z: test_sms_periods_non_ascii)
     "quoted_trailing_blank": " 1.0E-3 1.0E-4 50 100 1 1 2 'STRESSPERIODSETTINGS '\n",
     "unclosed_quote": " 1.0E-3 1.0E-4 50 100 1 1 2 'STRESSPERIODSETTINGS\n",
-    "long_s": " 1.0E-3 1.0E-4 50 100 1 1 2 STRESSPERIOD\u017fETTINGS\n",
-    "dotless_i": " 1.0E-3 1.0E-4 50 100 1 1 2 STRESSPER\u0131ODSETTINGS\n",
 }
 
 
@@ -457,6 +436,84 @@ def test_sms_periods_option_form_rejected(function_tmpdir, case):
     assert "MfUsgSms" in str(e.value) and "cannot keep" in str(e.value)
     # the message says how to fix the file
     assert "remove" in str(e.value)
+
+
+_NON_ASCII = {
+    # Gate 4b: URWORD puts only a-z in upper case (utl7u1.f:89-96), so a
+    # word with another letter is not the same word for USG-T. Each case is
+    # (text after '# SMS', check); the file holds UTF-8 bytes and is loaded
+    # through a handle with an explicit encoding, as a load by path uses the
+    # encoding of the platform (cp1252 on Windows)
+    "period_not_ascii": (
+        _H + "BEGIN PERIOD \u0662\n  HCLOSE 1.0E-6\nEND PERIOD\n",
+        "period",
+    ),
+    # HCLO\u017fE (long s) is not HCLOSE: USG-T stops with UNKNOWN KEYWORD
+    "word_long_s": (
+        _H + "BEGIN PERIOD 2\n  HCLO\u017fE 1.0E-6\nEND PERIOD\n",
+        "word",
+    ),
+    # BEG\u0131N (dotless i) is not BEGIN: USG-T stops reading the blocks
+    "begin_dotless_i": (
+        _H + _B2 + "BEG\u0131N PERIOD 3\n  HCLOSE 1.0E-2\nEND PERIOD\n",
+        "stop",
+    ),
+    # the option with a long s or a dotless i in record 1b
+    "long_s": (
+        " 1.0E-3 1.0E-4 50 100 1 1 2 STRESSPERIOD\u017fETTINGS\n"
+        + _H.split("\n", 1)[1]
+        + _B2,
+        "option",
+    ),
+    "dotless_i": (
+        " 1.0E-3 1.0E-4 50 100 1 1 2 STRESSPER\u0131ODSETTINGS\n"
+        + _H.split("\n", 1)[1]
+        + _B2,
+        "option",
+    ),
+}
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "cp1252"])
+@pytest.mark.parametrize("case", list(_NON_ASCII))
+def test_sms_periods_non_ascii(function_tmpdir, case, encoding):
+    """Letters that are not a-z, read as UTF-8 and as cp1252 (FloPy on
+    Windows; executor probe g4c_probe_cp1252). USG-T reads the bytes and
+    FloPy the decoded text, so the two readings differ only for the option
+    in record 1b: as UTF-8 the Python upper() of the option reading gives
+    STRESSPERIODSETTINGS and the word comparison does not (ValueError); as
+    cp1252 neither gives it, and FloPy loads without the option and without
+    a warning, as USG-T does."""
+    text, check = _NON_ASCII[case]
+    ws = Path(function_tmpdir)
+    p = ws / "in.sms"
+    p.write_bytes(("# SMS\n" + text).encode("utf-8"))
+    with open(p, encoding=encoding) as fh:
+        if check == "period":
+            with pytest.raises(ValueError, match="PERIOD") as e:
+                _quiet(MfUsgSms.load, fh, _model(ws))
+        elif check == "word":
+            with pytest.raises(ValueError, match="not a word of") as e:
+                _quiet(MfUsgSms.load, fh, _model(ws))
+        elif check == "stop":
+            # the line as it was decoded is the one in the warning
+            line = "BEG\u0131N PERIOD 3".encode("utf-8").decode(encoding)
+            with pytest.warns(UserWarning, match="line 8") as w:
+                sms = MfUsgSms.load(fh, _model(ws))
+            assert sms.stress_period_settings == {1: {"HCLOSE": 1.0e-6}}
+            msg = " ".join(str(x.message) for x in w if "line 8" in str(x.message))
+            assert line in msg and "ignores" in msg and "MfUsgSms" in msg
+        elif encoding == "utf-8":
+            with pytest.raises(ValueError, match="STRESSPERIODSETTINGS") as e:
+                _quiet(MfUsgSms.load, fh, _model(ws))
+            assert "cannot keep" in str(e.value) and "remove" in str(e.value)
+        else:
+            sms, msgs = _quiet(MfUsgSms.load, fh, _model(ws))
+            assert sms.stress_period_settings is None
+            assert not [m for m in msgs if "MfUsgSms" in m]
+        assert not fh.closed
+    if check in ("period", "word") or (check == "option" and encoding == "utf-8"):
+        assert "MfUsgSms" in str(e.value)
 
 
 _OPTION_NOT_READ = {
@@ -934,21 +991,27 @@ def _hand_model(ws, sms_text, grid10=False, oc_text=None):
         f"# DIS\n         1 {nrow:9d} {ncol:9d}         3         4         2\n  0\n"
         "CONSTANT 10.0 #delr\nCONSTANT 10.0 #delc\nCONSTANT 30.0 #top\n"
         "CONSTANT 0.0 #botm\n     1.0   1   1.0   SS\n    10.0   5   1.0   TR\n"
-        "    10.0   5   1.0   TR\n"
+        "    10.0   5   1.0   TR\n",
+        encoding="utf-8",
     )
     (ws / "t.bas").write_text(
-        "# BAS6\nFREE\nCONSTANT 1 #ibound\n   -999.99\nCONSTANT 20.0 #strt\n"
+        "# BAS6\nFREE\nCONSTANT 1 #ibound\n   -999.99\nCONSTANT 20.0 #strt\n",
+        encoding="utf-8",
     )
     (ws / "t.lpf").write_text(
         "# LPF\n 0 -1E+30 0 0\n 1\n 0\n 1.0\n 0\n 0\nCONSTANT 1.0 #hk\n"
-        "CONSTANT 1.0 #vka\nCONSTANT 1.0E-5 #ss\nCONSTANT 0.1 #sy\n"
+        "CONSTANT 1.0 #vka\nCONSTANT 1.0E-5 #ss\nCONSTANT 0.1 #sy\n",
+        encoding="utf-8",
     )
     chd = "".join(f" 1 {r} 1 10.0 10.0\n" for r in range(1, nrow + 1))
-    (ws / "t.chd").write_text(f"# CHD\n {nrow}\n {nrow} 0\n{chd} -1 0\n -1 0\n")
+    (ws / "t.chd").write_text(
+        f"# CHD\n {nrow}\n {nrow} 0\n{chd} -1 0\n -1 0\n", encoding="utf-8"
+    )
     row = (nrow + 1) // 2
     (ws / "t.wel").write_text(
         "# WEL\n 1 0\n"
-        + "".join(f" 1 0\n 1 {row} {ncol} {q}\n" for q in ("-2.0", "-4.0", "-6.0"))
+        + "".join(f" 1 0\n 1 {row} {ncol} {q}\n" for q in ("-2.0", "-4.0", "-6.0")),
+        encoding="utf-8",
     )
     if oc_text is None:
         oc_text = "# OC\nHEAD PRINT FORMAT 0\nHEAD SAVE UNIT 51\nCOMPACT BUDGET AUX\n"
@@ -956,11 +1019,12 @@ def _hand_model(ws, sms_text, grid10=False, oc_text=None):
         for k in (2, 3):
             for s in range(1, 6):
                 oc_text += f"period {k} step {s}\n  save head\n  print budget\n"
-    (ws / "t.oc").write_text(oc_text)
-    (ws / "t.sms").write_text("# SMS\n" + sms_text)
+    (ws / "t.oc").write_text(oc_text, encoding="utf-8")
+    (ws / "t.sms").write_text("# SMS\n" + sms_text, encoding="utf-8")
     (ws / "t.nam").write_text(
         "LIST 2 t.list\nDIS 11 t.dis\nBAS6 13 t.bas\nLPF 15 t.lpf\nSMS 32 t.sms\n"
-        "OC 14 t.oc\nCHD 24 t.chd\nWEL 20 t.wel\nDATA(BINARY) 51 t.hds\n"
+        "OC 14 t.oc\nCHD 24 t.chd\nWEL 20 t.wel\nDATA(BINARY) 51 t.hds\n",
+        encoding="utf-8",
     )
     return ws
 
