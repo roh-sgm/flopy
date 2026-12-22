@@ -12144,36 +12144,49 @@ def test_mfusglak_classic_transport_roundtrip(function_tmpdir):
 
 
 def test_mfusglak_transportboundary_roundtrip(function_tmpdir):
-    """TRANSPORTBOUNDARY writes one CLAKE line per lake (NSOL values) and reloads.
+    """TRANSPORTBOUNDARY writes one CLAKE line per lake and reloads.
 
-    Regression: the writer previously emitted one line per component and the
-    `transportboundary` flag did not add the header keyword, so the file did not
-    round-trip.
+    Regression: the `transportboundary` flag did not add the header keyword,
+    so the file did not round-trip. With BCT the gfortran builds of USG-T
+    stop on this option (ENG-LAK-1), so FloPy warns; MCOMP > 1 is rejected
+    because USG-T keeps one lake concentration (NSOL=1).
     """
     from flopy.mfusg import MfUsgLak
 
     lakarr, bdlknc = _lak_grids()
-    lak = MfUsgLak(
-        _lak_model(function_tmpdir, "tb", mcomp=2),
-        nlakes=1,
-        stages=100.0,
-        lakarr=lakarr,
-        bdlknc=bdlknc,
-        flux_data={0: {0: [1.0, 2.0, 0.0, 0.0]}},
-        transportboundary=True,
-        clake=[[5.0, 6.0]],
-        conc_data={0: {(0, 0): 5.0, (0, 1): 6.0}},
-    )
+    kw = {
+        "nlakes": 1,
+        "stages": 100.0,
+        "lakarr": lakarr,
+        "bdlknc": bdlknc,
+        "flux_data": {0: {0: [1.0, 2.0, 0.0, 0.0]}},
+        "transportboundary": True,
+    }
+    with pytest.raises(NotImplementedError, match="NSOL"):
+        MfUsgLak(
+            _lak_model(function_tmpdir, "tbm", mcomp=2),
+            clake=[[5.0, 6.0]],
+            conc_data={0: {(0, 0): 5.0, (0, 1): 6.0}},
+            **kw,
+        )
+    with pytest.warns(UserWarning, match="ENG-LAK-1"):
+        lak = MfUsgLak(
+            _lak_model(function_tmpdir, "tb", mcomp=1),
+            clake=[[5.0]],
+            conc_data={0: {(0, 0): 5.0}},
+            **kw,
+        )
     lak.fn_path = str(function_tmpdir / "tb.lak")
     lak.write_file()
     text = Path(lak.fn_path).read_text()
     assert "TRANSPORTBOUNDARY" in text  # header keyword emitted
-    # exactly one dataset-9b line for the single lake (not one per component)
+    # exactly one dataset-9b line for the single lake
     assert sum("Data set 9b" in ln for ln in text.splitlines()) == 1
 
-    re = MfUsgLak.load(lak.fn_path, _lak_model(function_tmpdir, "tb2", mcomp=2))
+    with pytest.warns(UserWarning, match="ENG-LAK-1"):
+        re = MfUsgLak.load(lak.fn_path, _lak_model(function_tmpdir, "tb2", mcomp=1))
     assert re.transportboundary
-    assert re.conc_data[0][(0, 0)] == 5.0 and re.conc_data[0][(0, 1)] == 6.0
+    assert re.conc_data[0][(0, 0)] == 5.0
 
 
 def test_mfusglak_tableinput_authoring(function_tmpdir):
@@ -12219,8 +12232,8 @@ def test_mfusglak_rejects_invalid(function_tmpdir):
     with pytest.raises(ValueError, match="flux_data"):
         build("n1", flux_data=None)
 
-    # TRANSPORTBOUNDARY needs active transport
-    with pytest.raises(ValueError, match="TRANSPORTBOUNDARY"):
+    # TRANSPORTBOUNDARY without transport: USG-T ignores it, FloPy warns
+    with pytest.warns(UserWarning, match="TRANSPORTBOUNDARY"):
         build("n2", flux_data={0: {0: [0, 0, 0, 0]}}, transportboundary=True)
 
     # clake must be nlakes x mcomp

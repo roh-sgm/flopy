@@ -4,11 +4,25 @@ the MfUsgLak class as `flopy.mfusg.MfUsgLak`.
 
 """
 
+import warnings
+
 import numpy as np
 
 from ..pakbase import Package
 from ..utils import Util3d, read_fixed_var, utils_def, write_fixed_var
 from ..utils.util_array import Transient3d
+
+
+def _itrss(dis):
+    """ITRSS as USG-T 2.8.1 sets it (glo2basu1.f:857-866): 1 with TR and no
+    SS periods, 0 with SS and no TR periods, -1 otherwise."""
+    itrss = getattr(dis, "itrss", None)
+    if itrss is not None:
+        return itrss
+    steady = np.asarray(dis.steady.array, dtype=bool)
+    if steady.all():
+        return 0
+    return -1 if steady.any() else 1
 
 
 class MfUsgLak(Package):
@@ -75,6 +89,12 @@ class MfUsgLak(Package):
             (p. 52). A negative THETA is automatically reset to a positive
             value after values of NSSITR and SSCNCR are read.
         *   If NSSITR = 0, a value of 100 will be used instead.
+        *   USG-T 2.8.1 reads NSSITR and SSCNCR when THETA < 0 or ITRSS <= 0
+            (gwf2lak7u1.f:123-165), and FloPy writes and loads them the same
+            way. ITRSS is 1 with TR and no SS periods, 0 with SS and no TR
+            periods and -1 otherwise, so every period TRTOSS gives -1
+            (glo2basu1.f:857-866). USG-T 2.7.0 counts TRTOSS as TR and then
+            reads THETA only; FloPy warns when it writes that case.
     sscncr : float
         Convergence criterion for equilibrium lake stage solution by Newton's
         method. Only read if ISS is not zero or if THETA is specified as a
@@ -225,8 +245,27 @@ class MfUsgLak(Package):
             CAUG : float
                 concentration of solute in water used to augment the lake volume
         if
+        With TRANSPORTBOUNDARY each entry is one CLAKE value per lake
+        (gwf2lak7u1.f:1060-1065).
+    clake : float or list of lists (nlakes x mcomp), optional
+        Initial lake concentration (data set 3), written with BCT. USG-T reads
+        one value per lake (NSOL=1, mfusg.f:68). With TRANSPORTBOUNDARY USG-T
+        does not read it (gwf2lak7u1.f:501-526): FloPy writes it after STAGES
+        and loads a data set 3 without it, and with TABLEINPUT it is not
+        written (STAGES [SSMN SSMX] LAKTAB, gwf2lak7u1.f:501-518).
+    transportboundary : bool, optional
+        Write the TRANSPORTBOUNDARY option: the lakes are a concentration
+        boundary and transport in the lakes is not simulated. Without BCT
+        USG-T ignores the option (gwf2lak7u1.f:101-106) and FloPy warns. With
+        BCT the engine behaviour is undefined (ENG-LAK-1, an assignment to
+        a pointer that is not associated). Measured: the macOS arm64
+        executables (the MODFLOW-ORG/mfusgt v2.8.1 release and local builds
+        of 2.8.1 and 2.7.0) stop in GWT2LAK1BD; the Windows and Linux x86_64
+        executables of that 2.8.1 release end normally, with results not
+        verified. Other builds, including the one the engine author
+        distributes, were not measured. FloPy warns. (default is False)
     options : list of strings
-        Package options. (default is None).
+        Package options, TABLEINPUT and TRANSPORTBOUNDARY. (default is None).
     extension : string
         Filename extension (default is 'lak')
     unitnumber : int
@@ -252,6 +291,15 @@ class MfUsgLak(Package):
     Notes
     -----
     Parameters are not supported in FloPy.
+
+    With BCT (mcomp > 0) these forms raise NotImplementedError, on
+    construction, on load and on write: MCOMP + IHEAT > 1 (the engine keeps
+    one lake concentration, NSOL=1; local macOS arm64 builds of USG-T
+    2.8.1 and 2.7.0 end normally, but the other components and
+    temperature get no mass from the lake, so their results are wrong
+    without an error; ENG-LAK-2), and TABLEINPUT with transport in the lake
+    (the engine does not read LAKTAB and stops at gwf2lak7u1.f:579;
+    ENG-LAK-3).
 
     Examples
     --------
@@ -495,12 +543,14 @@ class MfUsgLak(Package):
         self.transportboundary = transportboundary
         if transportboundary and not has_tb_opt:
             self.options.append("TRANSPORTBOUNDARY")
-        # TRANSPORTBOUNDARY is only valid with active transport: USG-T sets
-        # ILKTRNSPT from IUNITGWT and rejects the option when transport is off.
+        # Without BCT USG-T reports TRANSPORTBOUNDARY as invalid and ignores
+        # it (gwf2lak7u1.f:101-106, probe c07); the keyword is kept.
         if transportboundary and model.mcomp <= 0:
-            raise ValueError(
-                "LAK TRANSPORTBOUNDARY requires active transport (mcomp>0); "
-                "USG-T rejects the option when transport is inactive."
+            warnings.warn(
+                "LAK TRANSPORTBOUNDARY without BCT (mcomp=0): USG-T ignores "
+                "the option (gwf2lak7u1.f:101-106); it is kept in the file.",
+                UserWarning,
+                stacklevel=2,
             )
 
         mcomp = model.mcomp
@@ -581,9 +631,59 @@ class MfUsgLak(Package):
                                     f"WTHDRW {sign} 0; got {val!r}."
                                 )
 
+        self._eng_lak1_warned = self._check_engine_limits(
+            model, self.tabdata, transportboundary
+        )
+
         self.parent.add_package(self)
 
         return
+
+    @staticmethod
+    def _check_engine_limits(model, tabdata, transportboundary, warn=True):
+        """Raise NotImplementedError for the LAK transport forms USG-T 2.8.1
+        cannot represent (ENG-LAK-2, ENG-LAK-3) and warn for TRANSPORTBOUNDARY
+        with BCT (ENG-LAK-1), as measured in the probes of lane O12-B.
+        Return True when the ENG-LAK-1 warning was given."""
+        if model.mcomp <= 0:
+            return False
+        if model.mcompt > 1:
+            raise NotImplementedError(
+                "LAK with MCOMP + IHEAT > 1 is not supported: USG-T reads one "
+                "lake concentration (NSOL=1, mfusg.f:68; CLAKE(NLAKES,NSOL), "
+                "gwf2lak7u1.f:198) and indexes it by component "
+                "(gwt2bndsu1.f:4056, 4096), so components after the first "
+                "read outside CLAKE. Local macOS arm64 builds of USG-T "
+                "2.8.1 and 2.7.0 end normally, but the other "
+                "components and temperature get no mass from the lake: their "
+                "results are wrong without an error (ENG-LAK-2, probes c08, "
+                "c09, c11)."
+            )
+        if tabdata and not transportboundary:
+            raise NotImplementedError(
+                "LAK TABLEINPUT with transport in the lake is not supported: "
+                "USG-T does not read LAKTAB in data set 3 "
+                "(gwf2lak7u1.f:533-544) and stops reading the tables "
+                "(gwf2lak7u1.f:579; ENG-LAK-3, probes c19, c19h)."
+            )
+        if transportboundary and warn:
+            warnings.warn(
+                "LAK TRANSPORTBOUNDARY with BCT is undefined behaviour in "
+                "USG-T (RMASLAK=0. at gwt2bndsu1.f:4153 on a pointer that is "
+                "allocated only without the option, gwf2lak7u1.f:201-204; "
+                "ENG-LAK-1, probes c04, c05). The macOS arm64 executables "
+                "(MODFLOW-ORG/mfusgt v2.8.1 release, local builds of 2.8.1 "
+                "and 2.7.0) stop with SIGSEGV in GWT2LAK1BD. The Windows and "
+                "Linux x86_64 executables of that 2.8.1 release end normally, "
+                "with results not verified: the engine still assigns to the "
+                "pointer that is not associated. Other builds, including the "
+                "one the engine author distributes, were not measured. FloPy "
+                "still writes the file.",
+                UserWarning,
+                stacklevel=3,
+            )
+            return True
+        return False
 
     def _ncells(self):
         """Maximum number of cells that can have lakes (developed for
@@ -748,6 +848,12 @@ class MfUsgLak(Package):
         None
 
         """
+        # BCT may be added after the package: check again before opening
+        warned = getattr(self, "_eng_lak1_warned", False)
+        if self._check_engine_limits(
+            self.parent, self.tabdata, self.transportboundary, warn=not warned
+        ):
+            self._eng_lak1_warned = True
         f = open(self.fn_path, "w")
         # dataset 0
         f.write(f"{self.heading}\n")
@@ -764,12 +870,24 @@ class MfUsgLak(Package):
                 [self.nlakes, self.ipakcb], free=self.parent.free_format_input
             )
         )
-        # dataset 2
-        steady = np.any(self.dis.steady.array)
+        # dataset 2: NSSITR and SSCNCR follow THETA when ITRSS <= 0 or
+        # THETA < 0 (gwf2lak7u1.f:123-165)
+        itrss = _itrss(self.dis)
         t = [self.theta]
-        if self.theta < 0.0 or steady:
+        if self.theta < 0.0 or itrss <= 0:
             t.append(self.nssitr)
             t.append(self.sscncr)
+        if self.theta >= 0.0 and itrss < 0:
+            period_type = getattr(self.dis, "period_type", [])
+            if len(period_type) and all(p == "TRTOSS" for p in period_type):
+                warnings.warn(
+                    "LAK: every stress period is TRTOSS, so USG-T 2.8.1 reads "
+                    "NSSITR and SSCNCR after THETA; USG-T 2.7.0 reads THETA "
+                    "only and uses NSSITR=100, SSCNCR=1e-5. Use THETA < 0 to "
+                    "pass them to both.",
+                    UserWarning,
+                    stacklevel=2,
+                )
         if self.theta < 0.0:
             t.append(self.surfdep)
         f.write(write_fixed_var(t, free=self.parent.free_format_input))
@@ -786,7 +904,9 @@ class MfUsgLak(Package):
                 t.append(self.stage_range[n, 0])
                 ipos.append(10)
                 t.append(self.stage_range[n, 1])
-            if mcomp > 0:
+            # with TRANSPORTBOUNDARY and TABLEINPUT USG-T reads STAGES
+            # [SSMN SSMX] LAKTAB, without CLAKE (gwf2lak7u1.f:501-518)
+            if mcomp > 0 and not (self.transportboundary and self.tabdata):
                 for icomp in range(mcomp):
                     ipos.append(10)
                     t.append(self.clake[n][icomp])
@@ -964,6 +1084,12 @@ class MfUsgLak(Package):
             newline = True
         if newline:
             line = f.readline()
+        try:
+            cls._check_engine_limits(model, tabdata, transportboundary, warn=False)
+        except NotImplementedError:
+            if openfile:
+                f.close()
+            raise
 
         # read dataset 1b
         if model.verbose:
@@ -989,7 +1115,7 @@ class MfUsgLak(Package):
             t = read_fixed_var(line, ncol=4)
         theta = float(t[0])
         nssitr, sscncr = 0, 0.0
-        if theta < 0:
+        if theta < 0 or _itrss(cls.dis) <= 0:
             try:
                 nssitr = int(t[1])
             except:
@@ -1002,7 +1128,9 @@ class MfUsgLak(Package):
                     print("  implicit sscncr defined in file")
 
         surfdep = 0.0
-        if theta < 0.0:
+        # a fixed-format record of 30 characters has no SURFDEPTH (0.0,
+        # gwf2lak7u1.f:154-161)
+        if theta < 0.0 and (len(t) > 3 or model.free_format_input):
             surfdep = float(t[3])
 
         if nper is None:
@@ -1033,8 +1161,14 @@ class MfUsgLak(Package):
             if mcomp > 0:
                 conc = []
                 for icomp in range(mcomp):
-                    conc.append(float(t[ipos]))
-                    ipos += 1
+                    # with TRANSPORTBOUNDARY USG-T reads no CLAKE here
+                    # (gwf2lak7u1.f:501-526); FloPy writes one, except
+                    # with TABLEINPUT
+                    if transportboundary and (tabdata or len(t) <= ipos):
+                        conc.append(0.0)
+                    else:
+                        conc.append(float(t[ipos]))
+                        ipos += 1
                 clake.append(conc)
             if tabdata:
                 iu = int(t[ipos])
