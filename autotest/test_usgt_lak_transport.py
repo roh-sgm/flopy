@@ -388,7 +388,7 @@ def test_lak_tableinput_with_lake_transport_load_rejected(function_tmpdir):
 )
 def test_lak_load_rejected_closes_file(function_tmpdir, opts, mcomp, match):
     """When a guard stops MfUsgLak.load given a file name, the file that
-    load opened is closed (no ResourceWarning)."""
+    load opened is closed (no ResourceWarning names it)."""
     path = _write(function_tmpdir, _hand(opts, "1.0", "8.0 100.0", "0.0 0.0"))
     m = _model(function_tmpdir, "cl", mcomp=mcomp)
     with warnings.catch_warnings(record=True) as w:
@@ -405,7 +405,15 @@ def test_lak_load_rejected_closes_file(function_tmpdir, opts, mcomp, match):
         assert all(h.closed for h in handles)
         del excinfo, frames, handles
         gc.collect()
-    assert not [x for x in w if issubclass(x.category, ResourceWarning)]
+    # gc may also finalize files left open by other tests in this worker:
+    # count only the warnings that name the file of this test
+    name = repr(str(path))
+    own = [
+        str(x.message)
+        for x in w
+        if issubclass(x.category, ResourceWarning) and name in str(x.message)
+    ]
+    assert not own, own
 
 
 def _tracebacks(tb):
