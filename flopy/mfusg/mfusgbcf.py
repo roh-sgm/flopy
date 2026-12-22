@@ -24,6 +24,13 @@ from ._tabrich import (
     validate_retcrvs,
     write_tabrich,
 )
+from ._xaniso import (
+    angle_entry,
+    check_xaniso,
+    make_anglek,
+    read_xaniso_words,
+    xaniso_words,
+)
 from .mfusg import MfUsg
 from .mfusgdisu import _connection_array_size
 
@@ -214,6 +221,23 @@ class MfUsgBcf(ModflowBcf):
     bp : float or array of floats (nlay, nrow, ncol)
         Bubbling point head for the same layers, read with BUBBLEPT
         (default 0.0).
+    xaniso : bool
+        writes the option word XANISO: cross term of the horizontal anisotropy
+        on the right-hand side (default is False).
+    xanisoimp : bool
+        writes the option word XANISOIMP: the same term in the solver matrix.
+        It cannot be combined with xaniso (default is False).
+    anglek : float or array of floats (nlay, nrow, ncol)
+        is the angle of the HK axis of each cell, in radians, counter-clockwise
+        from the x-axis (along a row toward increasing column on a structured
+        grid). Values that differ by pi are the same axis. When it is given,
+        the option word ANGLEK and one array per layer are written; the word
+        alone turns the cross term on, as XANISO does. It cannot be used with
+        IKCFLAG != 0 (default is None, not written). ANGLEK, and ANGLEX with
+        it, are written with 9 significant digits, which keep the REAL value;
+        the fmtin attribute of the array of a layer changes the format. Give
+        the angles in radians: a multiplier in the control record is rewritten
+        with 6 digits.
 
     Methods
     -------
@@ -226,7 +250,9 @@ class MfUsgBcf(ModflowBcf):
     IKCFLAG is only read for unstructured grids; for a structured model it
     is treated as 0 when writing and loading. In a fixed-format BCF file (BAS
     without FREE) the header options cannot be read, so writing one with
-    TABRICH, BUBBLEPT, FULLYDRY or ALTSTO raises a ValueError.
+    TABRICH, BUBBLEPT, FULLYDRY or ALTSTO raises a ValueError. XANISO,
+    XANISOIMP and ANGLEK are written after the numeric fields of item 1, where
+    the USG-Transport versions that have these options look for them.
 
     Examples
     --------
@@ -277,6 +303,9 @@ class MfUsgBcf(ModflowBcf):
         sr=0.05,
         brook=6.0,
         bp=0.0,
+        xaniso=False,
+        xanisoimp=False,
+        anglek=None,
     ):
         """Constructs the MfUsgBcf object.
 
@@ -326,6 +355,12 @@ class MfUsgBcf(ModflowBcf):
         self.bubblept = bubblept
         self.fullydry = fullydry
         self.altsto = altsto
+
+        # full horizontal anisotropy: option words and angle of the K axis
+        check_xaniso(xaniso, xanisoimp)
+        self.xaniso = xaniso
+        self.xanisoimp = xanisoimp
+        self.anglek = make_anglek(model, anglek, self.unit_number[0])
 
         # TABRICH items 1c (IUZONTAB zone map) and 1d (RETCRVS curves).
         # Stored if provided; completeness is enforced at write_file time so
@@ -418,6 +453,7 @@ class MfUsgBcf(ModflowBcf):
             options.append("FULLYDRY")
         if self.altsto:
             options.append("ALTSTO")
+        aniso_words = xaniso_words(self, ikcflag)
         codes = 10 * np.asarray(self.intercellt.array) + np.asarray(self.laycon.array)
         if ifrefm:
             header = (
@@ -456,6 +492,8 @@ class MfUsgBcf(ModflowBcf):
             if not structured:
                 fields.append(_fortran_int_field(ikcflag))
             header = "".join(fields)
+        # after column 70 (DIS) or 80 (DISU) in fixed format
+        header += "".join(f" {word}" for word in aniso_words)
 
         # Open file for writing; a handle passed by the caller is left open
         opened = f is None
@@ -485,7 +523,10 @@ class MfUsgBcf(ModflowBcf):
         if ikcflag == 0:
             f_obj.write(self.trpy.get_file_entry())
             if not structured and _is_anisotropic(self.trpy.array):
-                f_obj.write(self.anglex.get_file_entry())
+                if self.anglek is None:
+                    f_obj.write(self.anglex.get_file_entry())
+                else:
+                    f_obj.write(angle_entry(self.anglex))
 
         # <SF1>, <TRAN>, <HY>, <VCONT>, <KV>, <SF2>, <WETDRY>, Richards arrays
         transient = not dis.steady.all()
@@ -520,7 +561,7 @@ class MfUsgBcf(ModflowBcf):
 
     def _write_hy_tran_vcont_kv(self, f_obj, layer, laycon_k):
         """
-        writes hy/tran and vcont/kv file entries
+        writes hy/tran, anglek and vcont/kv file entries
 
         Parameters
         ----------
@@ -532,6 +573,9 @@ class MfUsgBcf(ModflowBcf):
             f_obj.write(self.tran[layer].get_file_entry())
         else:
             f_obj.write(self.hy[layer].get_file_entry())
+
+        if self.anglek is not None:
+            f_obj.write(angle_entry(self.anglek[layer]))
 
         if self.ikvflag == 0:
             if layer < (self.parent.nlay - 1):
@@ -647,6 +691,8 @@ class MfUsgBcf(ModflowBcf):
         else:
             altsto = False
 
+        xaniso, xanisoimp, has_anglek = read_xaniso_words(f_obj, text_list, ikcflag)
+
         # items 1c (IUZONTAB) and 1d (RETCRVS), read before LAYCON
         iuzontab = None
         retcrvs = None
@@ -674,7 +720,7 @@ class MfUsgBcf(ModflowBcf):
 
         # hy, kv, storage, wetting and Richards arrays
         transient = not dis.steady.all()
-        (sf1, tran, hy, vcont, sf2, wetdry, kv, richards_arrays) = (
+        (sf1, tran, hy, vcont, sf2, wetdry, kv, anglek, richards_arrays) = (
             cls._load_layer_arrays(
                 f_obj,
                 model,
@@ -687,6 +733,7 @@ class MfUsgBcf(ModflowBcf):
                 iwdflg,
                 tabrich,
                 bubblept,
+                has_anglek,
             )
         )
 
@@ -737,6 +784,9 @@ class MfUsgBcf(ModflowBcf):
             wetdry=wetdry,
             unitnumber=unitnumber,
             filenames=filenames,
+            xaniso=xaniso,
+            xanisoimp=xanisoimp,
+            anglek=anglek,
             **richards_arrays,
         )
 
@@ -829,6 +879,7 @@ class MfUsgBcf(ModflowBcf):
         iwdflg,
         tabrich=False,
         bubblept=False,
+        has_anglek=False,
     ):
         """
         Loads BCF layer property arrays.
@@ -854,10 +905,12 @@ class MfUsgBcf(ModflowBcf):
             flag to indicate if wetting is inactive (0) or not (non zero)
         tabrich : bool. TABRICH option (no per-layer Richards arrays)
         bubblept : bool. BUBBLEPT option (bubbling point heads)
+        has_anglek : bool. ANGLEK option (angle of the K axis)
 
         Returns
         -------
         sf1, tran, hy, vcont, sf2, wetdry, kv : layer property arrays
+        anglek : list of anglek arrays, or None without the ANGLEK option
         richards_arrays : dict of alpha, beta, sr, brook and bp lists
         """
         sf1 = [0] * nlay
@@ -870,6 +923,7 @@ class MfUsgBcf(ModflowBcf):
         sf2 = [0] * nlay
         wetdry = [0] * nlay
         kv = [0] * nlay  # mfusg
+        anglek = [0] * nlay if has_anglek else None
         richards_arrays = {name: [0] * nlay for name in _RICHARDS_NAMES}
 
         for layer in range(nlay):
@@ -890,13 +944,17 @@ class MfUsgBcf(ModflowBcf):
                     tran[layer],
                     kv[layer],
                     vcont_k,
+                    anglek_k,
                 ) = cls._load_hy_tran_kv_vcont(
                     f_obj,
                     model,
                     (layer, laycon[layer]),
                     ext_unit_dict,
                     ikvflag,
+                    has_anglek,
                 )
+                if has_anglek:
+                    anglek[layer] = anglek_k
                 if layer < nlay - 1:
                     vcont[layer] = vcont_k
 
@@ -926,10 +984,12 @@ class MfUsgBcf(ModflowBcf):
                         f_obj, model, util2d_shape, np.float32, name, ext_unit_dict
                     )
 
-        return sf1, tran, hy, vcont, sf2, wetdry, kv, richards_arrays
+        return sf1, tran, hy, vcont, sf2, wetdry, kv, anglek, richards_arrays
 
     @staticmethod
-    def _load_hy_tran_kv_vcont(f_obj, model, laycon_k, ext_unit_dict, ikvflag):
+    def _load_hy_tran_kv_vcont(
+        f_obj, model, laycon_k, ext_unit_dict, ikvflag, has_anglek=False
+    ):
         """
         Loads hy/tran and kv/vcont file entries.
 
@@ -944,6 +1004,7 @@ class MfUsgBcf(ModflowBcf):
         ikvflag : int
             flag indicating if vertical hydraulic conductivity is input
             instead of leakance between two layers.
+        has_anglek : bool. ANGLEK option (angle of the K axis)
 
         Returns
         -------
@@ -951,6 +1012,7 @@ class MfUsgBcf(ModflowBcf):
         _tran : Numpy array of tran values (or 0)
         _kv : Numpy array of kv values (or 0)
         _vcont : Numpy array of vcont values (or 0)
+        _anglek : Numpy array of anglek values (or 0)
         """
         layer = laycon_k[0]
         laycon_k = laycon_k[1]
@@ -972,6 +1034,15 @@ class MfUsgBcf(ModflowBcf):
                 f_obj, model, util2d_shape, np.float32, "hy", ext_unit_dict
             )
 
+        # anglek
+        anglek = 0
+        if has_anglek:
+            if model.verbose:
+                print(f"   loading anglek layer {layer + 1:3d}...")
+            anglek = Util2d.load(
+                f_obj, model, util2d_shape, np.float32, "anglek", ext_unit_dict
+            )
+
         # vcont (IKVFLAG=0, all but the last layer) or kv (IKVFLAG!=0, every
         # layer of a multi-layer model)
         kv = 0
@@ -990,4 +1061,4 @@ class MfUsgBcf(ModflowBcf):
                 f_obj, model, util2d_shape, np.float32, "kv", ext_unit_dict
             )
 
-        return hy, tran, kv, vcont
+        return hy, tran, kv, vcont, anglek

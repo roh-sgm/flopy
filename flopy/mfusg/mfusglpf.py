@@ -26,6 +26,13 @@ from ._tabrich import (
     validate_retcrvs,
     write_tabrich,
 )
+from ._xaniso import (
+    angle_entry,
+    check_xaniso,
+    make_anglek,
+    read_xaniso_words,
+    xaniso_words,
+)
 from .mfusg import MfUsg
 from .mfusgdisu import _connection_array_size
 
@@ -230,6 +237,23 @@ class MfUsgLpf(ModflowLpf):
     add_package : bool
         Flag to add the initialised package object to the parent model object.
         Default is True.
+    xaniso : bool
+        writes the option word XANISO: cross term of the horizontal anisotropy
+        on the right-hand side (default is False).
+    xanisoimp : bool
+        writes the option word XANISOIMP: the same term in the solver matrix.
+        It cannot be combined with xaniso (default is False).
+    anglek : float or array of floats (nlay, nrow, ncol)
+        is the angle of the HK axis of each cell, in radians, counter-clockwise
+        from the x-axis (along a row toward increasing column on a structured
+        grid). Values that differ by pi are the same axis. When it is given,
+        the option word ANGLEK and one array per layer are written; the word
+        alone turns the cross term on, as XANISO does. It cannot be used with
+        IKCFLAG != 0 (default is None, not written). ANGLEK, and ANGLEX with
+        it, are written with 9 significant digits, which keep the REAL value;
+        the fmtin attribute of the array of a layer changes the format. Give
+        the angles in radians: a multiplier in the control record is rewritten
+        with 6 digits.
 
     Attributes
     ----------
@@ -299,6 +323,9 @@ class MfUsgLpf(ModflowLpf):
         unitnumber=None,
         filenames=None,
         add_package=True,
+        xaniso=False,
+        xanisoimp=False,
+        anglek=None,
     ):
         """Constructs the MfUsgBcf object.
 
@@ -389,6 +416,12 @@ class MfUsgLpf(ModflowLpf):
         self.bubblept = bubblept
         self.fullydry = fullydry
 
+        # full horizontal anisotropy: option words and angle of the K axis
+        check_xaniso(xaniso, xanisoimp)
+        self.xaniso = xaniso
+        self.xanisoimp = xanisoimp
+        self.anglek = make_anglek(model, anglek, self.unit_number[0])
+
         # TABRICH tabular Richards input (items 1c IUZONTAB, 1d RETCRVS).
         # When active, RETCRVS replaces the per-layer alpha/beta/sr/brook
         # arrays; completeness is enforced at write_file time.
@@ -474,6 +507,7 @@ class MfUsgLpf(ModflowLpf):
         dis = self.parent.get_package("DIS")
         if dis is None:
             dis = self.parent.get_package("DISU")
+        aniso_words = xaniso_words(self, self.ikcflag)
 
         # Open file for writing; a handle passed by the caller is left open
         opened = f is None
@@ -486,6 +520,7 @@ class MfUsgLpf(ModflowLpf):
         opts = self.options
         if self.tabrich:
             opts = f"{opts}TABRICH {self.nuzones} {self.nutabrows} "
+        opts += "".join(f"{word} " for word in aniso_words)
         if self.parent.version == "mfusg" and not self.parent.structured:
             f_obj.write(
                 f" {self.ipakcb:9d} {self.hdry:9.5G} {self.nplpf:9d}"
@@ -522,7 +557,10 @@ class MfUsgLpf(ModflowLpf):
         structured = self.parent.structured
         anis = any(ch != 1 for ch in self.chani)
         if (not structured) and anis:
-            f_obj.write(self.anglex.get_file_entry())
+            if self.anglek is None:
+                f_obj.write(self.anglex.get_file_entry())
+            else:
+                f_obj.write(angle_entry(self.anglex))
 
         thickstrt = _has_option(self.options, "THICKSTRT")
         laytyp_sy = _laytyp_after_thickstrt(self.laytyp.array, thickstrt)
@@ -533,6 +571,8 @@ class MfUsgLpf(ModflowLpf):
                 f_obj.write(self.hk[layer].get_file_entry())
                 if self.chani[layer] <= 0.0:
                     f_obj.write(self.hani[layer].get_file_entry())
+                if self.anglek is not None:
+                    f_obj.write(angle_entry(self.anglek[layer]))
                 f_obj.write(self.vka[layer].get_file_entry())
 
             if transient:
@@ -635,6 +675,9 @@ class MfUsgLpf(ModflowLpf):
             nuzones,
             nutabrows,
         ) = cls._load_item1(line, model)
+        xaniso, xanisoimp, has_anglek = read_xaniso_words(
+            f_obj, line_parse(line), ikcflag
+        )
 
         # items 1c (IUZONTAB) and 1d (RETCRVS), read before LAYTYP
         iuzontab = None
@@ -659,7 +702,7 @@ class MfUsgLpf(ModflowLpf):
             )
 
         # load layer properties
-        (hk, hani, vka, ss, sy, vkcb, wetdry, alpha, beta, sr, brook, bp) = (
+        (hk, hani, vka, ss, sy, vkcb, wetdry, alpha, beta, sr, brook, bp, anglek) = (
             cls._load_layer_properties(
                 cls,
                 f_obj,
@@ -675,6 +718,7 @@ class MfUsgLpf(ModflowLpf):
                 ext_unit_dict,
                 tabrich,
                 thickstrt,
+                has_anglek,
             )
         )
 
@@ -735,6 +779,9 @@ class MfUsgLpf(ModflowLpf):
             nocvcorrection=nocvcorrection,
             unitnumber=unitnumber,
             filenames=filenames,
+            xaniso=xaniso,
+            xanisoimp=xanisoimp,
+            anglek=anglek,
         )
         if check:
             lpf.check(f=f"{lpf.name[0]}.chk", verbose=lpf.parent.verbose, level=0)
@@ -859,7 +906,8 @@ class MfUsgLpf(ModflowLpf):
         layer_vars : dict. Key/value pairs must be:
             "layer": layer number k (base 0),
             "layvka": layvka for layer k,
-            "chani": chani for layer k
+            "chani": chani for layer k,
+            "anglek": True if the file has ANGLEK arrays
         ext_unit_dict : external unit dictionary
         par_types_parm_dict : tuple of (par_types, parm_dict)
 
@@ -868,6 +916,7 @@ class MfUsgLpf(ModflowLpf):
         hk_k : Numpy array of hk values for layer k (or 0)
         hani_k : Numpy array of hani values for layer k (or 0)
         vka_k : Numpy array of vka values for layer k (or 0)
+        anglek_k : Numpy array of anglek values for layer k (or 0)
         """
         par_types, parm_dict = par_types_parm_dict
         layer = layer_vars["layer"]
@@ -903,6 +952,15 @@ class MfUsgLpf(ModflowLpf):
                     model, util2d_shape, "hani", parm_dict, findlayer=layer
                 )
 
+        # anglek
+        anglek_k = 0
+        if layer_vars["anglek"]:
+            if model.verbose:
+                print(f"   loading anglek layer {layer + 1:3d}...")
+            anglek_k = Util2d.load(
+                f_obj, model, util2d_shape, np.float32, "anglek", ext_unit_dict
+            )
+
         # vka
         if model.verbose:
             print(f"   loading vka layer {layer + 1:3d}...")
@@ -922,7 +980,7 @@ class MfUsgLpf(ModflowLpf):
                 model, util2d_shape, key, parm_dict, findlayer=layer
             )
 
-        return hk_k, hani_k, vka_k
+        return hk_k, hani_k, vka_k, anglek_k
 
     def _load_layer_properties(
         self,
@@ -939,6 +997,7 @@ class MfUsgLpf(ModflowLpf):
         ext_unit_dict,
         tabrich=False,
         thickstrt=False,
+        has_anglek=False,
     ):
         """Loads layer properties."""
         # parameters data
@@ -967,19 +1026,29 @@ class MfUsgLpf(ModflowLpf):
         sr = [0] * nlay
         brook = [0] * nlay
         bp = [0] * nlay
+        anglek = [0] * nlay if has_anglek else None
 
         # load by layer
         for layer in range(nlay):
             util2d_shape = get_util2d_shape_for_layer(model, layer=layer)
 
             if ikcflag == 0:
-                (hk[layer], hani[layer], vka[layer]) = self._load_hy_tran_kv_vcont(
-                    f_obj,
-                    model,
-                    {"layer": layer, "layvka": layvka[layer], "chani": chani[layer]},
-                    ext_unit_dict,
-                    (par_types, parm_dict),
+                (hk[layer], hani[layer], vka[layer], anglek_k) = (
+                    self._load_hy_tran_kv_vcont(
+                        f_obj,
+                        model,
+                        {
+                            "layer": layer,
+                            "layvka": layvka[layer],
+                            "chani": chani[layer],
+                            "anglek": has_anglek,
+                        },
+                        ext_unit_dict,
+                        (par_types, parm_dict),
+                    )
                 )
+                if has_anglek:
+                    anglek[layer] = anglek_k
 
             # storage properties
             if transient:
@@ -1060,7 +1129,21 @@ class MfUsgLpf(ModflowLpf):
                         ext_unit_dict,
                     )
 
-        return hk, hani, vka, ss, sy, vkcb, wetdry, alpha, beta, sr, brook, bp
+        return (
+            hk,
+            hani,
+            vka,
+            ss,
+            sy,
+            vkcb,
+            wetdry,
+            alpha,
+            beta,
+            sr,
+            brook,
+            bp,
+            anglek,
+        )
 
     @staticmethod
     def _load_storage(f_obj, model, layer_vars, ext_unit_dict, par_types_parm_dict):

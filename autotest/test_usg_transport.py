@@ -8526,6 +8526,9 @@ def test_mfusgbcf_positional_arguments_unchanged():
         "sr",
         "brook",
         "bp",
+        "xaniso",
+        "xanisoimp",
+        "anglek",
     ]
     from flopy.modflow import ModflowDis
 
