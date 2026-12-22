@@ -12147,9 +12147,11 @@ def test_mfusglak_transportboundary_roundtrip(function_tmpdir):
     """TRANSPORTBOUNDARY writes one CLAKE line per lake and reloads.
 
     Regression: the `transportboundary` flag did not add the header keyword,
-    so the file did not round-trip. With BCT the gfortran builds of USG-T
-    stop on this option (ENG-LAK-1), so FloPy warns; MCOMP > 1 is rejected
-    because USG-T keeps one lake concentration (NSOL=1).
+    so the file did not round-trip. With BCT the engine behaviour is
+    undefined (ENG-LAK-1: the macOS arm64 executables stop, the Windows and
+    Linux x86_64 executables of the 2.8.1 release end normally with results
+    not verified), so FloPy warns; MCOMP > 1 is rejected because USG-T keeps
+    one lake concentration (NSOL=1).
     """
     from flopy.mfusg import MfUsgLak
 
