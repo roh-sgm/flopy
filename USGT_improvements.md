@@ -940,6 +940,53 @@ upstream flopy. They live here while testing continues.
   period TRTOSS, DPF/CLN/transport with TRTOSS. See `USGT_roadmap.md`
   (Gap §11).
 
+### O12-A — BCT VARIABLE_SOLUBILITY and REACTION1
+
+- VARIABLE_SOLUBILITY (ISOLUBILITY=2): `variable_solubility=True` or `solubility=2`
+  with `sollimvar` and `solslopevar` (one entry per mobile species, per-layer values
+  as `adsorb`), written per species after ADSORB and FLICH and before the decay
+  arrays: all layers of the limit, then all layers of the slope. The attribute
+  `solubility` is ISOLUBILITY (None, 1, 2). `solubility=True` with
+  `variable_solubility=True` raises `ValueError`. Load: the last option word wins;
+  a word after `#`, `;` or `!!` in item 1 is still read, as USG-T reads it
+  (probes vs50-vs54); words end at a blank, a comma or a tab (probe vs71); a
+  VARIABLE_SOLUBILITY or REACTION1 word after the column limit is not loaded
+  (`UserWarning`), in free and fixed format, and a SOLUBILITY after the limit does
+  not override a VARIABLE_SOLUBILITY read before it (`UserWarning`).
+- Guards (`NotImplementedError`): IMCOMP > 0 and IHEAT=1 on construction, load and
+  write; CLN and DPT packages on write (probes vs19, vs21-vs23, vs27c-vs28c, vs31,
+  both builds).
+- REACTION1: block after the item 1 records and A-W zone data, before ICBUND; IRXNCB
+  NRXN as `(I10,I10)` in fixed format and with URWORD (blank, comma or tab) in free
+  format. AKRXN, NPARTL and NPARTR are list-directed: blank lines skipped, the rest of
+  the line ignored, D exponent read (probes rx50-rx55). `ValueError` for NRXN < 1,
+  AKRXN <= 0, participants or components outside 1..NTCOMP, coefficients <= 0,
+  AMWCOMP <= 0 of a participant, and a blank line before an array control record.
+  `NotImplementedError` for NRXN >= 2 with a side of two or more participants
+  (ENG-RXN-1). USG-T 2.7.0 stops on REACTION1: `write_file` warns.
+- Item 1: VARIABLE_SOLUBILITY and REACTION1 are written before the other option
+  words; with one of them, a word past the column limit raises `ValueError` before the
+  file is opened. `reaction1` turned on or off, or `solubility` changed to or from 2,
+  after the build raises `ValueError` before the file is opened.
+- Text written without these options is unchanged (byte lock against the base
+  writer).
+- Limits: see the BCT row of `USGT_roadmap.md`.
+
+### O12-B — LAK with transport
+
+- NSSITR/SSCNCR follow the ITRSS rule of USG-T 2.8.1 on write and load
+  (THETA < 0 or ITRSS <= 0); with every period TRTOSS FloPy warns that
+  USG-T 2.7.0 reads THETA only. A fixed-format THETA < 0 record without
+  SURFDEPTH loads.
+- TRANSPORTBOUNDARY without BCT is kept with a warning. With BCT FloPy
+  warns (ENG-LAK-1, undefined engine behaviour that depends on the
+  executable, see the LAK row of `USGT_roadmap.md`) and writes the data
+  set 3 forms USG-T reads.
+- `NotImplementedError` for MCOMP + IHEAT > 1 (ENG-LAK-2) and for
+  TABLEINPUT with transport in the lake (ENG-LAK-3), on construction, on
+  load and before the file is opened.
+- Text written without these cases is unchanged.
+
 ### Stage 5.G03 — EVS/RTS name-file entries kept
 
 - `MfUsg.load` keeps the `EVS`/`RTS` name-file entries (ET and recharge
