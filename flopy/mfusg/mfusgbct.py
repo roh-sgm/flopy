@@ -5,6 +5,7 @@ Contains the MfUsgBct class. Note that the user can
 access the MfUsgBct class as `flopy.mfusg.MfUsgBct`.
 """
 
+import re
 import warnings
 
 import numpy as np
@@ -203,6 +204,101 @@ class MfUsgBct(Package):
     the keyword arguments ``sollim`` and ``solslope`` (one value per mobile
     component) once, before the per-species arrays.
 
+    ``variable_solubility=True`` or ``solubility=2`` (keyword arguments)
+    writes the VARIABLE_SOLUBILITY option (ISOLUBILITY=2) and, for each
+    mobile species after ADSORB and FLICH and before the decay arrays,
+    ``sollimvar`` and then ``solslopevar`` (one entry per mobile species,
+    each a per-layer value as for ``prsity``): all layers of the limit, then
+    all layers of the slope (glo2btnu1.f, SGWT2BCT1S lines 1236-1258,
+    SGWT2BCT1G lines 1816-1837). The attribute ``solubility`` is
+    ISOLUBILITY (None, 1 or 2). ``solubility=True`` together with
+    ``variable_solubility=True`` raises ValueError. USG-T 2.7.0 reads
+    VARIABLE_SOLUBILITY as USG-T 2.8.1 does. On load the last of the words
+    SOLUBILITY and VARIABLE_SOLUBILITY in item 1 wins, as in USG-T (lines
+    90-98).
+
+    VARIABLE_SOLUBILITY raises NotImplementedError (guards, not support)
+    with:
+
+    - ``imcomp > 0`` (construction, load and write): USG-T 2.8.1 reads the
+      two arrays also for each immobile component into SOLLIMVAR and
+      SOLSLOPEVAR, sized for the mobile species (lines 405-409), and the
+      results of the mobile species change;
+    - ``iheat=1`` (construction, load and write): the mass budget also
+      reads SOLLIMVAR for the temperature (line 2649), outside the array
+      (probe vs19);
+    - a CLN package (on write): USG-T 2.8.1 fills the arrays only for the
+      groundwater nodes (lines 1825 and 1835) but applies the solubility
+      limit to the CLN nodes too (lines 2446-2453);
+    - a DPT package (on write): the immobile domain uses SOLLIM
+      (gwt2dptu1.f lines 2711-2712), which is not allocated with
+      VARIABLE_SOLUBILITY; USG-T 2.8.1 and 2.7.0 stop with a segmentation
+      fault.
+
+    ``reaction1=True`` (keyword argument) writes the REACTION1 option and
+    the reaction block USG-T 2.8.1 reads (GWT2RXN1AR, glo2btnu1.f line 431;
+    gwt2rxnu1.f lines 42-168) after the item 1 records and the A-W zone
+    data and before ICBUND: IRXNCB NRXN, then for each reaction AKRXN,
+    NPARTL, IPARTL, ASTOL, NPARTR, IPARTR and ASTOR, then AMWCOMP. Keyword
+    arguments:
+
+    - ``reactions``: a list of one or more reactions (with two or more
+      reactions, one participant per side: see below), each a dict with
+      ``k`` (AKRXN > 0), ``reactants`` and ``products``, lists of
+      ``(component, coefficient)`` with 1 to NTCOMP entries, USG-T component
+      numbers from 1 to NTCOMP (the mobile species, the temperature with
+      iheat=1, then the immobile components, as for ``jparent``) and
+      coefficients > 0;
+    - ``amwcomp``: NTCOMP molecular weights, > 0 for every component of a
+      reaction;
+    - ``irxncb`` (default 0): with IRXNCB > 0 USG-T writes the reaction
+      fluxes to this unit, added to the name file as DATA(BINARY).
+
+    USG-T 2.8.1 integrates each reaction with the rate ``k`` divided by
+    FVOL (gwt2rxnu1.f lines 223-235): for a mobile species in a groundwater
+    node FVOL is the porosity times the saturation (PRSITY * Sn), so the
+    effective first-order rate is k / (PRSITY * Sn); in CLN nodes and in the
+    immobile domain FVOL is 1. Data USG-T 2.8.1 stops on (NRXN < 1, AKRXN <= 0, a
+    number of participants or a component outside 1 to NTCOMP, a
+    coefficient <= 0, AMWCOMP <= 0 of a participant) raise ValueError, on
+    construction, load and write (before the file is opened). On load,
+    AKRXN, NPARTL and NPARTR are list-directed reads of one value: blank
+    lines are skipped, the rest of the line is ignored and a D exponent is
+    read. USG-T 2.7.0 does not read REACTION1 and stops while reading the
+    block: ``write_file`` warns (UserWarning).
+
+    With two or more reactions each side has one participant: USG-T 2.8.1
+    reads a side with U1DINT(IPARTL(IR,1), ...) into IPARTL(NRXN, NRXPART),
+    which is stored by columns, so with NRXN >= 2 a second participant goes
+    to another reaction and the engine stops (gwt2rxnu1.f lines 90-140);
+    NotImplementedError on construction, load and write. One reaction may
+    have several participants on each side.
+
+    Item 1 is read word by word while the word before ends before column
+    198 (glo2btnu1.f lines 64-141 and URWORD). ``write_file`` writes
+    VARIABLE_SOLUBILITY and REACTION1 before the other option words and,
+    when one of them is in item 1, raises ValueError before the file is
+    opened if a word of item 1 would not be read. In fixed format the 19
+    fields take columns 1 to 190, so one of the two words is then the only
+    option word that fits. Item 1 without these two words is not checked (a
+    FloPy limit). On load, the words of item 1 and of IRXNCB NRXN (free
+    format) end at a blank, a comma or a tab, as URWORD reads them (FloPy
+    does not read quoted words), and a blank line where the reaction block
+    has an array control record raises ValueError (USG-T 2.8.1 stops there).
+    VARIABLE_SOLUBILITY and REACTION1 are loaded only where USG-T reads them,
+    in free and fixed format; after the limit they are left out with a
+    UserWarning, and so is a SOLUBILITY after the limit that would override
+    a VARIABLE_SOLUBILITY read before it. The other option words, SOLUBILITY
+    otherwise included, are taken from the whole line (a FloPy limit).
+
+    The REACTION1 and VARIABLE_SOLUBILITY words are set when the package is
+    built: ``reaction1`` turned on or off afterwards, or ``solubility``
+    changed to or from 2, raises ValueError on write, before the file is
+    opened. Other attributes changed after the build are not rechecked
+    against the option words (a FloPy limit); for example an ``irxncb``
+    changed afterwards is written to the BCT file but the name file keeps
+    the unit given when the package was built.
+
     ``chaindecay=True`` (keyword argument) writes the CHAINDECAY option and,
     first for each mobile component, NPARENT and, with NPARENT > 0, NPARENT
     values of JPARENT and of STOTIO (USG-T 2.8.1 glo2btnu1.f, SGWT2BCT1S and
@@ -257,16 +353,10 @@ class MfUsgBct(Package):
     ``crootname`` (keyword argument) writes the MULTIFILE option with this
     root name; USG-T reads the root name in upper case, and so does ``load``.
 
-    Rejected with NotImplementedError (guards, not support):
-
-    - VARIABLE_SOLUBILITY, on load and on construction
-      (``variable_solubility`` or ``solubility=2``).
-    - REACTION1, on load (before any array is read) and on construction
-      (``reaction1``): USG-T 2.8.1 reads the reaction block from the BCT file
-      before the arrays; USG-T 2.7.0 ignores the option.
-    - ``iheat=1`` with ``iadsorb=0`` on a structured grid, on load and on
-      write: the structured reader of USG-T 2.8.1 reads BULKD only with
-      IADSORB but uses it for the heat capacity term.
+    Rejected with NotImplementedError (guard, not support): ``iheat=1`` with
+    ``iadsorb=0`` on a structured grid, on load and on write: the structured
+    reader of USG-T 2.8.1 reads BULKD only with IADSORB but uses it for the
+    heat capacity term.
 
     Examples
     --------
@@ -336,16 +426,22 @@ class MfUsgBct(Package):
             MfUsgBct._check_aw_data(
                 iarea_fn, ikawi_fn, kwargs.get, MfUsgBct._nodes(model), nspec
             )
-        if kwargs.get("variable_solubility") or kwargs.get("solubility") == 2:
-            raise NotImplementedError(
-                "BCT VARIABLE_SOLUBILITY (variable_solubility or solubility=2) "
-                "is not supported"
-            )
+        isol = MfUsgBct._isolubility(
+            kwargs.get("solubility"), kwargs.get("variable_solubility")
+        )
+        if isol == 2:
+            MfUsgBct._check_variable_solubility(iheat, imcomp)
+            missing = [n for n in ("sollimvar", "solslopevar") if kwargs.get(n) is None]
+            if missing:
+                raise ValueError(
+                    f"BCT VARIABLE_SOLUBILITY requires {', '.join(missing)}"
+                )
+        reactions = None
         if kwargs.get("reaction1"):
-            raise NotImplementedError(
-                "BCT REACTION1 (reaction1) is not supported: USG-T 2.8.1 reads a "
-                "reaction block from the BCT file (glo2btnu1.f line 431), which "
-                "MfUsgBct does not write or read"
+            reactions = MfUsgBct._check_reactions(
+                kwargs.get("reactions"),
+                kwargs.get("amwcomp"),
+                mcomp + iheat + imcomp,
             )
         sptlrct_arrays = None
         if kwargs.get("chaindecay"):
@@ -419,8 +515,9 @@ class MfUsgBct(Package):
         structured = self.parent.structured
         nrow, ncol, nlay, nper = self.parent.nrow_ncol_nlay_nper
 
-        # Options
-        opts = []
+        # Options; VARIABLE_SOLUBILITY and REACTION1 are written first (item 1
+        # is read only while the word before ends before column 198)
+        opts, lead = [], []
         self.timeweight = None
         if "timeweight" in kwargs:
             self.timeweight = float(kwargs.pop("timeweight"))
@@ -460,7 +557,10 @@ class MfUsgBct(Package):
                         )
 
         self.solubility = None
-        if kwargs.get("solubility"):
+        if isol == 2:
+            self.solubility = 2
+            lead.append(" VARIABLE_SOLUBILITY ")
+        elif isol == 1:
             self.sollim = Util2d(
                 model, (mcomp,), np.float32, kwargs["sollim"], name="sollim"
             )
@@ -477,13 +577,30 @@ class MfUsgBct(Package):
             self.aw_adsorb = 1
             opts.append(f" A-W_ADSORB {self.iarea_fn} {self.ikawi_fn}")
 
+        self.reaction1 = None
+        if reactions is not None:
+            self.reaction1 = 1
+            self.irxncb = int(kwargs.get("irxncb", 0))
+            self.reactions = reactions
+            amwcomp = kwargs["amwcomp"]
+            if not isinstance(amwcomp, Util2d):
+                amwcomp = Util2d(
+                    model, (len(amwcomp),), np.float32, amwcomp, name="amwcomp"
+                )
+            self.amwcomp = amwcomp
+            if self.irxncb > 0:
+                model.add_output_file(
+                    self.irxncb, extension="rxn", package=self._ftype()
+                )
+            lead.append(" REACTION1 ")
+
         if kwargs.get("imasswr"):
             opts.append(f" WRITE_GWMASS {kwargs['imasswr']} ")
 
         if "crootname" in kwargs:
             opts.append(f" MULTIFILE {kwargs['crootname']} ")
 
-        self.options = " ".join(opts)
+        self.options = " ".join(lead + opts)
 
         # Assign input parameter array values
         if self.iheat:
@@ -539,6 +656,13 @@ class MfUsgBct(Package):
             self.flich = self.mcomp_arrays(
                 model, nlay, np.float32, flich, "flich", nspec
             )
+
+        if self.solubility == 2:  # imcomp is 0 (guard above)
+            for name in ("sollimvar", "solslopevar"):
+                arrays = self.mcomp_arrays(
+                    model, nlay, np.float32, kwargs[name], name, mcomp
+                )
+                setattr(self, name, arrays)
 
         zod = self._decay_arrays(self.izod, self.iadsorb, self.aw_adsorb)
         fod = self._decay_arrays(self.ifod, self.iadsorb, self.aw_adsorb)
@@ -773,6 +897,129 @@ class MfUsgBct(Package):
                 "but uses it for the heat capacity term"
             )
 
+    @staticmethod
+    def _isolubility(solubility, variable_solubility):
+        """ISOLUBILITY (0, 1 or 2) from the keyword arguments: solubility=2
+        or variable_solubility=True is VARIABLE_SOLUBILITY (ValueError with
+        solubility=True as well)."""
+        if variable_solubility:
+            if solubility and solubility != 2:
+                raise ValueError(
+                    "BCT solubility=True and variable_solubility=True: USG-T "
+                    "reads only the last of SOLUBILITY and VARIABLE_SOLUBILITY; "
+                    "give one of them"
+                )
+            return 2
+        if solubility == 2:
+            return 2
+        return 1 if solubility else 0
+
+    @staticmethod
+    def _check_variable_solubility(iheat, imcomp, cln=False, dpt=False):
+        """Reject VARIABLE_SOLUBILITY with the combinations USG-T 2.8.1 does not
+        read or run correctly (NotImplementedError; probes vs19, vs21-vs23,
+        vs27c-vs28c and vs31 with USG-T 2.8.1 and 2.7.0)."""
+        if imcomp > 0:
+            raise NotImplementedError(
+                f"BCT VARIABLE_SOLUBILITY with IMCOMP={imcomp} is not supported: "
+                "USG-T 2.8.1 also reads SOLLIMVAR and SOLSLOPEVAR of the immobile "
+                "components into arrays sized for the mobile species "
+                "(glo2btnu1.f lines 405-409) and the results of the mobile "
+                "species change"
+            )
+        if iheat == 1:
+            raise NotImplementedError(
+                "BCT VARIABLE_SOLUBILITY with IHEAT=1 is not supported: the mass "
+                "budget of USG-T 2.8.1 also reads SOLLIMVAR for the temperature "
+                "(glo2btnu1.f line 2649), outside the array (probe vs19)"
+            )
+        if cln:
+            raise NotImplementedError(
+                "BCT VARIABLE_SOLUBILITY with a CLN package is not supported: "
+                "USG-T 2.8.1 fills SOLLIMVAR and SOLSLOPEVAR only for the "
+                "groundwater nodes (glo2btnu1.f lines 1825 and 1835) but applies "
+                "the solubility limit to the CLN nodes too (lines 2446-2453)"
+            )
+        if dpt:
+            raise NotImplementedError(
+                "BCT VARIABLE_SOLUBILITY with a DPT package is not supported: the "
+                "immobile domain uses SOLLIM (gwt2dptu1.f lines 2711-2712), which "
+                "is not allocated with VARIABLE_SOLUBILITY; USG-T 2.8.1 and 2.7.0 "
+                "stop with a segmentation fault"
+            )
+
+    @staticmethod
+    def _check_reactions(reactions, amwcomp, ntcomp):
+        """Reject REACTION1 data that USG-T 2.8.1 stops on (gwt2rxnu1.f lines
+        51-54, 79-100, 107-140 and 153-168; ValueError) and return the
+        reactions as dicts with k and lists of (component, coefficient)."""
+        if not reactions:
+            raise ValueError(
+                "BCT reaction1 requires reactions: a list of one or more "
+                "reactions (NRXN >= 1)"
+            )
+        if amwcomp is None:
+            raise ValueError(f"BCT reaction1 requires amwcomp (ntcomp={ntcomp} values)")
+        if isinstance(amwcomp, Util2d):
+            amwcomp = amwcomp.array
+        amw = np.ravel(np.asarray(amwcomp, dtype=float))
+        if amw.size != ntcomp:
+            raise ValueError(f"BCT amwcomp has {amw.size} values for ntcomp={ntcomp}")
+        out = []
+        for irxn, rxn in enumerate(reactions, start=1):
+            if not isinstance(rxn, dict) or not {"k", "reactants", "products"} <= set(
+                rxn
+            ):
+                raise ValueError(
+                    f"BCT reaction {irxn} must be a dict with k, reactants and products"
+                )
+            k = float(rxn["k"])
+            if not k > 0:
+                raise ValueError(f"BCT reaction {irxn}: k (AKRXN) must be > 0, got {k}")
+            sides = {}
+            for side in ("reactants", "products"):
+                parts = [tuple(p) for p in rxn[side]]
+                if not 1 <= len(parts) <= ntcomp:
+                    raise ValueError(
+                        f"BCT reaction {irxn}: {side} must have 1 to "
+                        f"ntcomp={ntcomp} entries, got {len(parts)}"
+                    )
+                for part in parts:
+                    if len(part) != 2:
+                        raise ValueError(
+                            f"BCT reaction {irxn}: {side} entries are "
+                            f"(component, coefficient), got {part!r}"
+                        )
+                    comp, coef = part
+                    if not (comp == int(comp) and 1 <= comp <= ntcomp):
+                        raise ValueError(
+                            f"BCT reaction {irxn}: component {comp!r} of {side} "
+                            f"must be a component number from 1 to ntcomp={ntcomp}"
+                        )
+                    if not coef > 0:
+                        raise ValueError(
+                            f"BCT reaction {irxn}: coefficient of component "
+                            f"{int(comp)} in {side} must be > 0, got {coef}"
+                        )
+                    if not amw[int(comp) - 1] > 0:
+                        raise ValueError(
+                            f"BCT amwcomp of component {int(comp)} must be > 0: "
+                            f"it takes part in reaction {irxn}"
+                        )
+                sides[side] = [(int(c), float(s)) for c, s in parts]
+            out.append({"k": k, **sides})
+        if len(out) > 1 and any(
+            len(rxn[side]) > 1 for rxn in out for side in ("reactants", "products")
+        ):
+            raise NotImplementedError(
+                "BCT REACTION1 with NRXN >= 2 and two or more participants on a "
+                "side is not supported: USG-T 2.8.1 reads each side with "
+                "U1DINT(IPARTL(IR,1), ...) into IPARTL(NRXN, NRXPART), which is "
+                "stored by columns, so the participants go to other reactions and "
+                "the engine stops (gwt2rxnu1.f lines 90-140)"
+            )
+        return out
+
     @classmethod
     def _check_counts(cls, mcomp, imcomp, free_format, aw_adsorb):
         """Reject invalid component counts (ValueError) and the immobile
@@ -910,12 +1157,86 @@ class MfUsgBct(Package):
                     f"{(nz, nr, 2)}, got {np.shape(tab)}"
                 )
 
+    @staticmethod
+    def _record1_words(line):
+        """Words of item 1 that USG-T reads: URWORD ends a word at a blank, a
+        comma or a tab and leaves LLOC after its delimiter, and the option
+        loop goes on while LLOC < 200 (glo2btnu1.f lines 64-141; LINE is
+        CHARACTER*300 and URWORD blanks its last character)."""
+        words = []
+        for m in re.finditer(r"[^ ,\t]+", line.rstrip("\r\n")[:299]):
+            words.append(m.group())
+            if m.end() + 2 >= 200:
+                break
+        return words
+
+    def _item1_text(self):
+        """Item 1a line: ITRNSP IPAKCB MCOMP ICBNDFLG ITVD IADSORB ICT CINACT
+        CICLOSE IDISP IXDISP DIFFNC IZOD IFOD IFMBC IHEAT IMCOMP IDISPCLN
+        NSEQITR, then the option words."""
+        if self.parent.free_format_input:
+            text = (
+                f" {self.itrnsp:3d} {self.ipakcb:3d} {self.mcomp:3d}"
+                f" {self.icbndflg:3d} "
+                f"{self.itvd:3d} {self.iadsorb:3d} {self.ict:3d} {self.cinact:14.6e} "
+                f"{self.ciclose:14.6e} {self.idisp:3d} {self.ixdisp:3d}"
+                f" {self.diffnc:14.6e} "
+                f"{self.izod:3d} {self.ifod:3d} {self.ifmbc:3d} {self.iheat:3d} "
+                f"{self.imcomp:3d} {self.idispcln:3d} {self.nseqitr:3d} "
+            )
+        else:
+            text = (
+                f" {self.itrnsp:9d} {self.ipakcb:9d}"
+                f" {self.mcomp:9d} {self.icbndflg:9d} "
+                f"{self.itvd:9d} {self.iadsorb:9d} {self.ict:9d} {self.cinact:9.2e} "
+                f"{self.ciclose:9.2e} {self.idisp:9d}"
+                f" {self.ixdisp:9d} {self.diffnc:9.2e} "
+                f"{self.izod:9d} {self.ifod:9d} {self.ifmbc:9d} {self.iheat:9d} "
+                f"{self.imcomp:9d} {self.idispcln:9d} {self.nseqitr:9d} "
+            )
+        return text + self.options + "\n"
+
     def _check_write(self):
         """Check counts and per-component arrays before the file is opened."""
         self._check_counts(
             self.mcomp, self.imcomp, self.parent.free_format_input, self.aw_adsorb
         )
         self._check_structured_heat(self.parent.structured, self.iheat, self.iadsorb)
+        # before the arrays are checked: the guard names the reason
+        if self.solubility == 2:
+            self._check_variable_solubility(
+                self.iheat,
+                self.imcomp,
+                cln=self.parent.get_package("CLN") is not None,
+                dpt=self.parent.get_package("DPT") is not None,
+            )
+        # the option words are set when the package is built
+        for word, on in (
+            ("REACTION1", bool(self.reaction1)),
+            ("VARIABLE_SOLUBILITY", self.solubility == 2),
+        ):
+            if (word in self.options.split()) != on:
+                raise ValueError(
+                    f"BCT {word}: the option word is set when the package is "
+                    "built; build a new MfUsgBct to change reaction1 or solubility"
+                )
+        if self.reaction1 or self.solubility == 2:
+            line = self._item1_text()
+            words, read = line.split(), self._record1_words(line)
+            if len(read) < len(words):
+                raise ValueError(
+                    "BCT item 1: USG-T reads the option words only while the "
+                    "word before ends before column 198 (glo2btnu1.f line 141), "
+                    f"so {' '.join(words[len(read) :])} would not be read; in "
+                    "fixed format the 19 fields take columns 1 to 190 and one "
+                    "option word fits"
+                )
+        if self.reaction1:
+            self._check_reactions(
+                self.reactions,
+                getattr(self, "amwcomp", None),
+                self.mcomp + self.iheat + self.imcomp,
+            )
         if self.chaindecay:
             self._check_chaindecay(
                 self.mcomp,
@@ -948,7 +1269,9 @@ class MfUsgBct(Package):
         if self.iadsorb in (2, 3):
             sorption.append("flich")
         needed = list(decay)
-        if self.solubility:
+        if self.solubility == 2:
+            needed += ["sollimvar", "solslopevar"]
+        elif self.solubility:
             needed += ["sollim", "solslope"]
         if self.iadsorb:  # a changed iheat is a changed count (below)
             needed.append("bulkd")
@@ -985,6 +1308,13 @@ class MfUsgBct(Package):
                 raise ValueError(
                     f"BCT {name} has {n} components for mcomp + imcomp={nspec}"
                 )
+        if self.solubility == 2:
+            for name in ("sollimvar", "solslopevar"):
+                n = len(getattr(self, name))
+                if n != self.mcomp:
+                    raise ValueError(
+                        f"BCT {name} has {n} components for mcomp={self.mcomp}"
+                    )
         if self.aw_adsorb:
             self._check_aw_data(
                 self.iarea_fn,
@@ -1096,6 +1426,88 @@ class MfUsgBct(Package):
         ]
         return np.array(rows).reshape(nazones, natabrows, 2)
 
+    def _write_reactions(self, f_obj):
+        """REACTION1 block (gwt2rxnu1.f lines 42-144): IRXNCB NRXN (2I10 in
+        fixed format), then per reaction AKRXN, NPARTL, IPARTL, ASTOL, NPARTR,
+        IPARTR, ASTOR, then AMWCOMP."""
+        nrxn = len(self.reactions)
+        if self.parent.free_format_input:
+            f_obj.write(f" {self.irxncb} {nrxn}\n")
+        else:
+            f_obj.write(f"{self.irxncb:10d}{nrxn:10d}\n")
+        for irxn, rxn in enumerate(self.reactions, start=1):
+            f_obj.write(f" {float(rxn['k'])!r}\n")
+            for side, label in (("reactants", "l"), ("products", "r")):
+                parts = rxn[side]
+                f_obj.write(f" {len(parts)}\n")
+                for dtype, col, name in (
+                    (np.int32, 0, f"ipart{label} rxn {irxn}"),
+                    (np.float32, 1, f"asto{label} rxn {irxn}"),
+                ):
+                    values = [p[col] for p in parts]
+                    arr = Util2d(self.parent, (len(parts),), dtype, values, name=name)
+                    f_obj.write(arr.get_file_entry())
+        f_obj.write(self.amwcomp.get_file_entry())
+
+    @classmethod
+    def _load_reactions(cls, f_obj, model, ntcomp, ext_unit_dict):
+        """Read the REACTION1 block: (irxncb, reactions, amwcomp). AKRXN,
+        NPARTL and NPARTR are list-directed reads of one value (gwt2rxnu1.f
+        lines 79, 85 and 93); data USG-T 2.8.1 stops on raise ValueError."""
+        line = f_obj.readline()
+        if model.free_format_input:  # URWORD: blank, comma or tab ends a word
+            t = [w for w in re.split(r"[ ,\t\r\n]+", line) if w]
+            irxncb = int(t[0]) if t else 0
+            nrxn = int(t[1]) if len(t) > 1 else 0
+        else:
+            irxncb = int(line[:10].strip() or 0)
+            nrxn = int(line[10:20].strip() or 0)
+        if nrxn < 1:
+            raise ValueError(f"BCT REACTION1: NRXN must be at least 1, got {nrxn}")
+
+        def number(v):  # Fortran list-directed: D exponent, float32 arrays
+            return float(str(v).upper().replace("D", "E"))
+
+        def control_record(name):  # U1DINT and U1DREL read it with '(A)'
+            pos = f_obj.tell()
+            if not f_obj.readline().strip():
+                raise ValueError(
+                    f"BCT REACTION1: blank line or end of file where the array "
+                    f"control record of {name} is expected (USG-T 2.8.1 stops)"
+                )
+            f_obj.seek(pos)
+
+        reactions = []
+        for irxn in range(1, nrxn + 1):
+            k = number(cls._read_values(f_obj, 1)[0])
+            sides = {}
+            for side, label in (("reactants", "l"), ("products", "r")):
+                npart = int(cls._read_values(f_obj, 1)[0])
+                if not 1 <= npart <= ntcomp:
+                    raise ValueError(
+                        f"BCT REACTION1 reaction {irxn}: {side} must have 1 to "
+                        f"ntcomp={ntcomp} entries, got {npart}"
+                    )
+                control_record(f"ipart{label}")
+                comps = Util2d.load(
+                    f_obj, model, (npart,), np.int32, f"ipart{label}", ext_unit_dict
+                )
+                control_record(f"asto{label}")
+                coefs = Util2d.load(
+                    f_obj, model, (npart,), np.float32, f"asto{label}", ext_unit_dict
+                )
+                sides[side] = [
+                    (int(c), number(s))
+                    for c, s in zip(comps.array.ravel(), coefs.array.ravel())
+                ]
+            reactions.append({"k": k, **sides})
+        control_record("amwcomp")
+        amwcomp = Util2d.load(
+            f_obj, model, (ntcomp,), np.float32, "amwcomp", ext_unit_dict
+        )
+        reactions = cls._check_reactions(reactions, amwcomp, ntcomp)
+        return irxncb, reactions, amwcomp
+
     @staticmethod
     def _write_array(f_obj, arr):
         """Write a list-of-Util2d (per layer) or a single Util3d/Util2d."""
@@ -1143,6 +1555,13 @@ class MfUsgBct(Package):
                 UserWarning,
                 stacklevel=2,
             )
+        if self.reaction1:
+            warnings.warn(
+                "BCT REACTION1 is USG-T 2.8.1 input: USG-T 2.7.0 does not read "
+                "the option and stops while reading the reaction block",
+                UserWarning,
+                stacklevel=2,
+            )
 
         # Open file for writing
         close_on_exit = f is None
@@ -1152,28 +1571,7 @@ class MfUsgBct(Package):
         # IDISP IXDISP DIFFNC IZOD IFOD IFMBC IHEAT IMCOMP IDISPCLN NSEQITR IRCHCONC
         f_obj.write(f"{self.heading}\n")
 
-        if self.parent.free_format_input:
-            f_obj.write(
-                f" {self.itrnsp:3d} {self.ipakcb:3d} {self.mcomp:3d}"
-                f" {self.icbndflg:3d} "
-                f"{self.itvd:3d} {self.iadsorb:3d} {self.ict:3d} {self.cinact:14.6e} "
-                f"{self.ciclose:14.6e} {self.idisp:3d} {self.ixdisp:3d}"
-                f" {self.diffnc:14.6e} "
-                f"{self.izod:3d} {self.ifod:3d} {self.ifmbc:3d} {self.iheat:3d} "
-                f"{self.imcomp:3d} {self.idispcln:3d} {self.nseqitr:3d} "
-            )
-        else:
-            f_obj.write(
-                f" {self.itrnsp:9d} {self.ipakcb:9d}"
-                f" {self.mcomp:9d} {self.icbndflg:9d} "
-                f"{self.itvd:9d} {self.iadsorb:9d} {self.ict:9d} {self.cinact:9.2e} "
-                f"{self.ciclose:9.2e} {self.idisp:9d}"
-                f" {self.ixdisp:9d} {self.diffnc:9.2e} "
-                f"{self.izod:9d} {self.ifod:9d} {self.ifmbc:9d} {self.iheat:9d} "
-                f"{self.imcomp:9d} {self.idispcln:9d} {self.nseqitr:9d} "
-            )
-
-        f_obj.write(self.options + "\n")
+        f_obj.write(self._item1_text())
 
         # Item 1b: mbegwunf mbegwunt mbeclnunf mbeclnunt (unit_number indices 2-5)
         if self.ifmbc:
@@ -1196,6 +1594,10 @@ class MfUsgBct(Package):
             f_obj.write(f" {self.sigma_rt:14.6e}\n")
         if self.aw_adsorb and self.iarea_fn == 5:
             self._write_table(f_obj, self.awi_area_tab)
+
+        # REACTION1 block (GWT2RXN1AR, glo2btnu1.f line 431)
+        if self.reaction1:
+            self._write_reactions(f_obj)
 
         # Item 2: ICBUND
         if self.icbndflg == 0:
@@ -1241,7 +1643,7 @@ class MfUsgBct(Package):
             self._write_array(f_obj, self.awarea_x0)
 
         # Item S1 - S2: SOLLIM, SOLSLOPE (once, before the species loop)
-        if self.solubility:
+        if self.solubility == 1:
             f_obj.write(self.sollim.get_file_entry())
             f_obj.write(self.solslope.get_file_entry())
 
@@ -1273,6 +1675,10 @@ class MfUsgBct(Package):
                 self._write_array(f_obj, self.adsorb[icomp])
             if self.iadsorb == 2 or self.iadsorb == 3:
                 self._write_array(f_obj, self.flich[icomp])
+            # VARIABLE_SOLUBILITY: SOLLIMVAR, then SOLSLOPEVAR
+            if self.solubility == 2:
+                self._write_array(f_obj, self.sollimvar[icomp])
+                self._write_array(f_obj, self.solslopevar[icomp])
             if "rw" in zod:
                 self._write_array(f_obj, self.zodrw[icomp])
             if "rs" in zod:
@@ -1404,7 +1810,8 @@ class MfUsgBct(Package):
         while line.startswith("#"):
             line = f_obj.readline().upper()
 
-        t = line.split()
+        # URWORD ends a word at a blank, a comma or a tab (utl7u1.f)
+        t = [w for w in re.split(r"[ ,\t\r\n]+", line) if w]
         kwargs = {}
 
         # item 1a
@@ -1450,7 +1857,34 @@ class MfUsgBct(Package):
         kwargs["chaindecay"] = "CHAINDECAY" in t
         kwargs["only_satadsorb"] = "ONLY_SATADSORB" in t
         kwargs["spatialreact"] = "SPATIALREACT" in t
-        kwargs["solubility"] = "SOLUBILITY" in t
+        # VARIABLE_SOLUBILITY and REACTION1 count only where USG-T reads them
+        # (word before ending before column 198, glo2btnu1.f line 141); the
+        # other option words are taken from the whole line, as in the base
+        nread = len(cls._record1_words(line))
+        lost = [w for w in ("VARIABLE_SOLUBILITY", "REACTION1") if w in t[nread:]]
+        if lost:
+            warnings.warn(
+                f"BCT item 1: {' and '.join(lost)} after column 197 is not read "
+                "by USG-T (glo2btnu1.f line 141); the file is loaded without it",
+                UserWarning,
+            )
+        # ISOLUBILITY: the last of the two words wins (glo2btnu1.f lines 90-98)
+        # a SOLUBILITY that USG-T does not read never overrides a read
+        # VARIABLE_SOLUBILITY
+        isol = 0
+        for i, word in enumerate(t):
+            if word == "SOLUBILITY" and (i < nread or isol != 2):
+                isol = 1
+            elif word == "SOLUBILITY":
+                warnings.warn(
+                    "BCT item 1: SOLUBILITY after column 197 is not read by USG-T "
+                    "(glo2btnu1.f line 141); VARIABLE_SOLUBILITY is kept",
+                    UserWarning,
+                )
+            elif word == "VARIABLE_SOLUBILITY" and i < nread:
+                isol = 2
+        kwargs["solubility"] = isol if isol else False
+        kwargs["reaction1"] = "REACTION1" in t[:nread]
 
         if "A-W_ADSORB" in t:
             idx = t.index("A-W_ADSORB")
@@ -1471,14 +1905,8 @@ class MfUsgBct(Package):
         # guards before any array is read: the arrays that follow would
         # otherwise be assigned to the wrong items
         try:
-            if "VARIABLE_SOLUBILITY" in t:
-                raise NotImplementedError("BCT VARIABLE_SOLUBILITY is not supported")
-            if "REACTION1" in t:
-                raise NotImplementedError(
-                    "BCT REACTION1 is not supported: USG-T 2.8.1 reads a reaction "
-                    "block from the BCT file (glo2btnu1.f line 431), which MfUsgBct "
-                    "does not write or read"
-                )
+            if isol == 2:
+                cls._check_variable_solubility(kwargs["iheat"], kwargs["imcomp"])
             cls._check_structured_heat(
                 model.structured, kwargs["iheat"], kwargs["iadsorb"]
             )
@@ -1540,6 +1968,19 @@ class MfUsgBct(Package):
             kwargs["sigma_rt"] = float(line.split()[0])
         if kwargs["aw_adsorb"] and iarea_fn == 5:
             kwargs["awi_area_tab"] = cls._load_table(f_obj, nazones, natabrows)
+
+        # REACTION1 block (GWT2RXN1AR, glo2btnu1.f line 431)
+        irxncb = 0
+        if kwargs["reaction1"]:
+            ntcomp = kwargs["mcomp"] + kwargs["iheat"] + kwargs["imcomp"]
+            try:
+                irxncb, kwargs["reactions"], kwargs["amwcomp"] = cls._load_reactions(
+                    f_obj, model, ntcomp, ext_unit_dict
+                )
+            except (ValueError, NotImplementedError):
+                f_obj.close()
+                raise
+            kwargs["irxncb"] = irxncb
 
         # item 2 ICBUND
         if kwargs["icbndflg"] == 0:
@@ -1628,7 +2069,7 @@ class MfUsgBct(Package):
                 )
 
         # item S1 - S2 SOLLIM, SOLSLOPE if SOLUBILITY option is on
-        if kwargs["solubility"]:
+        if kwargs["solubility"] == 1:
             if model.verbose:
                 print("   loading SOLUBILITY ...")
             kwargs["sollim"] = Util2d.load(
@@ -1647,6 +2088,8 @@ class MfUsgBct(Package):
         fodrw = [0] * nspec
         fodrs = [0] * nspec
         fodraw = [0] * nspec
+        sollimvar = [0] * mcomp
+        solslopevar = [0] * mcomp
         conc = [0] * mcomp
         imconc = [0] * kwargs["imcomp"]
 
@@ -1714,6 +2157,14 @@ class MfUsgBct(Package):
                 flich[icomp] = cls._load_prop_arrays(
                     f_obj, model, nlay, np.float32, "flich", ext_unit_dict
                 )
+            # VARIABLE_SOLUBILITY (imcomp is 0: guard above)
+            if isol == 2:
+                sollimvar[icomp] = cls._load_prop_arrays(
+                    f_obj, model, nlay, np.float32, "sollimvar", ext_unit_dict
+                )
+                solslopevar[icomp] = cls._load_prop_arrays(
+                    f_obj, model, nlay, np.float32, "solslopevar", ext_unit_dict
+                )
             if "rw" in zod:
                 zodrw[icomp] = cls._load_prop_arrays(
                     f_obj, model, nlay, np.float32, "zodrw", ext_unit_dict
@@ -1769,6 +2220,9 @@ class MfUsgBct(Package):
         kwargs["fodrw"] = fodrw
         kwargs["fodrs"] = fodrs
         kwargs["fodraw"] = fodraw
+        if isol == 2:
+            kwargs["sollimvar"] = sollimvar
+            kwargs["solslopevar"] = solslopevar
         kwargs["conc"] = conc
 
         f_obj.close()
@@ -1789,6 +2243,12 @@ class MfUsgBct(Package):
                     ext_unit_dict, unit=abs(item)
                 )
                 model.add_pop_key_list(abs(item))
+            if irxncb > 0:
+                # the name of the name file; the constructor adds the package
+                _, fname = model.get_ext_dict_attr(ext_unit_dict, unit=irxncb)
+                if fname is not None:
+                    model.add_output_file(irxncb, fname=fname)
+                model.add_pop_key_list(irxncb)
 
         bct = cls(model, unitnumber=unitnumber, filenames=filenames, **kwargs)
 

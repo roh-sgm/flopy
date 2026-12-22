@@ -16,8 +16,8 @@ these items.
   IADSORB /= 0 or IHEAT = 1 (1578). The structured reader still uses BULKD
   for the heat capacity term (1114), so IHEAT = 1 with IADSORB = 0 on a
   structured grid is rejected by MfUsgBct (guard, not support).
-- VARIABLE_SOLUBILITY (94-98, 1237-1259 / 1817-1837) is not implemented:
-  guard on load and on construction.
+- VARIABLE_SOLUBILITY (94-98, 1237-1259 / 1817-1837) is tested in
+  test_usgt_bct_solub_react.py.
 
 Expected files are written by hand from this contract, never by the FloPy
 writer, and are read back with the small reader below. Engine tests
@@ -494,34 +494,6 @@ def test_bct_heat_bulkd_still_supported(function_tmpdir, structured, kw, hand):
     bct2 = MfUsgBct.load(_hand(function_tmpdir, hand), ml2)
     assert (_value(bct2.bulkd), _value(bct2.heat)) == (BULK, TEMP)
     assert _parse(_written(bct2, function_tmpdir, "rewritten.bct")) == _parse(hand)
-
-
-# ------------------------------------------------------- VARIABLE_SOLUBILITY
-
-# per species: SOLLIMVAR, SOLSLOPEVAR, then CONC
-HAND_VARIABLE_SOLUBILITY = _head(opts=" VARIABLE_SOLUBILITY") + _consts(
-    PRS, 5.0, 0.5, CONC
-)
-
-
-def test_bct_variable_solubility_load_guard(function_tmpdir):
-    """Guard (not support): raised from item 1, before any array is read."""
-    ml = _model(function_tmpdir)
-    before = _state(ml)
-    with pytest.raises(NotImplementedError, match="VARIABLE_SOLUBILITY"):
-        MfUsgBct.load(_hand(function_tmpdir, HAND_VARIABLE_SOLUBILITY), ml)
-    assert _state(ml) == before
-
-
-@pytest.mark.parametrize(
-    "kw", [{"variable_solubility": True}, {"solubility": 2}], ids=["keyword", "value2"]
-)
-def test_bct_variable_solubility_construction_guard(function_tmpdir, kw):
-    ml = _model(function_tmpdir)
-    before = _state(ml)
-    with pytest.raises(NotImplementedError, match="VARIABLE_SOLUBILITY"):
-        _bct(ml, sollim=5.0, solslope=0.5, **kw)
-    assert _state(ml) == before
 
 
 # ------------------------------------------------------------ engine (requires_usgt)

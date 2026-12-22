@@ -13,7 +13,7 @@ structured, and SGWT2BCT1G, unstructured); line numbers are 2.8.1
 - MULTIFILE (68-72): the root name is read in upper case (URWORD,
   utl7u1.f 89-95); the engine writes ROOT//' CONC01'//'.CON' (214, GET_TEXTC).
 - REACTION1 (133-137): GWT2RXN1AR reads its block from the BCT file before
-  the arrays (431, 459-463); not implemented, guard on load and construction.
+  the arrays (431, 459-463); tested in test_usgt_bct_solub_react.py.
 
 The structured reader of USG-T 2.8.1 and 2.7.0 (local gfortran builds) stops
 with a segmentation fault on CHAINDECAY with NPARENT > 0 (JPARENT is read into
@@ -400,27 +400,6 @@ def test_bct_multifile_roundtrip(function_tmpdir):
     again = _written(loaded, function_tmpdir, "b.bct")
     assert again.splitlines()[1].split()[19:] == ["MULTIFILE", "MROOT"]
     assert _parse(again)[2:] == _parse(text)[2:]
-
-
-# ------------------------------------------------------------------ REACTION1
-
-
-def test_bct_reaction1_load_guard(function_tmpdir):
-    """Guard (not support): raised from item 1, before anything else is read."""
-    hand = _head(opts=" REACTION1") + "NOT A BCT RECORD\n"
-    ml = _model(function_tmpdir)
-    before = _state(ml)
-    with pytest.raises(NotImplementedError, match="REACTION1"):
-        MfUsgBct.load(_hand(function_tmpdir, hand), ml)
-    assert _state(ml) == before
-
-
-def test_bct_reaction1_construction_guard(function_tmpdir):
-    ml = _model(function_tmpdir)
-    before = _state(ml)
-    with pytest.raises(NotImplementedError, match="REACTION1"):
-        _bct(ml, mcomp=1, conc=21.0, reaction1=True)
-    assert _state(ml) == before
 
 
 # ------------------------------------------------------------ engine (requires_usgt)
