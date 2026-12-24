@@ -19,6 +19,7 @@ from .mfusgdrt import MfUsgDrt
 from .mfusgets import MfUsgEts
 from .mfusgevs import MfUsgEvs
 from .mfusgevt import MfUsgEvt
+from .mfusgfhb import MfUsgFhb
 from .mfusgghb import MfUsgGhb
 from .mfusggnc import MfUsgGnc
 from .mfusghfb import MfUsgHfb
@@ -56,6 +57,7 @@ __all__ = [
     "MfUsgEts",
     "MfUsgEvs",
     "MfUsgEvt",
+    "MfUsgFhb",
     "MfUsgGhb",
     "MfUsgGnc",
     "MfUsgGsf",

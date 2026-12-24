@@ -12534,7 +12534,8 @@ def test_mfusglak_sill_normalizes_numeric_input(function_tmpdir):
 # (load *and* authoring), rather than silently reading/writing a non-USG-T file.
 # SFR is intentionally NOT guarded (freyberg_usg = DISU+SFR loads/writes/runs via
 # base ModflowSfr2 in test_usg.py); FHB/GAGE are intentionally NOT guarded
-# (round-trip via base in Ex8). STR is on its base class too (ModflowStr handles
+# (GAGE round-trips via base in Ex8; FHB is MfUsgFhb, the base class plus the
+# USG-T STAIRCASE keyword). STR is on its base class too (ModflowStr handles
 # the unstructured reach list; see test_usgt_str_disu.py).
 
 
@@ -12574,13 +12575,12 @@ def test_mfusg_compat_sub_swt_write_guard(function_tmpdir):
 
 def test_mfusg_compat_guard_noop_and_sfr_untouched(function_tmpdir):
     """The guard is a no-op for a structured MfUsg model and for plain
-    flopy.modflow.Modflow; and STR/SFR/FHB/GAGE stay on their base classes in
-    the MfUsg registry (only SUB/SWT are guarded)."""
-    from flopy.mfusg import MfUsgSub, MfUsgSwt
+    flopy.modflow.Modflow; and STR/SFR/GAGE stay on their base classes in
+    the MfUsg registry, FHB is MfUsgFhb (only SUB/SWT are guarded)."""
+    from flopy.mfusg import MfUsgFhb, MfUsgSub, MfUsgSwt
     from flopy.mfusg.mfusgcompat import _guard_compat
     from flopy.modflow import (
         Modflow,
-        ModflowFhb,
         ModflowGage,
         ModflowSfr2,
         ModflowStr,
@@ -12592,13 +12592,14 @@ def test_mfusg_compat_guard_noop_and_sfr_untouched(function_tmpdir):
         for label in ("SUB", "SWT"):
             _guard_compat(model, label)  # must not raise
 
-    # Registry: SUB/SWT guarded; STR/SFR/FHB/GAGE untouched (base classes).
+    # Registry: SUB/SWT guarded; STR/SFR/GAGE untouched (base classes);
+    # FHB is MfUsgFhb.
     reg = MfUsg(structured=False, model_ws=str(function_tmpdir)).mfnam_packages
     assert reg["str"] is ModflowStr
     assert reg["sub"] is MfUsgSub
     assert reg["swt"] is MfUsgSwt
     assert reg["sfr"] is ModflowSfr2
-    assert reg["fhb"] is ModflowFhb
+    assert reg["fhb"] is MfUsgFhb
     assert reg["gage"] is ModflowGage
 
 

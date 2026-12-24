@@ -20,8 +20,9 @@ Scope and non-goals:
   ``ModflowSfr2`` in ``autotest/test_usg.py`` — so unstructured SFR is
   empirically supported by the base class. SFR stays compatibility/base support
   (it is *not* promoted to a Full USG-T transport implementation).
-* **FHB and GAGE are intentionally not guarded** — they round-trip via their
-  base classes in the ``Ex8`` real model.
+* **FHB and GAGE are intentionally not guarded.** GAGE round-trips via its
+  base class in the ``Ex8`` real model; FHB uses ``MfUsgFhb``, which adds the
+  USG-T ``STAIRCASE`` keyword to the base class.
 
 The guard raises in ``__init__`` (before the package is constructed or added to
 the model) and in ``load`` (before any file is read), so no partial file is
