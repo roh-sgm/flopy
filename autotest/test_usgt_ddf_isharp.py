@@ -292,7 +292,8 @@ def test_ddf_isharp_written_bytes_as_base(function_tmpdir, name):
         _cln(ml, "vertical")
     d = MfUsgDdf(ml, **kw)
     d.write_file()
-    data = Path(d.fn_path).read_bytes()
+    # FloPy writes in text mode, so the line end is \r\n on Windows
+    data = Path(d.fn_path).read_bytes().replace(b"\r\n", b"\n")
     assert data == f"{d.heading}\n{body}".encode("ascii")
 
 
