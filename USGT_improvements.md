@@ -987,6 +987,59 @@ upstream flopy. They live here while testing continues.
   load and before the file is opened.
 - Text written without these cases is unchanged.
 
+### O13-A — DPT decay option 4 with A-W_ADSORBIM
+
+- IZODIM/IFODIM=4 with A-W_ADSORBIM: new last arguments `zodrawim` and
+  `fodrawim` (a scalar for every component, or one entry per component);
+  for each component the water, soil and air-water decay arrays are
+  written and loaded whatever IADSORBIM is (`gwt2dptu1.f` :473-504,
+  :554-585). The option used to raise `NotImplementedError`.
+- Guard (`NotImplementedError`): IZODIM/IFODIM 2 or 3 with A-W_ADSORBIM
+  (USG-T then uses ZODRAWIM/FODRAWIM, which it sets only with option 4;
+  the local builds stop),
+  on construction, on load and before the file is opened. Option 4 without
+  A-W_ADSORBIM stays guarded. The guard messages state what the local
+  gfortran builds of 2.8.1 and 2.7.0 on macOS did; Windows not measured.
+- `write_file` warns with IZODIM/IFODIM=4 (the local 2.7.0 build stops).
+- The docstring states the USG-T 2.8.1 defect (with option 4 the water
+  rate is read and not applied) and that A-W_ADSORBIM in DPT needs
+  A-W_ADSORB in BCT (not checked yet).
+- Text written without option 4 is unchanged (byte lock against the base
+  writer).
+- Limits: see the DPT row of `USGT_roadmap.md`.
+
+### O13-B — DDF ISHARP
+
+- No change in behaviour: ISHARP != 0 (any value) with any CLN package
+  still raises `NotImplementedError` on write and on load, before the
+  density table is read.
+- The guard message and the docstring state the source facts (ZETASWI
+  read and not used, ICLN never assigned in ZETANODE, the global TOP set
+  by a horizontal CLN node, a short angled node made horizontal) and the
+  measured facts, with the causes left open where they are not isolated.
+- New tests (`test_usgt_ddf_isharp.py`): the guard with hand-written files
+  that hold the ZETASWI record; without CLN, ISHARP -1 and 99 run as
+  ISHARP 1 and a structured grid of one layer runs, with USG-T 2.8.1 and
+  2.7.0.
+- Limits: see the DDF row of `USGT_roadmap.md`.
+
+### O13-C — FHB STAIRCASE
+
+- `MfUsgFhb` (registered for FHB in `MfUsg`): `ModflowFhb` plus
+  `staircase` (bool). `staircase=True` writes STAIRCASE at the end of
+  record 1; `staircase=False` writes the same bytes as the base class.
+  `load` reads the keyword as URWORD does (case, quotes, comment lines,
+  column limit).
+- `ValueError`: `staircase` not a bool (construction and write); record 1
+  so long that USG-T would not read the keyword (before the file is
+  opened).
+- `NotImplementedError` on write with ATS (`MfUsgOc`) and STAIRCASE when
+  NFLW = 0, NBDTIM = 1 or all stress periods are steady state with
+  IFHBSS = 0 (USG-T computes a negative time step), except a single
+  steady-state period in a model without a BCT package.
+- `test_usg_transport.py`: the registry check expects `MfUsgFhb` for FHB.
+- Limits: see the FHB row of `USGT_roadmap.md`.
+
 ### Stage 5.G03 — EVS/RTS name-file entries kept
 
 - `MfUsg.load` keeps the `EVS`/`RTS` name-file entries (ET and recharge
