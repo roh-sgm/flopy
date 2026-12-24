@@ -39,12 +39,14 @@ class MfUsgDpt(Package):
     idispim : int (0,1), (default is 0)
         a flag for dispersion in the immobile domain (0: no dispersion,
         1: dispersion)
-    izodim : int (0,1,2), (default is 0)
+    izodim : int (0,1,2,3,4), (default is 0)
         a flag for zero-order decay in the immobile domain (0: no zero-order
-        decay, 1: in water, 2: on soil, read only with adsorption). The values
-        3 (water and soil) and 4 (air-water interface) are valid USG-T input
-        that this class does not support yet (NotImplementedError, see Notes).
-    ifodim : int (0,1,2), (default is 0)
+        decay, 1: in water, 2: on soil, read only with adsorption, 3: water
+        and soil, 4: water, soil and air-water interface, only with
+        aw_adsorbim). Not supported (NotImplementedError, see Notes): 3
+        without adsorption, 4 without aw_adsorbim, and 2 or 3 with
+        aw_adsorbim.
+    ifodim : int (0,1,2,3,4), (default is 0)
         a flag for first-order decay in the immobile domain, with the same
         values and limits as izodim
     frahk : bool, (default is False)
@@ -92,6 +94,12 @@ class MfUsgDpt(Package):
         first-order decay rate in water in the immobile domain
     fodrsim : float or array of floats (nlay, nrow, ncol)
         first-order decay rate on soil in the immobile domain
+    zodrawim : float or array of floats (nlay, nrow, ncol), (default is 0.0)
+        zero-order decay rate at the air-water interface in the immobile
+        domain, read with izodim=4 (after zodrwim and zodrsim)
+    fodrawim : float or array of floats (nlay, nrow, ncol), (default is 0.0)
+        first-order decay rate at the air-water interface in the immobile
+        domain, read with ifodim=4 (after fodrwim and fodrsim)
     concim : float or sequence of mcomp + imcomp values
         initial concentration in the immobile domain of each component:
         the mcomp mobile components, then the imcomp immobile components
@@ -142,11 +150,34 @@ class MfUsgDpt(Package):
 
     Not supported yet (``NotImplementedError``, before any array is written
     or read): heat transport (IHEAT=1), A-W_ADSORBIM with immobile
-    components (imcomp > 0), and IZODIM/IFODIM 3 without adsorption or 4.
-    These are limits of this class, not invalid USG-T input.
+    components (imcomp > 0), IZODIM/IFODIM 3 without adsorption, 4 without
+    A-W_ADSORBIM, and 2 or 3 with A-W_ADSORBIM. Each message gives what the
+    local gfortran builds of USG-T 2.8.1 and 2.7.0 on macOS did with that
+    input; the Windows executable was not measured.
+
+    IZODIM/IFODIM=4 (with A-W_ADSORBIM) reads, for each component, the
+    water, soil and air-water decay arrays, whatever IADSORBIM is
+    (gwt2dptu1.f 2.8.1:473-504, 554-585). USG-T 2.8.1 applies the water
+    rate (ZODRWIM, FODRWIM) only with options 1 and 3 (gwt2dptu1.f
+    2.8.1:1386, 1405) and the soil rate only with adsorption (1335, 1354):
+    with option 4 the water rate, and the soil rate without adsorption, are
+    read and not applied (a defect of USG-T 2.8.1, measured with the local
+    2.8.1 build: the results do not change with them). With BCT chain
+    decay, USG-T generates the daughter from the air-water decay of the
+    parent (dpt2aw_adsorb.f 2.8.1:829, 848); this was run with the local
+    2.8.1 build, with STOTIO and with SPTLRCTIM.
+
+    A-W_ADSORBIM in DPT, option 4 included, needs A-W_ADSORB in the BCT
+    package: the immobile air-water decay uses IKAWI_FN and AREA_AWI of the
+    mobile domain (dpt2aw_adsorb.f 2.8.1:739-741, 759-760), and USG-T
+    allocates IKAWI_FN only with A-W_ADSORB (glo2btnu1.f 2.8.1:110-112).
+    With a BCT package without A-W_ADSORB, the local builds of 2.8.1 and
+    2.7.0 stopped with IZODIM 0, 1 and 4 alike. FloPy does not check this
+    yet: it writes that combination without an error or a warning.
 
     The per-species data (``adsorbim``, ``flichim``, ``zodrwim``,
-    ``zodrsim``, ``fodrwim``, ``fodrsim``) hold one entry per component, as
+    ``zodrsim``, ``zodrawim``, ``fodrwim``, ``fodrsim``, ``fodrawim``)
+    hold one entry per component, as
     in BCT: the mcomp mobile species, then the imcomp immobile components
     (USG-T 2.8.1 reads them for immobile components too, gwt2dptu1.f
     364-634). A scalar is used for every component; a list of an array that
@@ -165,7 +196,10 @@ class MfUsgDpt(Package):
     immobile components), or the INPUTSAT option: USG-T
     reads SIM into an array that is not allocated yet (gwt2dptu1.f
     2.8.1:330 against 362) and the local builds of 2.8.1 and 2.7.0 stop
-    while reading the file.
+    while reading the file. It also warns when it writes IZODIM/IFODIM=4:
+    the local gfortran build of USG-T 2.7.0 on macOS stops with IFODIM=4
+    (IFODIM=1 runs) and with IZODIM=4, which is not conclusive because it
+    also stops with IZODIM=1.
 
     ``write_file`` builds the whole file text before opening the file, so a
     rejected package leaves an existing file or a given handle untouched.
@@ -227,6 +261,8 @@ class MfUsgDpt(Package):
         sd_mass_tr=False,
         ddtrsd=0.5,
         sptlrctim=None,
+        zodrawim=0.0,
+        fodrawim=0.0,
     ):
         """Constructs the MfUsgdpt object."""
         msg = (
@@ -347,6 +383,10 @@ class MfUsgDpt(Package):
             fodrwim = [fodrwim] * nspec
         if isinstance(fodrsim, (int, float)):
             fodrsim = [fodrsim] * nspec
+        if isinstance(zodrawim, (int, float)):
+            zodrawim = [zodrawim] * nspec
+        if isinstance(fodrawim, (int, float)):
+            fodrawim = [fodrawim] * nspec
         self._check_species_lengths(
             nspec,
             self.iadsorbim,
@@ -358,6 +398,8 @@ class MfUsgDpt(Package):
             zodrsim=zodrsim,
             fodrwim=fodrwim,
             fodrsim=fodrsim,
+            zodrawim=zodrawim,
+            fodrawim=fodrawim,
         )
 
         self.adsorbim = [0] * nspec
@@ -366,6 +408,16 @@ class MfUsgDpt(Package):
         self.zodrsim = [0] * nspec
         self.fodrwim = [0] * nspec
         self.fodrsim = [0] * nspec
+        self.zodrawim = [0] * nspec
+        self.fodrawim = [0] * nspec
+        decay = {
+            "zodrwim": zodrwim,
+            "zodrsim": zodrsim,
+            "zodrawim": zodrawim,
+            "fodrwim": fodrwim,
+            "fodrsim": fodrsim,
+            "fodrawim": fodrawim,
+        }
 
         for icomp in range(nspec):
             if self.iadsorbim:
@@ -386,41 +438,17 @@ class MfUsgDpt(Package):
                     name="flichim",
                 )
 
-            if self.izodim == 1 or self.izodim == 3:
-                self.zodrwim[icomp] = Util3d(
-                    model,
-                    (nlay, nrow, ncol),
-                    np.float32,
-                    zodrwim[icomp],
-                    name="zodrwim",
-                )
-
-            if self.iadsorbim and (self.izodim == 2 or self.izodim == 3):
-                self.zodrsim[icomp] = Util3d(
-                    model,
-                    (nlay, nrow, ncol),
-                    np.float32,
-                    zodrsim[icomp],
-                    name="zodrsim",
-                )
-
-            if self.ifodim == 1 or self.ifodim == 3:
-                self.fodrwim[icomp] = Util3d(
-                    model,
-                    (nlay, nrow, ncol),
-                    np.float32,
-                    fodrwim[icomp],
-                    name="fodrwim",
-                )
-
-            if self.iadsorbim and (self.ifodim == 2 or self.ifodim == 3):
-                self.fodrsim[icomp] = Util3d(
-                    model,
-                    (nlay, nrow, ncol),
-                    np.float32,
-                    fodrsim[icomp],
-                    name="fodrsim",
-                )
+            # decay arrays: water, soil, air-water interface (gwt2dptu1.f
+            # 427-504, 508-585); option 4 reads all three
+            for name, flag in self._decay_names(self.izodim, self.ifodim):
+                if self._decay_read(name, flag, self.iadsorbim):
+                    getattr(self, name)[icomp] = Util3d(
+                        model,
+                        (nlay, nrow, ncol),
+                        np.float32,
+                        decay[name][icomp],
+                        name=name,
+                    )
 
         # mobile components, then immobile components (GWT2DPTU1AR loop
         # ICOMP = 1..NTCOMP)
@@ -533,38 +561,74 @@ class MfUsgDpt(Package):
     def _check_supported(model, iheat, imcomp, iadsorbim, izodim, ifodim, aw):
         """Raise NotImplementedError for valid USG-T input that this class
         does not support yet (before any array is created, written or read).
-        Line numbers are gwt2dptu1.f of USG-T 2.8.1."""
+        Line numbers are gwt2dptu1.f of USG-T 2.8.1; the probes are those of
+        the O13-A lane, run with the local gfortran builds on macOS."""
+        windows = "the Windows executable was not measured"
         if iheat == 1:
             raise NotImplementedError(
                 "MfUsgDpt: heat transport (IHEAT=1) is not supported yet. USG-T "
                 "reads BULKDIM, a SOIL HEAT CAPACITY array and a TEMPERATURE "
-                "array for DPT (gwt2dptu1.f 282, 340-353, 604-606)."
+                "array for DPT (gwt2dptu1.f 282, 340-353, 604-606). Probe q1: "
+                "the local gfortran builds of 2.8.1 and 2.7.0 on macOS stop "
+                "with a segmentation fault after reading DD MASS TRANSFER "
+                f"RATE; {windows}."
             )
         if imcomp > 0 and aw:
             raise NotImplementedError(
                 "MfUsgDpt: A-W_ADSORBIM with immobile components (IMCOMP>0) is "
                 "not supported: USG-T 2.8.1 reads ALANGAWIM and BLANGAWIM of the "
                 "immobile components into arrays sized for the mobile species "
-                "(dpt2aw_adsorb.f 60, 278), and the results of the mobile "
-                "species change."
+                "(dpt2aw_adsorb.f 60, 278). Probe q6, local gfortran builds on "
+                "macOS: with 2.8.1 the results of the mobile species change "
+                "with the immobile data; 2.7.0 reads the file out of order; "
+                f"{windows}."
             )
         for flag, value, kind in (
             ("IZODIM", izodim, "ZODRAWIM"),
             ("IFODIM", ifodim, "FODRAWIM"),
         ):
+            if aw and value in (2, 3):
+                raise NotImplementedError(
+                    f"MfUsgDpt: {flag}={value} with A-W_ADSORBIM is not "
+                    "supported: USG-T 2.8.1 uses the air-water decay rates "
+                    f"({kind}) of the immobile domain for options 2 and up "
+                    "(dpt2aw_adsorb.f 739-741, 759-760), but allocates them "
+                    "only for option 4 (gwt2dptu1.f 200-209, 226-235). Probes "
+                    "q5 and q5b: the local gfortran builds of 2.8.1 and 2.7.0 "
+                    "on macOS stop with a segmentation fault in the first "
+                    f"transport step; {windows}."
+                )
             if value == 3 and not iadsorbim:
+                if flag == "IZODIM":
+                    v270 = (
+                        "not conclusive with 2.7.0, which also stops with "
+                        "IZODIM=1 (control)"
+                    )
+                else:
+                    v270 = "2.7.0 also stops (IFODIM=1 runs)"
                 raise NotImplementedError(
                     f"MfUsgDpt: {flag}=3 without adsorption is not supported: "
                     "USG-T reads the decay arrays of option 3 only when "
                     "IADSORBIM>0 (gwt2dptu1.f 439-471, 520-552). Use 1 for "
-                    "decay in water."
+                    "decay in water. Probe q2, local gfortran builds on macOS: "
+                    f"2.8.1 stops with a segmentation fault; {v270}; "
+                    f"{windows}."
                 )
-            if value == 4:
+            if value == 4 and not aw:
+                if flag == "IZODIM":
+                    v270 = (
+                        "not conclusive with 2.7.0, which also stops with "
+                        "IZODIM=1 (control)"
+                    )
+                else:
+                    v270 = "2.7.0 runs"
                 raise NotImplementedError(
-                    f"MfUsgDpt: {flag}=4 is not supported: USG-T reads the decay "
-                    f"arrays of option 4 (with {kind}) only with A-W_ADSORBIM "
-                    "(gwt2dptu1.f 473-504, 554-585), and "
-                    f"{kind} is not modeled."
+                    f"MfUsgDpt: {flag}=4 without A-W_ADSORBIM is not "
+                    "supported: USG-T reads the decay arrays of option 4 (with "
+                    f"{kind}) only with A-W_ADSORBIM (gwt2dptu1.f 473-504, "
+                    "554-585). Probe q3, local gfortran builds on macOS: "
+                    f"2.8.1 stops with a segmentation fault; {v270}; "
+                    f"{windows}."
                 )
 
     @staticmethod
@@ -611,18 +675,44 @@ class MfUsgDpt(Package):
         )
 
     @staticmethod
-    def _check_species_lengths(nspec, iadsorbim, izodim, ifodim, **values):
+    def _decay_read(name, flag, iadsorbim):
+        """Whether USG-T reads the decay array ``name`` (zodrwim, zodrsim,
+        zodrawim or the fodr* ones) for the option ``flag`` (IZODIM or
+        IFODIM). Option 4, which exists only with A-W_ADSORBIM, reads the
+        water, soil and air-water arrays whatever IADSORBIM is (gwt2dptu1.f
+        427-504, 508-585)."""
+        kind = name[4:-2]
+        if kind == "w":
+            return flag in (1, 3, 4)
+        if kind == "s":
+            return (bool(iadsorbim) and flag in (2, 3)) or flag == 4
+        return flag == 4
+
+    @staticmethod
+    def _decay_names(izodim, ifodim):
+        """(decay array name, its option flag) in the USG-T read order."""
+        return (
+            ("zodrwim", izodim),
+            ("zodrsim", izodim),
+            ("zodrawim", izodim),
+            ("fodrwim", ifodim),
+            ("fodrsim", ifodim),
+            ("fodrawim", ifodim),
+        )
+
+    @classmethod
+    def _check_species_lengths(cls, nspec, iadsorbim, izodim, ifodim, **values):
         """A per-species list of an array that USG-T reads needs a value for
         each of the nspec = mcomp + imcomp components (mobile first); a longer
         list is accepted."""
         read = {
             "adsorbim": bool(iadsorbim),
             "flichim": iadsorbim in (2, 3),
-            "zodrwim": izodim in (1, 3),
-            "zodrsim": bool(iadsorbim) and izodim in (2, 3),
-            "fodrwim": ifodim in (1, 3),
-            "fodrsim": bool(iadsorbim) and ifodim in (2, 3),
         }
+        for name in ("zodrwim", "zodrsim", "zodrawim"):
+            read[name] = cls._decay_read(name, izodim, iadsorbim)
+        for name in ("fodrwim", "fodrsim", "fodrawim"):
+            read[name] = cls._decay_read(name, ifodim, iadsorbim)
         for name, value in values.items():
             if read[name] and len(value) < nspec:
                 raise ValueError(
@@ -710,14 +800,9 @@ class MfUsgDpt(Package):
             need.append(("adsorbim", mcomp + imcomp))
         if self.iadsorbim == 2 or self.iadsorbim == 3:
             need.append(("flichim", mcomp + imcomp))
-        if self.izodim == 1 or self.izodim == 3:
-            need.append(("zodrwim", mcomp + imcomp))
-        if self.iadsorbim and (self.izodim == 2 or self.izodim == 3):
-            need.append(("zodrsim", mcomp + imcomp))
-        if self.ifodim == 1 or self.ifodim == 3:
-            need.append(("fodrwim", mcomp + imcomp))
-        if self.iadsorbim and (self.ifodim == 2 or self.ifodim == 3):
-            need.append(("fodrsim", mcomp + imcomp))
+        for name, flag in self._decay_names(self.izodim, self.ifodim):
+            if self._decay_read(name, flag, self.iadsorbim):
+                need.append((name, mcomp + imcomp))
         need.append(("concim", mcomp + imcomp))
         for name, n in need:
             value = getattr(self, name, None)
@@ -980,6 +1065,21 @@ class MfUsgDpt(Package):
             )
         if aw is not None:
             line += f" A-W_ADSORBIM {aw[0]} {aw[1]}"
+        if 4 in (self.izodim, self.ifodim):
+            stops = []
+            if self.ifodim == 4:
+                stops.append("with IFODIM=4 (probe q4; IFODIM=1 runs, probe q5_f1)")
+            if self.izodim == 4:
+                stops.append(
+                    "with IZODIM=4 (probe q4), which is not conclusive: it "
+                    "also stops with IZODIM=1 (control q5_z1)"
+                )
+            notes.append(
+                "MfUsgDpt: IZODIM/IFODIM=4 (with A-W_ADSORBIM) is USG-T 2.8.1 "
+                "input: the local gfortran build of USG-T 2.7.0 on macOS stops "
+                f"with a segmentation fault {' and '.join(stops)}; the Windows "
+                "executable was not measured"
+            )
         entries = [line + "\n"]
 
         # ICBUNDIM
@@ -1014,8 +1114,8 @@ class MfUsgDpt(Package):
                 entries.append(self.awarea_x0im.get_file_entry())
 
         # species loop over every component, mobile then immobile (364-634):
-        # SPTLRCTIM, ADSORBIM, FLICHIM, ZODRWIM, ZODRSIM, FODRWIM, FODRSIM,
-        # DDTTRSD (mobile only), CONCIM
+        # SPTLRCTIM, ADSORBIM, FLICHIM, ZODRWIM, ZODRSIM, ZODRAWIM, FODRWIM,
+        # FODRSIM, FODRAWIM, DDTTRSD (mobile only), CONCIM
         immobile_data = False
         for icomp in range(mcomp + imcomp):
             n_entries = len(entries)
@@ -1032,14 +1132,10 @@ class MfUsgDpt(Package):
                 entries.append(self.adsorbim[icomp].get_file_entry())
             if self.iadsorbim == 2 or self.iadsorbim == 3:
                 entries.append(self.flichim[icomp].get_file_entry())
-            if self.izodim == 1 or self.izodim == 3:
-                entries.append(self.zodrwim[icomp].get_file_entry())
-            if self.iadsorbim and (self.izodim == 2 or self.izodim == 3):
-                entries.append(self.zodrsim[icomp].get_file_entry())
-            if self.ifodim == 1 or self.ifodim == 3:
-                entries.append(self.fodrwim[icomp].get_file_entry())
-            if self.iadsorbim and (self.ifodim == 2 or self.ifodim == 3):
-                entries.append(self.fodrsim[icomp].get_file_entry())
+            # decay: water, soil, then air-water interface (427-585)
+            for name, flag in self._decay_names(self.izodim, self.ifodim):
+                if self._decay_read(name, flag, self.iadsorbim):
+                    entries.append(getattr(self, name)[icomp].get_file_entry())
             # DDTTRSD: IF(ISD_MASS_TR.EQ.1.AND.ICOMP.LE.MCOMPT) (590-600)
             if self.sd_mass_tr and icomp < mcomp:
                 entries.append(self.ddtrsd[icomp].get_file_entry())
@@ -1257,14 +1353,15 @@ class MfUsgDpt(Package):
                 kwargs["awarea_x0im"] = read("awarea_x0im")
 
         # species loop over every component, mobile then immobile (364-634)
-        names = ("adsorbim", "flichim", "zodrwim", "zodrsim", "fodrwim", "fodrsim")
+        decay = cls._decay_names(kwargs["izodim"], kwargs["ifodim"])
+        names = ("adsorbim", "flichim") + tuple(name for name, _ in decay)
         species = {name: [0] * (mcomp + imcomp) for name in names}
         alangawim = [0] * mcomp
         blangawim = [0] * mcomp
         ddtrsd = [0] * mcomp
         sptlrctim = [0] * (mcomp + imcomp)
         concim = []
-        ads, izod, ifod = kwargs["iadsorbim"], kwargs["izodim"], kwargs["ifodim"]
+        ads = kwargs["iadsorbim"]
 
         def read_sptlrctim(icomp):
             # SPTLRCTIM: one array per parent (369-385)
@@ -1282,14 +1379,10 @@ class MfUsgDpt(Package):
                 species["adsorbim"][icomp] = read("adsorbim")
             if ads == 2 or ads == 3:
                 species["flichim"][icomp] = read("flichim")
-            if izod == 1 or izod == 3:
-                species["zodrwim"][icomp] = read("zodrwim")
-            if ads and (izod == 2 or izod == 3):
-                species["zodrsim"][icomp] = read("zodrsim")
-            if ifod == 1 or ifod == 3:
-                species["fodrwim"][icomp] = read("fodrwim")
-            if ads and (ifod == 2 or ifod == 3):
-                species["fodrsim"][icomp] = read("fodrsim")
+            # decay: water, soil, then air-water interface (427-585)
+            for name, flag in decay:
+                if cls._decay_read(name, flag, ads):
+                    species[name][icomp] = read(name)
             # DDTTRSD: IF(ISD_MASS_TR.EQ.1.AND.ICOMP.LE.MCOMPT) (590-600)
             if kwargs["sd_mass_tr"] and icomp < mcomp:
                 ddtrsd[icomp] = read("ddtrsd")

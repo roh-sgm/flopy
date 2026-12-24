@@ -605,14 +605,6 @@ def test_dpt_decay_options_not_supported(function_tmpdir, kw):
         MfUsgDpt(m, **kw, **BASE)
 
 
-@pytest.mark.parametrize("flag", ["izodim", "ifodim"])
-def test_dpt_aw_decay4_not_supported(function_tmpdir, flag):
-    # ZODRAWIM/FODRAWIM (494-502, 575-583) not modeled
-    m = _model(function_tmpdir, "aw4", bct={})
-    with pytest.raises(NotImplementedError, match=r"ZODRAWIM|FODRAWIM"):
-        MfUsgDpt(m, aw_adsorbim=True, iarea_fnim=1, ikawi_fnim=1, **{flag: 4}, **BASE)
-
-
 @pytest.mark.parametrize(
     "header", ["0 0 1 0 0 3 0", "0 0 1 0 0 0 4"], ids=["izod3", "ifod4"]
 )
@@ -724,7 +716,8 @@ def test_dpt_write_rechecks_bct_chain_spatialreact(function_tmpdir, how):
     [
         ({"iarea_fnim": 2}, NotImplementedError, "IAREA_FNIM=2"),
         ({"ikawi_fnim": 3}, NotImplementedError, "IKAWI_FNIM=3"),
-        ({"izodim": 4}, NotImplementedError, "ZODRAWIM"),
+        ({"izodim": 4}, ValueError, "zodrwim"),
+        ({"izodim": 2}, NotImplementedError, "A-W_ADSORBIM"),
         ({"iarea_fnim": 4}, ValueError, "awarea_x2im"),
         ({"ikawi_fnim": 1.5}, ValueError, "IKAWI_FNIM"),
         ({"iarea_fnim": True}, ValueError, "IAREA_FNIM"),
@@ -734,6 +727,7 @@ def test_dpt_write_rechecks_bct_chain_spatialreact(function_tmpdir, how):
         "iarea2",
         "ikawi3",
         "izod4",
+        "izod2",
         "iarea4_without_arrays",
         "ikawi_fraction",
         "iarea_bool",
