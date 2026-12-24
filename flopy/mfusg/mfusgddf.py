@@ -23,10 +23,21 @@ _INT_RE = re.compile(r"[+-]?\d+")
 
 # why ISHARP != 0 with CLN is refused (a guard, not support)
 _ZETANODE_NOTE = (
-    "with USG-T 2.8.1 and 2.7.0, a model with a horizontal CLN node and "
-    "ISHARP != 0 saved an interface elevation of the groundwater cells "
-    "clipped below their top (probe: 2.0 instead of 10.0); ZETANODE, "
-    "density.f 2.8.1:866-882"
+    "USG-T reads ZETASWI for the CLN nodes and does not use it. In the "
+    "source of ZETANODE (density.f 2.8.1:842-893), ICLN is never assigned "
+    "(:872, :875, :876, :881) and a horizontal CLN node sets the whole "
+    "global TOP array (:878); an angled CLN node whose depth "
+    "FLENG*SIN(FANGLE) is less than its diameter is made horizontal "
+    "(cln2basu1.f:454-458). Measured with the gfortran executables of "
+    "2.8.1 and 2.7.0 on macOS (Windows and Linux not measured): a "
+    "horizontal CLN node, also one the engine made horizontal, "
+    "clipped the interface of the groundwater cells and changed their "
+    "heads; with two CLN nodes, a truly angled isolated CLN node changed "
+    "the heads slightly, only with convertible CLN and only as the last "
+    "node (cause not isolated); with one active vertical CLN node the "
+    "interface of the grid was consistent, but the saturated fraction of "
+    "the CLN with DDF was equal to that without DDF; in one model an "
+    "inactive CLN node stopped the run with SIGILL (cause not isolated)."
 )
 
 
@@ -213,16 +224,26 @@ class MfUsgDdf(Package):
     writing and, if the BAS package is already in the model, when loading
     (without a BAS package the format is not inferred); and isharp != 0
     with a CLN package, when writing and loading: USG-T then also reads
-    ZETASWI for the CLN nodes. In the probes with 2.8.1 and 2.7.0, a
-    horizontal CLN node clipped the saved interface elevation of the
-    groundwater cells (0.5 instead of 10 in one case, 2.0 instead of 10 in
-    another); with a vertical node it was unchanged (ZETANODE, density.f
-    2.8.1:866-882).
+    ZETASWI for the CLN nodes and does not use it. In the source of
+    ZETANODE (density.f 2.8.1:842-893), ICLN is never assigned (:872, :875,
+    :876, :881) and a horizontal CLN node sets the whole global TOP array
+    (:878); an angled CLN node whose depth FLENG*SIN(FANGLE) is less than
+    its diameter is made horizontal (cln2basu1.f:454-458). Measured with
+    the gfortran executables of 2.8.1 and 2.7.0 on macOS (Windows and Linux
+    not measured): a horizontal CLN node, also one the engine made
+    horizontal, clipped the interface of the groundwater cells and changed
+    their heads; with two CLN nodes, a truly angled isolated CLN node
+    changed the heads slightly, only with convertible CLN and only as the
+    last node (cause not isolated); with one active vertical CLN node the
+    interface of the grid was consistent, but the saturated fraction of the
+    CLN with DDF was equal to that without DDF; in one model an inactive
+    CLN node stopped the run with SIGILL (cause not isolated).
     The reader accepts a subset of list-directed input for the table.
     Non-sharp DDF uses BCT concentrations; check() reports a
     missing BCT package. With a structured grid, non-sharp DDF and saved
-    heads stopped USG-T 2.8.1 and 2.7.0 with a segmentation fault; the
-    sharp interface was not run on a structured grid.
+    heads stopped USG-T 2.8.1 and 2.7.0 with a segmentation fault; with
+    isharp != 0, a structured grid of one layer ran with 2.8.1 and 2.7.0,
+    and one of two layers ran with 2.8.1 (2.7.0 not measured).
 
     Examples
     --------
