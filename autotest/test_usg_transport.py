@@ -14815,12 +14815,6 @@ def test_mfusg_oc_numeric_ats_load(function_tmpdir, text, periods, spd, npsteps)
     [
         (
             _g05_num(
-                "", "", " 1.0 1.0E-5 10.0 2.0 5.0 0 2", " 0.5 1.0E-5 2.0 2.0 5.0 0 3"
-            ),
-            r"different NPSTPS \[2, 3\]",
-        ),
-        (
-            _g05_num(
                 "",
                 "",
                 " 1.0 1.0E-5 10.0 2.0 5.0",
@@ -14844,7 +14838,6 @@ def test_mfusg_oc_numeric_ats_load(function_tmpdir, text, periods, spd, npsteps)
         ),
     ],
     ids=[
-        "npstps_varies",
         "incode_negative",
         "fastforward",
         "four_reals",

@@ -208,15 +208,31 @@ class _NumericAts:
     periods). INCODE < 0 reuses the head and drawdown flags of the previous
     period; ICBCFL = 2 makes every later budget compact (IBDOPT = 2).
 
+    The word form has one NPTIMES and one NPSTPS for all periods. NPSTPS
+    may differ in steady-state records: every time step of a steady-state
+    period is output (ATS1AD), so the words take the NPSTPS common to the
+    transient records (with none, the common NPSTPS or else none). NPTIMES
+    may be off in some records when the words, with NPTIMES on, act the same
+    in those periods in any case (_check_nptimes_off): up to the last such
+    period no time step of a period with NPTIMES on can reach two pending
+    TIMOT (ITIMOT moves by one per time step), and the first TIMOT not
+    reached for certain before a period with NPTIMES off (even if every
+    transient period ended TMINAT before PERLEN) is beyond its end plus
+    TMINAT and, in a transient period, minus TMINAT not before the end plus
+    TMAXAT (no time step cut at it, ATS1AJ 6C). A TIMOT within rounding of
+    these limits is rejected. This also rejects files where USG-T gives the
+    same results: two TIMOT reached in one time step and the second output
+    in the next one, two TIMOT in the first two time steps of a transient
+    period, a TIMOT that is reached only if no transient period ends early
+    (for example a TIMOT at the end of a transient period with NPTIMES on
+    followed by one with NPTIMES off), and, without RTS, ETS, FHB and QRT
+    time series, the TMAXAT limit.
+
     Rejected because the word form cannot represent what USG-T reads: a
-    DELTAT capped by TIMOT to a value that is not a REAL, and ICBCFL other
-    than 0 before the first ICBCFL = 2. Not supported in general, because
-    the word form has one NPTIMES and one NPSTPS for all periods: records
-    with NPTIMES on and off, and NPSTPS that changes between periods. Some
-    of these the words would represent (NPSTPS that differs only in
-    steady-state periods; NPTIMES off only in periods where TIMOT would not
-    cap DELTAT and no TIMOT not yet reached falls before the period end plus
-    TMINAT), but they are rejected too. Rejected because USG-T crashes:
+    DELTAT capped by TIMOT to a value that is not a REAL, ICBCFL other than
+    0 before the first ICBCFL = 2, NPSTPS that changes between transient
+    records, and NPTIMES on and off in records other than as above.
+    Rejected because USG-T crashes:
     NPTIMES > 0 in a record without TIMOT (not allocated). Rejected because
     USG-T ends normally with wrong results: a first transient time step
     beyond NPTIMES+1 (TIMOT read out of bounds; the period is not
@@ -251,6 +267,9 @@ class _NumericAts:
         self.timot = [None] + list(kwargs["timot"] or []) + [_TIMOT_END]
         self.npstps = set()
         self.timot_on = []
+        # per stress period: steady-state, NPTIMES on, |NPSTPS| and the REAL
+        # DELTAT (after the TIMOT cap), TMINAT, TMAXAT and TADJAT of ATS1RP
+        self.periods = []
         self.iboot = 0
         self.ibootscale = 0
         self.head = None  # head and drawdown words of the last IOFLG
@@ -303,6 +322,10 @@ class _NumericAts:
                         "represent it"
                     )
                 text["DELTAT"] = _stofrac_word(np.float32(cap)).upper()
+        real = [
+            float(np.float32(_ats_real(text[name], name))) for name in _ATS_WORDS[:4]
+        ]
+        self.periods.append((bool(self.steady[kper]), on, abs(npsk), *real))
         actions = [f"{name} {text[name]}" for name in _ATS_WORDS]
         boot, scale = int(iboot == 1), int(ibootscale != 0)
         if boot != self.iboot:
@@ -337,18 +360,20 @@ class _NumericAts:
         """Set NPTIMES, TIMOT and NPSTPS once all ATS records are read."""
         on = self.timot_on
         if any(on) and not all(on):
+            self._check_nptimes_off()
+        # the NPSTPS of a steady-state record is not used (ATS1AD outputs
+        # every time step of a steady-state period)
+        transient = {p[2] for p in self.periods if not p[0]}
+        if len(transient) > 1:
             raise NotImplementedError(
-                "MfUsgOc: ATS records with NPTIMES > 0 in some stress periods "
-                "and NPTIMES <= 0 in others: USG-T reads them, but the word "
-                "form has one NPTIMES for all periods"
+                f"MfUsgOc: ATS records with different NPSTPS {sorted(transient)} "
+                "in transient stress periods: USG-T reads them, but the word "
+                "form has one NPSTPS for all periods"
             )
-        if len(self.npstps) > 1:
-            raise NotImplementedError(
-                f"MfUsgOc: ATS records with different NPSTPS {sorted(self.npstps)}: "
-                "USG-T reads them, but the word form has one NPSTPS for all "
-                "periods"
-            )
-        kwargs["npsteps"] = self.npstps.pop() if self.npstps else 0
+        if transient:
+            kwargs["npsteps"] = transient.pop()
+        else:
+            kwargs["npsteps"] = self.npstps.pop() if len(self.npstps) == 1 else 0
         if on and not any(on) and kwargs["nptimes"] > 0:
             # TIMOT is read and checked (PTIMES1RP) but not used
             for a, b in pairwise(kwargs["timot"]):
@@ -359,6 +384,121 @@ class _NumericAts:
                     )
             kwargs["nptimes"] = 0
             kwargs["timot"] = None
+
+    def _check_nptimes_off(self):
+        """Raise unless the word form, with NPTIMES > 0 in all periods, acts
+        as the records with NPTIMES <= 0 in some periods. Times are sums of
+        the REAL PERLEN in DOUBLE, as TOTIM; every doubt is rejected.
+
+        glo2basu1.f: ATS1AD (3270-3275) outputs at most one TIMOT per time
+        step, with the TMINAT of the period. ATS1AJ caps the time step at
+        the pending TIMOT from the third step (6C, 3426-3430; called with
+        the KSTP of the step just converged, mfusg.f 692); the RTS, ETS,
+        FHB and QRT series (6D-6G, 3432-3465) and the period end (8, 3473)
+        each make a step longer by less than TMINAT. A transient period
+        can end less than its TMINAT before PERLEN (ATS1AJ 7, 3468, after a
+        short first step or a step cut by ATS1CT 3507-3510).
+
+        Up to the last period with NPTIMES off, a period with NPTIMES on
+        must not be able to reach two pending TIMOT in one time step: two
+        in its single steady-state step or its first two transient steps,
+        or two less than 6 TMINAT apart. A TIMOT counts as output only
+        when it is reached even if every transient period ended TMINAT
+        early. In a period with NPTIMES off, the first TIMOT not counted
+        so must be beyond the period end plus TMINAT and, in a transient
+        period, minus TMINAT not before the end plus TMAXAT (6C). This
+        rejects files where USG-T gives the same results (a TIMOT left
+        pending and output in a later step of the period, a TIMOT at the
+        end of a transient period with NPTIMES on followed by one with
+        NPTIMES off, and without time series the TMAXAT limit)."""
+        timot = self.timot[1:]  # TIMOT(1..NPTIMES+1)
+        last = max(k for k, p in enumerate(self.periods) if not p[1])
+        done = 0  # TIMOT(1..done) output before the period in any case
+        maybe = 0  # TIMOT(1..maybe) can have been output before the period
+        start = 0.0  # end of the previous period (no drift)
+        drift = 0.0  # time the transient periods can end before PERLEN
+        for kper in range(last + 1):
+            steady, on, _, deltat, tminat, tmaxat, tadjat = self.periods[kper]
+            kp = kper + 1
+            perlen = float(np.float32(self.perlen[kper]))
+            end = start + perlen
+            if not steady:
+                drift += tminat
+            eps = 1.0e-9 * max(1.0, end)
+            msg = (
+                "MfUsgOc: ATS records with NPTIMES > 0 in some stress periods "
+                f"and NPTIMES <= 0 in stress period {last + 1}: "
+            )
+            tail = (
+                "; USG-T reads them, but the word form has one NPTIMES for all periods"
+            )
+            pending = timot[done:]
+            if on:
+                if steady:
+                    reach = end
+                else:
+                    first = min(deltat, perlen)
+                    second = min(tmaxat, first * tadjat)
+                    reach = min(end, start + first + second + 5.0 * tminat)
+                if sum(t - tminat <= reach + eps for t in pending) > 1:
+                    raise NotImplementedError(
+                        msg + f"the first time steps of stress period {kp} can "
+                        "reach two TIMOT, and USG-T outputs one per time step "
+                        "(ATS1AD), so one can be pending in a later period" + tail
+                    )
+                if not steady:
+                    for a, b in pairwise(pending):
+                        if b - tminat > end + eps:
+                            break
+                        if b - a < 6.0 * tminat + eps:
+                            raise NotImplementedError(
+                                msg + f"TIMOT {a!r} and {b!r} are less than 6 "
+                                f"TMINAT apart in stress period {kp}: one time "
+                                "step can reach both, and USG-T outputs one per "
+                                "time step (ATS1AD), so one can be pending in a "
+                                "later period" + tail
+                            )
+                reached = sum(t - tminat <= end + eps for t in pending)
+                maybe = max(maybe, done + reached)
+                done += sum(t - tminat <= end - drift - eps for t in pending)
+                start = end
+                continue
+            t = pending[0]
+            limits = [("TMINAT", t - (end + tminat))]
+            if not steady:
+                limits.append(("TMAXAT", t - tminat - (end + tmaxat)))
+            why = (
+                f"TIMOT {t!r} is pending in stress period {kp} (NPTIMES off) "
+                f"and within rounding ({eps!r}) of the end of the period "
+                f"{end!r} plus TMINAT or TMAXAT, where the sums of the time "
+                "steps decide"
+            )
+            if done < maybe:
+                why = (
+                    f"TIMOT {t!r} may be pending in stress period {kp} "
+                    "(NPTIMES off): USG-T reaches it in an earlier period "
+                    "only if that period does not end before PERLEN (rounding "
+                    f"or a time step cut, up to {drift!r} in all)"
+                )
+            for _, d in limits:
+                if abs(d) <= eps or (d < 0 and done < maybe):
+                    raise NotImplementedError(msg + why + tail)
+            if limits[0][1] < 0:
+                raise NotImplementedError(
+                    msg + f"TIMOT {t!r} is pending and not beyond the end of "
+                    f"stress period {kp} {end!r} plus TMINAT {tminat!r}: with "
+                    "NPTIMES > 0 USG-T outputs it in the period (ATS1AD), with "
+                    "NPTIMES <= 0 it does not" + tail
+                )
+            if not steady and limits[1][1] < 0:
+                raise NotImplementedError(
+                    msg + f"TIMOT {t!r} minus TMINAT {tminat!r} is before the "
+                    f"end of stress period {kp} {end!r} plus TMAXAT "
+                    f"{tmaxat!r}: with NPTIMES > 0 USG-T can cut a time step at "
+                    "it (ATS1AJ), and the RTS, ETS, FHB and QRT time series "
+                    "then adjust a different step" + tail
+                )
+            start = end
 
 
 class MfUsgOc(Package):
@@ -449,8 +589,15 @@ class MfUsgOc(Package):
     loaded as words for flow models in free format (one ATS record and one
     set of flags per stress period). The record NPTIMES switches TIMOT on
     (> 0) or off (<= 0): all off loads without NPTIMES and TIMOT, and a DELTAT
-    that TIMOT caps is written as the cap when the cap is a REAL value. A
-    negative NPSTPS is loaded as its absolute value. IBOOT and IBOOTSCALE
+    that TIMOT caps is written as the cap when the cap is a REAL value.
+    Records with NPTIMES off in some periods load with the NPTIMES and TIMOT
+    of the first line when USG-T would act the same with NPTIMES on in those
+    periods in any case (no time step can reach two pending TIMOT before
+    them; the first TIMOT not reached for certain is beyond their end plus
+    TMINAT and, in a transient period, beyond the end plus TMAXAT plus
+    TMINAT). A negative NPSTPS is
+    loaded as its absolute value; the NPSTPS of steady-state records is not
+    used, as USG-T outputs every steady-state time step. IBOOT and IBOOTSCALE
     become BOOTSTRAP/NOBOOTSTRAP and BOOTSTRAPSCALE/NOBOOTSTRAPSCALE where they
     change; BOOTSTRAPPING is kept, and FloPy neither writes nor checks the
     head file it reads. INCODE < 0 reuses the head and drawdown flags of the
@@ -465,9 +612,10 @@ class MfUsgOc(Package):
     them. A transient time step that fails and is retried writes nothing.
     NotImplementedError is raised where the word form cannot represent what
     USG-T reads (a TIMOT cap that is not a REAL value, ICBCFL other than 0
-    before the first ICBCFL = 2), for forms not supported in general (NPTIMES
-    on in some records and off in others, NPSTPS that changes between
-    periods; also the cases of these that words would represent), where
+    before the first ICBCFL = 2, NPSTPS that changes between transient
+    records, NPTIMES off where a TIMOT can be pending or act, or within
+    rounding of these limits; this check is wider than needed, see
+    _check_nptimes_off), where
     USG-T crashes (NPTIMES in a record without TIMOT), where USG-T ends
     normally with wrong results (a first time step beyond NPTIMES+1, which
     is not simulated; INCODE < 0 in stress period 1, undefined output with
