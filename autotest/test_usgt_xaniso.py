@@ -482,18 +482,37 @@ def test_perpendicular_face_stays_aligned(function_tmpdir, pak):
 
 
 @pytest.mark.parametrize("pak", ["LPF", "BCF"])
-@pytest.mark.parametrize("words", [[], ["xaniso"], ["xanisoimp"]])
-def test_anglex_without_anglek_keeps_the_default_format(function_tmpdir, pak, words):
+def test_anglex_without_a_word_keeps_the_default_format(function_tmpdir, pak):
     """With ANGLEK the longer format is used in the file only: the format of the
     array in the package does not change."""
-    case = {"pak": pak, "disu": True, "words": words}
+    case = {"pak": pak, "disu": True, "words": []}
     text = _write(_package(function_tmpdir, case))
     assert text.count(f"({NJAG}E15.6)") == 1
     assert "E16.8" not in text
-    with_angle = {**case, "words": [*words, "anglek"]}
+    with_angle = {**case, "words": ["anglek"]}
     package = _package(function_tmpdir, with_angle)
     assert _write(package).count(f"({NJAG}E16.8)") == 1
     assert package.anglex.format.fortran == f"({NJAG}E15.6)"
+
+
+@pytest.mark.parametrize("pak", ["LPF", "BCF"])
+@pytest.mark.parametrize("word", ["xaniso", "xanisoimp"])
+def test_anglex_written_with_nine_digits_with_a_word(function_tmpdir, pak, word):
+    """With XANISO or XANISOIMP and no ANGLEK the file keeps the REAL values of
+    ANGLEX, also after loading. Without a word 7 digits change some of them."""
+    angles = np.linspace(0.1, 6.2, NJAG).astype(np.float32)
+    case = {"pak": pak, "disu": True, "words": [word]}
+    package = _package(function_tmpdir, case, anglex=angles)
+    text = _write(package)
+    assert text.count(f"({NJAG}E16.8)") == 1
+    assert package.anglex.format.fortran == f"({NJAG}E15.6)"
+    assert np.array_equal(_written_angles(package, case, "anglex")[0], angles)
+    loaded = _load(package.fn_path, function_tmpdir, case)
+    assert np.array_equal(np.ravel(loaded.anglex.array), angles)
+    assert np.array_equal(_written_angles(loaded, case, "anglex")[0], angles)
+    plain = {**case, "words": []}
+    package = _package(function_tmpdir, plain, anglex=angles)
+    assert not np.array_equal(_written_angles(package, plain, "anglex")[0], angles)
 
 
 @pytest.mark.parametrize("pak", ["LPF", "BCF"])

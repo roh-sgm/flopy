@@ -234,8 +234,10 @@ class MfUsgBcf(ModflowBcf):
         the option word ANGLEK and one array per layer are written; the word
         alone turns the cross term on, as XANISO does. It cannot be used with
         IKCFLAG != 0 (default is None, not written). ANGLEK, and ANGLEX with
-        it, are written with 9 significant digits, which keep the REAL value;
-        the fmtin attribute of the array of a layer changes the format. Give
+        it or with xaniso or xanisoimp, are written with 9 significant digits,
+        which keep the REAL value; without any of the three ANGLEX keeps the
+        default format of 7 digits. The fmtin attribute of an array changes its
+        format. Give
         the angles in radians: a multiplier in the control record is rewritten
         with 6 digits.
 
@@ -523,7 +525,7 @@ class MfUsgBcf(ModflowBcf):
         if ikcflag == 0:
             f_obj.write(self.trpy.get_file_entry())
             if not structured and _is_anisotropic(self.trpy.array):
-                if self.anglek is None:
+                if self.anglek is None and not (self.xaniso or self.xanisoimp):
                     f_obj.write(self.anglex.get_file_entry())
                 else:
                     f_obj.write(angle_entry(self.anglex))
