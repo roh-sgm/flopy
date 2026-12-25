@@ -849,6 +849,15 @@ FloPy rewrite with local builds of USG-T 2.8.1 and 2.7.0
 file and ITRNSP = 0. Still refused: NPSTPS that changes between
 transient records and NPTIMES off where a TIMOT can be pending or act.
 
+NPSTPS 0 in a numeric record: USG-T evaluates MOD(KSTP,NPSTPS) at every
+time step (ATS1AD), also in steady-state periods, where the value does
+not change the output. The three test files with a 0 in a record run
+with the local macOS arm64 builds and are run only there; on Linux
+x86-64 their engine test did not end normally in the fork CI. The words
+FloPy writes for them hold no NPSTPS 0 and are compared with a
+hand-written word control on every platform. A numeric file with NPSTPS
+0 that FloPy loads may therefore not run as it is on other platforms.
+
 ---
 
 ### Gap §14 — Voronoi grids to DISU (VORONOI)

@@ -1053,6 +1053,10 @@ upstream flopy. They live here while testing continues.
   rounding of the limits.
 - `test_usg_transport.py`: the case `npstps_varies` leaves the list of
   rejected numeric ATS files (that file now loads).
+- A numeric file with NPSTPS 0 in a record (USG-T evaluates MOD(KSTP,0),
+  also in a steady-state record) is run with the engine only on macOS
+  arm64, where it was measured; the words FloPy writes for it are
+  compared with a word control on every platform.
 - Limits: see the OC row and Gap §13 of `USGT_roadmap.md`.
 
 ### O14-B — name-file entries skipped by load_only

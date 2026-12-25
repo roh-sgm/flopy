@@ -361,7 +361,7 @@ class _NumericAts:
         on = self.timot_on
         if any(on) and not all(on):
             self._check_nptimes_off()
-        # the NPSTPS of a steady-state record is not used (ATS1AD outputs
+        # the NPSTPS of a steady-state record does not act (ATS1AD outputs
         # every time step of a steady-state period)
         transient = {p[2] for p in self.periods if not p[0]}
         if len(transient) > 1:
@@ -603,8 +603,10 @@ class MfUsgOc(Package):
     them; the first TIMOT not reached for certain is beyond their end plus
     TMINAT and, in a transient period, beyond the end plus TMAXAT plus
     TMINAT). A negative NPSTPS is
-    loaded as its absolute value; the NPSTPS of steady-state records is not
-    used, as USG-T outputs every steady-state time step. IBOOT and IBOOTSCALE
+    loaded as its absolute value; the NPSTPS of steady-state records does
+    not change the output, as USG-T outputs every steady-state time step
+    (it still evaluates MOD(KSTP,NPSTPS) there, see NPSTPS 0 below). IBOOT
+    and IBOOTSCALE
     become BOOTSTRAP/NOBOOTSTRAP and BOOTSTRAPSCALE/NOBOOTSTRAPSCALE where they
     change; BOOTSTRAPPING is kept, and FloPy neither writes nor checks the
     head file it reads. INCODE < 0 reuses the head and drawdown flags of the
@@ -628,8 +630,12 @@ class MfUsgOc(Package):
     is not simulated; INCODE < 0 in stress period 1, undefined output with
     no heads written), and for fixed format, FASTFORWARD(C), transport, CLN
     and DPF. A common NPSTPS of 0 is loaded as no output cadence; in the
-    numeric file USG-T then evaluates MOD(KSTP,0) at every step, which was
-    not checked with the official binary.
+    numeric file USG-T then evaluates MOD(KSTP,0) at every step, also for
+    a 0 in a steady-state record. The engine tests of such files pass
+    with local macOS arm64 builds and did not end normally on Linux
+    x86-64; the words FloPy writes have no NPSTPS 0 and are compared
+    with a word control on every platform. Not checked with the official
+    binary.
 
     Known limit of numeric output control without ATS (behavior kept as in
     the upstream code): a time step with INCODE < 0 loses its flags (no
