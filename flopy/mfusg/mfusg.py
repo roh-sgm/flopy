@@ -104,8 +104,8 @@ class MfUsg(Modflow):
     it. The two are the same file when both files exist (os.path.samefile),
     else when their folders are the same folder and their names are equal,
     else when their resolved paths are equal; a name written with other
-    letter case on a file system that does not tell case apart, with
-    neither file present, is not recognised. If USG-T is run in the new
+    letter case on a file system that does not tell case apart is not
+    recognised unless both files exist. If USG-T is run in the new
     workspace, the output a skipped package writes to such a unit (the
     heads and budget of a skipped OC, the budget, IxxxCB, of another
     skipped package) is written to that file, over the output of the

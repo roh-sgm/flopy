@@ -410,7 +410,14 @@ class _NumericAts:
         rejects files where USG-T gives the same results (a TIMOT left
         pending and output in a later step of the period, a TIMOT at the
         end of a transient period with NPTIMES on followed by one with
-        NPTIMES off, and without time series the TMAXAT limit)."""
+        NPTIMES off, and without time series the TMAXAT limit).
+
+        A steady-state period is taken as a single time step. Read from
+        the source, not measured: with a BCT file in the name file a
+        steady-state period can take more time steps (glo2basu1.f
+        1158-1164); if its step does not converge and is cut, the cap at
+        a pending TIMOT (6C) could act in the next one, and the TMAXAT
+        limit is not asked for in steady-state periods."""
         timot = self.timot[1:]  # TIMOT(1..NPTIMES+1)
         last = max(k for k, p in enumerate(self.periods) if not p[1])
         done = 0  # TIMOT(1..done) output before the period in any case

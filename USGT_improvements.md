@@ -1040,6 +1040,40 @@ upstream flopy. They live here while testing continues.
 - `test_usg_transport.py`: the registry check expects `MfUsgFhb` for FHB.
 - Limits: see the FHB row of `USGT_roadmap.md`.
 
+### O14-A — numeric OC with ATS: NPTIMES off and steady NPSTPS
+
+- Numeric OC with ATS records now loads as words when NPSTPS differs only
+  in steady-state records (the words take the NPSTPS common to the
+  transient records) and when NPTIMES is off in some records and the
+  words, with NPTIMES on, act the same in those periods in any case
+  (`_check_nptimes_off`; the check is wider than needed). Both used to
+  raise `NotImplementedError`.
+- Still `NotImplementedError`: NPSTPS that changes between transient
+  records, and NPTIMES off where a TIMOT can be pending or act, or within
+  rounding of the limits.
+- `test_usg_transport.py`: the case `npstps_varies` leaves the list of
+  rejected numeric ATS files (that file now loads).
+- Limits: see the OC row and Gap §13 of `USGT_roadmap.md`.
+
+### O14-B — name-file entries skipped by load_only
+
+- `write_input` writes the entries of packages skipped by `load_only` with
+  their unit and path, and in a new workspace copies the files inside the
+  original workspace to the same relative path (a file outside it is
+  written as an absolute reference). They used to be written by basename
+  and not copied.
+- Errors before any file is written: missing file, different file at the
+  destination, destination folder that is a file, two entries with the
+  same file, name-file line longer than 299 characters.
+- `ValueError` with a skipped OC and a new workspace when a name-file
+  entry still leads to a file of the original model (USG-T would write
+  over the original output). Ways to go on: load the OC, add an OC,
+  `remove_external`, or write in the original workspace. With other
+  skipped packages the same case gives a `UserWarning`.
+- Existing fork tests that write such a model to a new folder now call
+  `remove_external` for those entries.
+- Limits: see Gap §10 of `USGT_roadmap.md`.
+
 ### Stage 5.G03 — EVS/RTS name-file entries kept
 
 - `MfUsg.load` keeps the `EVS`/`RTS` name-file entries (ET and recharge
