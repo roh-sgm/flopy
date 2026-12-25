@@ -21,10 +21,12 @@ Model: 3-node DISU line, 1 layer, flow only (no transport, so the known
 The engine runs need USGT_EXE.
 """
 
+import platform
 import random
 import re
 import shutil
 import struct
+import sys
 from collections import Counter
 from pathlib import Path
 
@@ -1020,6 +1022,8 @@ def _run(ws):
     lst = (ws / "t.list").read_text(errors="replace")
     return {
         "normal": success and any("normal termination" in b.lower() for b in buff),
+        # last line the engine printed (to say why a run did not end normally)
+        "tail": next((b.strip() for b in reversed(buff) if b.strip()), ""),
         "steps": sorted(Counter(_STEP.findall(lst)).items()),
         "hds": (ws / "t.hds").read_bytes() if (ws / "t.hds").exists() else b"",
         "cbc": (ws / "t.cbc").read_bytes() if (ws / "t.cbc").exists() else b"",
@@ -1043,7 +1047,10 @@ def _pair(ws, text, periods=_TR * 3, boot=None, nlay=1, bct=False):
     oc.fn_path = str(flopy_ws / "t.oc")
     oc.write_file()
     a, b = _run(hand), _run(flopy_ws)
-    assert a["normal"] and b["normal"]
+    assert a["normal"], (
+        f"the hand-written numeric file did not end normally: {a['tail']!r}"
+    )
+    assert b["normal"], f"the OC FloPy writes did not end normally: {b['tail']!r}"
     # every case saves heads and budget: absent files must not compare equal
     for out in (a, b):
         assert out["hds"] and out["cbc"] and out["steps"]
@@ -1057,6 +1064,15 @@ def _pair(ws, text, periods=_TR * 3, boot=None, nlay=1, bct=False):
 def test_oc_numeric_ats_engine(function_tmpdir, case):
     """USG-T gives the same heads, budget file and time steps per period for
     the hand-written numeric file and for the words FloPy writes."""
+    if case in _NPSTPS0_WORDS and not (
+        sys.platform == "darwin" and platform.machine() == "arm64"
+    ):
+        pytest.skip(
+            "the hand-written numeric file has NPSTPS 0: USG-T evaluates "
+            "MOD(KSTP,0) in ATS1AD, measured only on macOS arm64 (on x86-64 "
+            "the run stops); test_oc_numeric_ats_npstps0_words checks the "
+            "words on every platform"
+        )
     text, periods, _, _ = CASES[case]
     _pair(
         function_tmpdir,
@@ -1083,6 +1099,39 @@ def _words(opts, timot, deltat, tmaxat="4.0"):
             "  SAVE BUDGET\n"
         )
     return text
+
+
+# id: hand-written words a conversion of the CASES file with NPSTPS 0 in a
+#     record would give (no NPSTPS 0, so no MOD(KSTP,0) in ATS1AD)
+_NPSTPS0_WORDS = {
+    "npstps_ss_zero": _words(" NPSTPS 2", "", ["10.0", "1.0", "1.0"]),
+    "npstps_all_ss_mixed": _words("", "", ["10.0"] * 3),
+    "npstps_tr_zero": _words("", "", ["1.0"] * 3),
+}
+
+
+@requires_usgt
+@pytest.mark.parametrize("case", list(_NPSTPS0_WORDS))
+def test_oc_numeric_ats_npstps0_words(function_tmpdir, case):
+    """The words FloPy writes for a numeric file with NPSTPS 0 in a record
+    give in USG-T the same results as the hand-written word control. The
+    numeric file itself is not run (MOD(KSTP,0), see
+    test_oc_numeric_ats_engine), so this holds on every platform."""
+    text, periods, _, _ = CASES[case]
+    hand = _model(function_tmpdir / "num", text, periods)
+    oc = MfUsgOc.load(
+        str(hand / "t.oc"),
+        MfUsg.load("t.nam", model_ws=str(hand), check=False, load_only=["DISU"]),
+    )
+    flopy_ws = _model(function_tmpdir / "flopy", "", periods)
+    oc.fn_path = str(flopy_ws / "t.oc")
+    oc.write_file()
+    control = _model(function_tmpdir / "control", _NPSTPS0_WORDS[case], periods)
+    a, b = _run(control), _run(flopy_ws)
+    assert a["normal"] and b["normal"]
+    assert a["hds"] and a["cbc"] and a["steps"]
+    for key in ("steps", "hds", "cbc", "budgets", "saved"):
+        assert a[key] == b[key], key
 
 
 _REJECTED_ENGINE = {
