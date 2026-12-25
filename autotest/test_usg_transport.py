@@ -12805,8 +12805,9 @@ def test_mfusg_evsrts_new_ws_copies(function_tmpdir):
     for name in ("ts/rech.rts", "et.evs"):
         assert (new / name).read_bytes() == (src / name).read_bytes()
     assert _g03_tree(src) == before
-    # RCH/EVT skipped by load_only are not copied (existing behaviour)
-    assert not (new / "t.rch").exists() and not (new / "t.evt").exists()
+    # RCH/EVT skipped by load_only are copied like the EVS/RTS files
+    for name in ("t.rch", "t.evt"):
+        assert (new / name).read_bytes() == (src / name).read_bytes()
     copied = _g03_tree(new)
     ml.write_input()
     after = _g03_tree(new)

@@ -250,6 +250,8 @@ def test_bas_strt_dpin_text_roundtrip(function_tmpdir, grid, fmt):
     assert m.bas6.double_prec and m.bas6.strt.dtype == np.float64
     np.testing.assert_array_equal(_strt(m.bas6), STRT)
 
+    # OC is not loaded: its outputs must not keep the original files
+    m.remove_external(unit=51)
     m.change_model_ws(str(function_tmpdir / "out"))
     _write_nam_and_bas(m)
     text = (function_tmpdir / "out" / "m.bas").read_text()
@@ -704,6 +706,8 @@ def test_bas_strt_dpin_binary_dis_rows_and_columns(function_tmpdir):
     hand = _hand_dis23(function_tmpdir / "hand")
     m = _load(hand, "dis")
     np.testing.assert_array_equal(m.bas6.strt.array[0], STRT23)
+    # OC is not loaded: its outputs must not keep the original files
+    m.remove_external(unit=51)
     m.change_model_ws(str(function_tmpdir / "out"))
     m.bas6.strt.util_2ds[0].format.binary = True
     _write_nam_and_bas(m)

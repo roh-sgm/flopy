@@ -316,6 +316,8 @@ def _layer(m, shape, fixed):
         bas = _bas(m, [STRT], fixed=fixed)
         return m, bas.strt.util_2ds[0]
     m = _load(_hand_text(Path(m.model_ws) / "hand", fixed))
+    # OC is not loaded: its outputs must not keep the original files
+    m.remove_external(unit=51)
     m.change_model_ws(str(Path(m.model_ws).parent))
     return m, m.bas6.strt.util_2ds[0]
 
@@ -424,6 +426,8 @@ def test_bas_strt_disu_real4_binary_load(function_tmpdir, fmt, cnstnt):
     np.testing.assert_array_equal(np.ravel(m.bas6.strt.array), expected)
     # written back as text, multiplier 1, with the default single-precision
     # text format of the base (E15.6)
+    # OC is not loaded: its outputs must not keep the original files
+    m.remove_external(unit=51)
     m.change_model_ws(str(function_tmpdir / "text"))
     _write(m)
     m2 = _load(function_tmpdir / "text")
@@ -532,6 +536,8 @@ def test_bas_strt_disu_constant_loaded_written_as_base(function_tmpdir, fmt):
     rec = f"{0:10d}{'25.0':>10s}{'':>20s}{-1:10d}\n" if fixed else "CONSTANT 25.0\n"
     ws = _hand(function_tmpdir / "hand", rec, fixed=fixed)
     m = _load(ws)
+    # OC is not loaded: its outputs must not keep the original files
+    m.remove_external(unit=51)
     m.change_model_ws(str(function_tmpdir / "out"))
     m.write_input(SelPackList=["DISU", "BAS6"])
     lines = _strt_records(function_tmpdir / "out")

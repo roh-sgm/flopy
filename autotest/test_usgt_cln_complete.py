@@ -1355,6 +1355,8 @@ def _b2_load(ws):
 def _b2_reload(m, ws):
     """Rewrite in ws and load again: arrays read from a binary file are
     written as text."""
+    # OC is not loaded: its outputs must not keep the original files
+    m.remove_external(unit=51)
     m.change_model_ws(str(ws))
     m.write_input()
     text = (Path(ws) / "m.cln").read_text()

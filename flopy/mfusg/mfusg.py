@@ -74,6 +74,59 @@ class MfUsg(Modflow):
     when it can (see load_only there) and does not keep it in
     ``preserved_nam_entries``; the others stay opaque.
 
+    The name-file entries of packages that :meth:`load` skips with load_only
+    follow the same rule: ``write_input`` writes each one with its unit and
+    its path as written in the name file (the options FLUSH and NO-ARCHIVE
+    of such a line are not kept), copies a file inside the original
+    workspace to the same relative path of a new workspace and refers to a
+    file outside it by its absolute path. A package of the same type added
+    to the model takes the place of the entry. Before any file is written,
+    ``write_input`` checks the skipped entries: in a new workspace a missing
+    file (FileNotFoundError), a different file at the copy destination
+    (FileExistsError), a destination folder that is a file
+    (NotADirectoryError) and two entries with the same file (ValueError); in
+    every workspace a name-file line, as FloPy writes it (type and unit
+    padded), longer than 299 characters (ValueError). DATA entries of the
+    name file that no loaded package claims as its output are not copied:
+    each keeps the path FloPy read (absolute when the model was loaded with
+    an absolute model_ws, relative to the current folder when it was loaded
+    with a relative one). A new workspace is a folder that is not the
+    folder of the original name file (the same folder written with other
+    letter case or reached through a link is the original folder:
+    os.path.samefile when both exist, else the resolved paths are
+    compared). When
+    skipped packages are written to a new workspace, such an entry whose
+    path, read from the new workspace, is still the file of the original
+    model keeps that file: an absolute path, or a relative path that leads
+    back to it, also when the new workspace holds the original one. The
+    file of the original model is the path resolved against the current
+    folder at load, so a later change of the current folder does not change
+    it. The two are the same file when both files exist (os.path.samefile),
+    else when their folders are the same folder and their names are equal,
+    else when their resolved paths are equal; a name written with other
+    letter case on a file system that does not tell case apart, with
+    neither file present, is not recognised. If USG-T is run in the new
+    workspace, the output a skipped package writes to such a unit (the
+    heads and budget of a skipped OC, the budget, IxxxCB, of another
+    skipped package) is written to that file, over the output of the
+    original model, and the new workspace gets none. With a skipped OC,
+    ``write_input`` raises ValueError before any file is written (only the
+    folder that change_model_ws creates is left). The error names the units
+    and paths; to go on, load the OC, add an OC to the model (it takes the
+    place of the skipped entry), remove those entries with remove_external
+    (the copied OC then writes such a unit to a file fort.<unit> in the new
+    workspace) or write the model in its original workspace. The error is
+    also raised for such an entry that is only read, for example a shared
+    input given by an absolute path: from the name file FloPy cannot tell
+    which units the skipped OC writes. With other skipped packages such an
+    entry gives a UserWarning that names its units and paths, and the model
+    is still written: FloPy cannot tell an output IxxxCB of a skipped
+    package from a file that it only reads, so if a skipped package writes
+    its budget (IxxxCB) to such a unit, FloPy warns but does not stop. Only
+    the file named in the name file of a skipped package is copied: files
+    that it reads with OPEN/CLOSE are not copied. An I/O error during the
+    copies can leave files written.
+
     Examples
     --------
     >>> import flopy
@@ -118,6 +171,10 @@ class MfUsg(Modflow):
         self.icln = 0  # flag for CLN package
         # EVS/RTS name-file entries kept from a loaded name file
         self._preserved_nam_entries = []
+        # location of the entries skipped by load_only, by unit
+        self._skipped_sources = {}
+        # absolute path, resolved at load, of each DATA entry, by unit
+        self._external_abs = {}
 
         # Create a dictionary to map package with package object.
         # This is used for loading models.
@@ -347,13 +404,9 @@ class MfUsg(Modflow):
                     msg + f"has unit {unit}; it cannot be written (USG-T opens a "
                     "negative unit as BINARY and reads the time series as text)"
                 )
-            pure = PureWindowsPath(path) if "\\" in path else PurePosixPath(path)
-            source = os.path.normpath(os.path.join(nam_dir, *pure.parts))
+            source, inside = cls._nam_path_location(path, nam_dir)
             if not os.path.isfile(source):
                 warn(msg + f"file {path} does not exist; it cannot be written")
-            inside = not pure.is_absolute() and not os.path.normpath(
-                os.path.join(*pure.parts)
-            ).startswith("..")
             entries.append(
                 {
                     "filetype": ftype,
@@ -366,6 +419,54 @@ class MfUsg(Modflow):
                 }
             )
         return entries
+
+    @staticmethod
+    def _nam_path_location(path, nam_dir):
+        """Absolute path of a name-file path and whether it is a relative
+        path inside the name-file folder."""
+        pure = PureWindowsPath(path) if "\\" in path else PurePosixPath(path)
+        source = os.path.normpath(os.path.join(nam_dir, *pure.parts))
+        inside = not pure.is_absolute() and not os.path.normpath(
+            os.path.join(*pure.parts)
+        ).startswith("..")
+        return source, inside
+
+    @classmethod
+    def _locate_skipped(cls, model, namefile_path):
+        """Keep, for each entry skipped by load_only, its path as written in
+        the name file (read like the name-file reader: words split on blanks,
+        quotes removed, unit 0 keyed by the reserved unit or the file type)
+        and the location of its file."""
+        nam_dir = os.path.dirname(os.path.abspath(namefile_path))
+        written = {}
+        with open(namefile_path) as f:
+            lines = f.read().rstrip().split("\n")
+        for line in lines:
+            items = line.strip().split()
+            if len(items) < 3 or items[0].startswith("#"):
+                continue
+            ftype = items[0].upper()
+            try:
+                unit = int(items[1])
+            except ValueError:
+                continue
+            if unit == 0:
+                reserved = getattr(
+                    model.mfnam_packages.get(ftype.lower()), "_reservedunit", None
+                )
+                unit = reserved() if reserved is not None else ftype
+            written[unit] = items[2].replace('"', "").replace("'", "")
+        for unit, (ftype, _) in model._skipped_nam_entries.items():
+            path = written[unit]
+            source, inside = cls._nam_path_location(path, nam_dir)
+            model._skipped_nam_entries[unit] = (ftype, path)
+            model._skipped_sources[unit] = {
+                "filetype": ftype,
+                "path": path,
+                "source": source,
+                "source_ws": nam_dir,
+                "inside_ws": inside,
+            }
 
     @classmethod
     def _check_preserved_units(cls, namefile_path, packages):
@@ -408,7 +509,8 @@ class MfUsg(Modflow):
             for i in range(len(p.name)):
                 if p.unit_number[i] != 0:
                     targets.append((p.unit_number[i], p.file_name[i], p.name[i]))
-        for u, (ftype, fname) in self._skipped_nam_entries.items():
+        for u in self._active_skipped():
+            ftype, fname = self._skipped_nam_entries[u]
             targets.append((u, fname, ftype))
         for u, f, o in zip(
             self.external_units, self.external_fnames, self.external_output
@@ -464,28 +566,9 @@ class MfUsg(Modflow):
                     f"used by {units[unit]}"
                 )
             units[unit] = ftype
-            if os.path.realpath(e["source_ws"]) == ws:
-                text, dest = e["path"], e["source"]
-            elif e["inside_ws"]:
-                rel = os.path.relpath(e["source"], e["source_ws"])
-                text, dest = e["path"], os.path.join(ws, rel)
-                if os.path.exists(dest):
-                    if not os.path.isfile(dest) or not filecmp.cmp(
-                        e["source"], dest, shallow=False
-                    ):
-                        raise FileExistsError(
-                            f"MfUsg: {dest} exists with different content; "
-                            f"the {ftype} file is not replaced"
-                        )
-                else:
-                    copies.append((e["source"], dest))
-            else:
-                text = dest = e["source"]
-                if report:
-                    warn(
-                        f"MfUsg: the {ftype} entry refers to {text} outside the "
-                        "model workspace; the model still depends on that file"
-                    )
+            text, dest, copy = self._placement(e, ws, report)
+            if copy is not None:
+                copies.append(copy)
             if key(dest) in names:
                 raise ValueError(
                     f"MfUsg: the {ftype} file {dest} is also written "
@@ -508,14 +591,167 @@ class MfUsg(Modflow):
             lines.append(line + "\n")
         return lines, copies
 
+    @staticmethod
+    def _placement(e, ws, report):
+        """(text, dest, copy) of a kept entry written to the workspace ws:
+        the original workspace keeps the path as written; a new one gets a
+        copy of a relative path inside the original workspace (copy is
+        (source, dest), None when an identical file is already there; a
+        different file raises FileExistsError) or the absolute path of a
+        file outside it."""
+        ftype = e["filetype"]
+        if MfUsg._same_folder(e["source_ws"], ws):
+            return e["path"], e["source"], None
+        if e["inside_ws"]:
+            rel = os.path.relpath(e["source"], e["source_ws"])
+            dest = os.path.join(ws, rel)
+            if not os.path.exists(dest):
+                return e["path"], dest, (e["source"], dest)
+            if not os.path.isfile(dest) or not filecmp.cmp(
+                e["source"], dest, shallow=False
+            ):
+                raise FileExistsError(
+                    f"MfUsg: {dest} exists with different content; "
+                    f"the {ftype} file is not replaced"
+                )
+            return e["path"], dest, None
+        if report:
+            warn(
+                f"MfUsg: the {ftype} entry refers to {e['source']} outside the "
+                "model workspace; the model still depends on that file"
+            )
+        return e["source"], e["source"], None
+
+    @staticmethod
+    def _same_folder(folder, other):
+        """Whether two folders are the same folder: os.path.samefile when
+        both exist, else the same resolved path."""
+        if os.path.isdir(folder) and os.path.isdir(other):
+            return os.path.samefile(folder, other)
+        return os.path.realpath(folder) == os.path.realpath(other)
+
+    @staticmethod
+    def _same_file(path, original):
+        """Whether path is the file original: the same file when both
+        exist, the same folder and name when only the folders exist, the
+        same resolved path otherwise."""
+        if os.path.exists(path) and os.path.exists(original):
+            return os.path.samefile(path, original)
+        folder, name = os.path.split(path)
+        ofolder, oname = os.path.split(original)
+        if name == oname and os.path.isdir(folder) and os.path.isdir(ofolder):
+            return os.path.samefile(folder, ofolder)
+        return os.path.realpath(path) == os.path.realpath(original)
+
+    def _active_skipped(self):
+        """Units of the entries skipped by load_only that are written: a
+        package of the same type in the model takes the place of the entry
+        (as for EVS/RTS)."""
+        return [
+            u
+            for u, (ftype, _) in self._skipped_nam_entries.items()
+            if self.get_package(ftype) is None
+        ]
+
+    def _skipped_plan(self, report=False):
+        """Name-file paths and copies for the entries skipped by load_only.
+
+        Checked before anything is written or copied (see Notes of the
+        class): in a new workspace a missing file, a different file at the
+        copy destination, a destination folder that is a file and two
+        entries with the same file; in every workspace the length of the
+        line as FloPy writes it. In a new workspace a DATA entry whose path
+        is still the file of the original model raises ValueError with a
+        skipped OC, else gives a UserWarning (with report). In the original
+        workspace an entry is written with its path as written, even if its
+        file is missing (the original model has the same missing file). An
+        I/O error during the copies is not checked.
+        """
+        texts, copies, dests = {}, [], set()
+        ws = os.path.realpath(self.model_ws)
+        active = self._active_skipped()
+        sources = [self._skipped_sources.get(u) for u in active]
+        if any(e and not self._same_folder(e["source_ws"], ws) for e in sources):
+            # DATA entries no loaded package claimed keep the path FloPy
+            # read; read from the new workspace, a path that is still the
+            # original file (resolved at load) gets the output of a skipped
+            # package
+            leak = []
+            for u, f, o in zip(
+                self.external_units, self.external_fnames, self.external_output
+            ):
+                fname, original = self._external_abs.get(u, (None, None))
+                if fname != f:  # not a DATA entry of the loaded name file
+                    original = os.path.abspath(f)
+                if u != 0 and not o and self._same_file(os.path.join(ws, f), original):
+                    leak.append(f"unit {u} at {f}")
+            leak = ", ".join(leak)
+            if leak and any(self._skipped_nam_entries[u][0] == "OC" for u in active):
+                raise ValueError(
+                    f"MfUsg: OC was skipped by load_only and the name file "
+                    f"keeps {leak}, the file of the original model; USG-T run "
+                    "in the new workspace would write over the output of the "
+                    "original model there. Load the OC, add an OC to the "
+                    "model, remove these entries with remove_external (the "
+                    "OC then writes to fort.<unit> in the new workspace) or "
+                    "write the model in its original workspace"
+                )
+            if leak and report:
+                warn(
+                    f"MfUsg: the name file keeps {leak}, the file of the "
+                    "original model; a package skipped by load_only that "
+                    "writes to one of these units (IxxxCB) writes that "
+                    "output there"
+                )
+        for unit in active:
+            ftype, text = self._skipped_nam_entries[unit]
+            e = self._skipped_sources.get(unit)
+            if e is not None:
+                if not self._same_folder(e["source_ws"], ws) and not os.path.isfile(
+                    e["source"]
+                ):
+                    raise FileNotFoundError(
+                        f"MfUsg: {ftype} file {e['source']} not found"
+                    )
+                text, _, copy = self._placement(e, ws, report)
+                if copy is not None:
+                    dest = copy[1]
+                    if dest in dests:
+                        raise ValueError(
+                            f"MfUsg: the {ftype} file {dest} is also the file "
+                            "of another skipped entry"
+                        )
+                    dests.add(dest)
+                    parent = os.path.dirname(dest)
+                    while not os.path.exists(parent):
+                        parent = os.path.dirname(parent)
+                    if not os.path.isdir(parent):
+                        raise NotADirectoryError(
+                            f"MfUsg: {parent} is not a folder; the {ftype} file "
+                            f"cannot be copied to {dest}"
+                        )
+                    copies.append(copy)
+            if any(c in text for c in " ,\t"):
+                text = f"'{text}'"
+            if len(f"{ftype:14s} {unit:5d}  {text}") > self._NAM_LINE_MAX:
+                raise ValueError(
+                    f"MfUsg: the {ftype} name-file line is longer than "
+                    f"{self._NAM_LINE_MAX} characters"
+                )
+            texts[unit] = text
+        return texts, copies
+
     def write_input(self, SelPackList=False, check=False):
-        """Write the input; EVS/RTS entries are checked before any file is
-        written (see Notes of the class)."""
+        """Write the input; EVS/RTS entries and entries skipped by load_only
+        are checked before any file is written (see Notes of the class for
+        what is checked)."""
         self._preserved_plan()
+        self._skipped_plan()
         super().write_input(SelPackList=SelPackList, check=check)
 
     def write_name_file(self):
-        """Write the name file, with the EVS/RTS entries of a loaded model.
+        """Write the name file, with the EVS/RTS entries of a loaded model
+        and the entries skipped by load_only.
 
         Their files are copied first when the workspace changed (exclusive
         creation; an identical destination is left as is). This is not a
@@ -523,12 +759,19 @@ class MfUsg(Modflow):
         leave the files already copied.
         """
         lines, copies = self._preserved_plan(report=True)
-        for src, dest in copies:
+        texts, skipped_copies = self._skipped_plan(report=True)
+        for src, dest in copies + skipped_copies:
             os.makedirs(os.path.dirname(dest), exist_ok=True)
             with open(src, "rb") as fs, open(dest, "xb") as fd:
                 shutil.copyfileobj(fs, fd)
             shutil.copystat(src, dest)
-        super().write_name_file()
+        # the skipped entries are written with their path for this workspace
+        kept = self._skipped_nam_entries
+        self._skipped_nam_entries = {u: (kept[u][0], texts[u]) for u in texts}
+        try:
+            super().write_name_file()
+        finally:
+            self._skipped_nam_entries = kept
         if lines:
             with open(os.path.join(self.model_ws, self.namefile), "a") as f:
                 f.writelines(lines)
@@ -576,6 +819,11 @@ class MfUsg(Modflow):
             back unchanged. Before this version the entries always stayed
             opaque. A series file that does not load raises ValueError, or,
             with forgive=True, stays opaque and is listed as not loaded.
+            A package that load_only skips is written back with its unit and
+            its path as written in the name file, and its file is copied to
+            a new workspace (see Notes of the class for the checks and the
+            limits). Before this version the path lost its folders and the
+            file was not copied.
         forgive : bool, optional, default False
             Option to raise exceptions on package load failure, which can be
             useful for debugging. Default False.
@@ -671,6 +919,8 @@ class MfUsg(Modflow):
         files_successfully_loaded, files_not_loaded = cls._load_packages(
             model, ext_unit_dict, ext_pkg_d, load_only, forgive
         )
+        # entries skipped by load_only: path as written and file location
+        cls._locate_skipped(model, namefile_path)
 
         # EVS/RTS entries whose owner (EVT with ETS, RCH with RTS) was loaded
         # are loaded as MfUsgEvs/MfUsgRts; the others stay opaque
@@ -914,6 +1164,10 @@ class MfUsg(Modflow):
                 idx = model.output_units.index(key)
                 model.output_fnames[idx] = item.filename
             elif key not in model.external_units:
+                model._external_abs[key] = (
+                    item.filename,
+                    os.path.abspath(item.filename),
+                )
                 model.external_fnames.append(item.filename)
                 model.external_units.append(key)
                 model.external_binflag.append("binary" in item.filetype.lower())

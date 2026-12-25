@@ -610,6 +610,10 @@ def test_cln_wellnames_example_header_text(function_tmpdir, example_data_path):
     )
     header = "IFNO IFTYP IFDIR FLENG FELEV FANGLE IFLIN ICCWADI"
     assert ml.cln.well_names == [header, header]
+    # OC is not loaded: its outputs must not keep the original files
+    ml.remove_external(unit=50)
+    ml.remove_external(unit=30)
+    ml.remove_external(unit=31)
     ml.change_model_ws(str(function_tmpdir))
     ml.write_input()
     again = MfUsg.load(

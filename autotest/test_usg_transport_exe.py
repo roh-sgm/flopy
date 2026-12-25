@@ -1891,8 +1891,8 @@ def test_usgt_exe_evsrts_sensitivity(function_tmpdir):
 @pytest.mark.parametrize("target", ["same_ws", "new_ws"])
 def test_usgt_exe_evsrts_rewrite_matches_control(function_tmpdir, series, target):
     """FloPy load (load_only without RCH/EVT) + rewrite runs like the
-    hand-written control. In a new workspace the test copies t.rch/t.evt
-    itself: entries skipped by load_only are not copied by FloPy."""
+    hand-written control. In a new workspace FloPy copies t.rch/t.evt
+    (skipped by load_only); the test copies them again over the copies."""
     from autotest.test_usg_transport import _G03_BASE, _g03_fixture
 
     kw = {"rts": None} if series == "evs" else {}
@@ -1917,7 +1917,9 @@ def test_usgt_exe_evsrts_rewrite_matches_control(function_tmpdir, series, target
 
 @requires_usgt
 def test_usgt_exe_evsrts_quoted_path(function_tmpdir):
-    """A quoted RTS name with spaces is read by USG-T and kept by FloPy."""
+    """A quoted RTS name with spaces is read by USG-T and kept by FloPy.
+    FloPy copies t.rch/t.evt (skipped by load_only); the test copies them
+    again over the copies."""
     from autotest.test_usg_transport import _G03_BASE, _g03_fixture
 
     control = _g03x_run(_g03_fixture(function_tmpdir / "control"))
