@@ -105,8 +105,7 @@ ONLY_REWRITTEN = {
 OUTSIDE = {"ex3-conduit": {35}, "ex3-dispersion": {35}}
 
 # Paired but not compared.
-PENDING = {
-}
+PENDING = {}
 
 # Compared files that the changed input does not alter: Stallman.con is empty
 # in both runs (MULTIFILE writes the values elsewhere); the drawdown of Kd and
