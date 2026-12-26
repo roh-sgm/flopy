@@ -17,10 +17,14 @@ from ..utils.flopy_io import line_parse
 from .mfusg import MfUsg
 from .mfusgdis import (
     _check_period_types,
+    _check_real8_binary,
     _itrss,
     _parse_period_flag,
     _period_flags,
     _period_record,
+    _real8_entry,
+    _renew_real8,
+    _set_real8,
     _trtoss_array,
     _trtoss_list,
 )
@@ -161,10 +165,10 @@ class MfUsgDisU(Package):
         An array of the top elevation for every cell. For the situation in
         which the top layer represents a water-table aquifer, it may be
         reasonable to set Top equal to land-surface elevation (the default is
-        1.0)
+        1.0). Stored in single precision; see Notes for how it is written.
     bot : float or array of floats (nodes), optional
         An array of the bottom elevation for each model cell (the default is
-        0.)
+        0.). Stored in single precision; see Notes for how it is written.
     area : float or array of floats
         Surface area for model cells.  Area is for only one layer if IVSD = -1
         to indicate that the grid is vertically stacked. Otherwise, area is
@@ -289,6 +293,24 @@ class MfUsgDisU(Package):
     transient, while USG-T 2.7.0 reads them. ``period_type`` and ``itrss``
     are read-only views; ``itrss`` follows the USG-T 2.8.1 rule.
 
+    USG-T reads TOP and BOT by layer in double precision (U1DREL8), with or
+    without BAS DPIN/DPIO; CONSTANT and the multiplier are read as REAL.
+    ``top`` and ``bot`` keep single precision, as in FloPy, so
+    ``modelgrid`` and ``check`` are not changed. A private double-precision
+    copy of each layer holds the numbers given to the constructor or
+    assigned to ``top`` or ``bot`` that are not exact in single precision,
+    or the values ``load`` read in double precision, and is written as
+    described for :class:`flopy.mfusg.MfUsgDis` (same rule: a layer given
+    with values exact in single precision is written as single-precision
+    FloPy writes it, and a layer changed in place is written whole from the
+    array; same limit: a change in place that keeps the single-precision
+    value of every element is not seen).
+    ``load`` reads REAL*8 binary records of TOP and BOT on a negative unit,
+    without the multiplier, as U1DREL8 does, and writes them back as text;
+    ``(BINARY)`` on a positive unit or with OPEN/CLOSE, which U1DREL8 does
+    not read as binary, raises ValueError. Binary output of TOP or BOT
+    raises NotImplementedError before the file is opened.
+
     Examples
     --------
 
@@ -348,6 +370,9 @@ class MfUsgDisU(Package):
             unit_number=unitnumber,
             filenames=self._prepare_filenames(filenames),
         )
+        # double-precision copies of the TOP and BOT layers (see Notes)
+        self._real8 = {}
+        self._real8_ref = {}
 
         # Set values of all parameters
         self._generate_heading()
@@ -410,6 +435,8 @@ class MfUsgDisU(Package):
             name="bot",
             locat=self.unit_number[0],
         )
+        _renew_real8(self, "top", top)
+        _renew_real8(self, "bot", bot)
 
         # Area is Util2d if ivsd == -1, otherwise it is Util3d
         if ivsd == -1:
@@ -536,6 +563,11 @@ class MfUsgDisU(Package):
         # Add package and return
         self.parent.add_package(self)
         return
+
+    def __setattr__(self, key, value):
+        super().__setattr__(key, value)
+        if key in ("top", "bot"):
+            _renew_real8(self, key, value)
 
     def checklayerthickness(self):
         """
@@ -708,9 +740,16 @@ class MfUsgDisU(Package):
         # dataset 4 -- top
         if model.verbose:
             print("   loading TOP...")
+        # TOP and BOT are read in double precision by layer as U1DREL8 does
+        # (binary data only through a negative unit, without the multiplier);
+        # the arrays keep single precision and the values read are kept for
+        # writing
+        u1drel8 = {"binary_multiplier": False, "binary_negative_unit_only": True}
         top = [0] * nlay
         for k in range(nlay):
-            tpk = Util2d.load(f, model, (nodelay[k],), np.float32, "top", ext_unit_dict)
+            tpk = Util2d.load(
+                f, model, (1, nodelay[k]), np.float64, "top", ext_unit_dict, **u1drel8
+            )
             top[k] = tpk.array.squeeze()
         if model.verbose:
             for k, tpk in enumerate(top):
@@ -721,7 +760,9 @@ class MfUsgDisU(Package):
             print("   loading BOT...")
         bot = [0] * nlay
         for k in range(nlay):
-            btk = Util2d.load(f, model, (nodelay[k],), np.float32, "btk", ext_unit_dict)
+            btk = Util2d.load(
+                f, model, (1, nodelay[k]), np.float64, "btk", ext_unit_dict, **u1drel8
+            )
             bot[k] = btk.array.squeeze()
         if model.verbose:
             for k, btk in enumerate(bot):
@@ -883,6 +924,9 @@ class MfUsgDisU(Package):
             filenames=filenames,
             trtoss=trtoss,
         )
+        # the values read are written back even when exact in single precision
+        _set_real8(disu, "top", [np.ravel(a).astype(np.float64) for a in top])
+        _set_real8(disu, "bot", [np.ravel(a).astype(np.float64) for a in bot])
 
         # return dis object instance
         return disu
@@ -906,6 +950,7 @@ class MfUsgDisU(Package):
                 gnc is not None and gnc.isymgncn == 0
             ):
                 raise NotImplementedError(_IDSYMRD_MATRIX_MSG)
+        _check_real8_binary(self, ("top", "bot"))
 
         # Open file for writing
         f_dis = open(self.fn_path, "w")
@@ -937,10 +982,10 @@ class MfUsgDisU(Package):
         f_dis.write(self.nodelay.get_file_entry())
 
         # Item 4: TOP
-        f_dis.write(self.top.get_file_entry())
+        f_dis.write(_real8_entry(self, "top"))
 
         # Item 5: BOT
-        f_dis.write(self.bot.get_file_entry())
+        f_dis.write(_real8_entry(self, "bot"))
 
         # Item 6: AREA
         f_dis.write(self.area.get_file_entry())

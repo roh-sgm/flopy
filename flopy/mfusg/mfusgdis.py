@@ -8,6 +8,7 @@ MODFLOW Guide
 
 """
 
+import io
 import re
 import warnings
 from decimal import Decimal, localcontext
@@ -53,10 +54,10 @@ class MfUsgDis(Package):
         An array of the top elevation of layer 1. For the common situation in
         which the top layer represents a water-table aquifer, it may be
         reasonable to set Top equal to land-surface elevation (the default is
-        1.0)
+        1.0). Stored in single precision; see Notes for how it is written.
     botm : float or array of floats (nlay, nrow, ncol), optional
         An array of the bottom elevation for each model cell (the default is
-        0.)
+        0.). Stored in single precision; see Notes for how it is written.
     perlen : float or array of floats (nper)
         An array of the stress period lengths.
     nstp : int or array of ints (nper)
@@ -143,6 +144,31 @@ class MfUsgDis(Package):
     transient, while USG-T 2.7.0 reads them. ``period_type`` and ``itrss``
     are read-only views; ``itrss`` follows the USG-T 2.8.1 rule.
 
+    USG-T reads TOP and BOTM in double precision (U2DREL8), with or without
+    BAS DPIN/DPIO; CONSTANT and the multiplier are read as REAL. ``top`` and
+    ``botm`` keep single precision, as in FloPy, so ``modelgrid``, ``check``
+    and exports are not changed. A private double-precision copy of each
+    layer holds the numbers given to the constructor or assigned to ``top``
+    or ``botm`` that are not exact in single precision, or the values
+    ``load`` read in double precision (also from REAL*8 binary records,
+    which are written back as text). A layer given with values that are all
+    exact in single precision (for example numpy.float32 arrays) has no
+    copy and is written as single-precision FloPy writes it, even where that
+    record loses digits. Assigning a Util2d or Util3d drops the copy. A
+    layer with a copy is written from it while the layer array has not
+    changed since the copy was set: with the record of single-precision
+    FloPy (its multiplier included) when USG-T reads the copy from it
+    without loss, otherwise with an INTERNAL record of 17 significant digits
+    (a scalar that is not exact in single precision is not written as
+    CONSTANT). A layer changed in place (one element is enough) is written
+    whole from the array, so that USG-T reads the single-precision values of
+    all its elements. Limit: a change in place that keeps the
+    single-precision value of every element is not seen, and the
+    double-precision value of the copy is written. Binary
+    output of TOP or BOTM raises NotImplementedError before the file is
+    opened (the binary record would be REAL). ``flopy.modflow.ModflowDis``
+    used with MfUsg writes single precision only; use MfUsgDis.
+
     Examples
     --------
 
@@ -195,6 +221,9 @@ class MfUsgDis(Package):
             unit_number=unitnumber,
             filenames=self._prepare_filenames(filenames),
         )
+        # double-precision copies of the TOP and BOTM layers (see Notes)
+        self._real8 = {}
+        self._real8_ref = {}
 
         self.url = "dis.html"
         self.nrow = nrow
@@ -243,6 +272,8 @@ class MfUsgDis(Package):
             "botm",
             locat=self.unit_number[0],
         )
+        _renew_real8(self, "top", top)
+        _renew_real8(self, "botm", botm)
         self.perlen = Util2d(model, (self.nper,), np.float32, perlen, name="perlen")
         self.nstp = Util2d(model, (self.nper,), np.int32, nstp, name="nstp")
         self.tsmult = Util2d(model, (self.nper,), np.float32, tsmult, name="tsmult")
@@ -309,6 +340,11 @@ class MfUsgDis(Package):
 
         self.start_datetime = start_datetime
         self._totim = None
+
+    def __setattr__(self, key, value):
+        super().__setattr__(key, value)
+        if key in ("top", "botm"):
+            _renew_real8(self, key, value)
 
     @property
     def period_type(self):
@@ -650,6 +686,7 @@ class MfUsgDis(Package):
         trtoss = _trtoss_array(self.trtoss, self.nper, exact=False)
         steady = _check_period_types(self.steady.array, trtoss, self.nper, exact=False)
         flags = _period_flags(steady, trtoss)
+        _check_real8_binary(self, ("top", "botm"))
         if check:  # allows turning off package checks when writing files at model level
             self.check(f=f"{self.name[0]}.chk", verbose=self.parent.verbose, level=1)
         # Open file for writing
@@ -671,9 +708,9 @@ class MfUsgDis(Package):
         # Item 4: DELC
         f_dis.write(self.delc.get_file_entry())
         # Item 5: Top(NCOL, NROW)
-        f_dis.write(self.top.get_file_entry())
+        f_dis.write(_real8_entry(self, "top"))
         # Item 5: BOTM(NCOL, NROW)
-        f_dis.write(self.botm.get_file_entry())
+        f_dis.write(_real8_entry(self, "botm"))
 
         # Item 6: NPER, NSTP, TSMULT, Ss/tr/Trtoss [stofrac]
         for t in range(self.nper):
@@ -840,25 +877,35 @@ class MfUsgDis(Package):
         # dataset 5 -- top
         if model.verbose:
             print("   loading top...")
-        top = Util2d.load(f, model, (nrow, ncol), np.float32, "top", ext_unit_dict)
+        # read in double precision as U2DREL8 does; the arrays keep single
+        # precision and the values read are kept for writing
+        top8 = Util2d.load(f, model, (nrow, ncol), np.float64, "top", ext_unit_dict)
+        top = _single(top8)
         # dataset 6 -- botm
         ncbd = laycbd.sum()
         if model.verbose:
             print("   loading botm...")
             print(f"      for {nlay} layers and {ncbd} confining beds")
         if nlay > 1:
-            botm = Util3d.load(
+            botm8 = Util3d.load(
                 f,
                 model,
                 (nlay + ncbd, nrow, ncol),
-                np.float32,
+                np.float64,
                 "botm",
                 ext_unit_dict,
             )
         else:
-            botm = Util3d.load(
-                f, model, (nlay, nrow, ncol), np.float32, "botm", ext_unit_dict
+            botm8 = Util3d.load(
+                f, model, (nlay, nrow, ncol), np.float64, "botm", ext_unit_dict
             )
+        botm = Util3d(
+            model,
+            botm8.shape,
+            np.float32,
+            [_single(u2d) for u2d in botm8.util_2ds],
+            "botm",
+        )
         # dataset 7 -- stress period info
         if model.verbose:
             print("   loading stress period data...")
@@ -914,6 +961,8 @@ class MfUsgDis(Package):
             unitnumber=unitnumber,
             filenames=filenames,
         )
+        _set_real8(dis, "top", [top8.array])
+        _set_real8(dis, "botm", [u2d.array for u2d in botm8.util_2ds])
         if check:
             dis.check(f=f"{dis.name[0]}.chk", verbose=dis.parent.verbose, level=0)
         # return dis object instance
@@ -985,6 +1034,172 @@ def _stofrac_from_word(word, kper):
 def _stofrac_word(value):
     """Shortest text that USG-T reads as np.float32(value)."""
     return np.format_float_scientific(np.float32(value), unique=True, exp_digits=2)
+
+
+# TOP and BOT of DIS (U2DREL8) and DISU (U1DREL8 by layer) are read in double
+# precision (gwf2basu1.f :393, :419-421, :549, :558). The arrays of the
+# packages keep single precision; pkg._real8[key] holds one float64 array per
+# layer (or None) with the values to write, and pkg._real8_ref[key] the
+# single-precision array of each layer when its copy was set.
+
+
+def _is_number(value):
+    """True for a number, a numeric ndarray or a (nested) list of them."""
+    if isinstance(value, (list, tuple)):
+        return len(value) > 0 and all(_is_number(v) for v in value)
+    if isinstance(value, np.ndarray):
+        return value.dtype.kind in "iuf"
+    return isinstance(value, (int, float, np.integer, np.floating)) and not (
+        isinstance(value, (bool, np.bool_))
+    )
+
+
+def _renew_real8(pkg, key, value):
+    """Set the double-precision copy of array key of pkg from the value
+    assigned to it: the float64 layers of a number or numeric array, None
+    for anything else (Util2d, Util3d, file name). A layer whose values are
+    all exact in single precision has no copy (None), so that it is written
+    as single-precision FloPy writes it."""
+    layers = None
+    if _is_number(value):
+        attr = getattr(pkg, key)
+        if isinstance(attr, Util3d):
+            u3d = Util3d(pkg.parent, attr.shape, np.float64, value, name=key)
+            layers = [u2d.array for u2d in u3d.util_2ds]
+        else:
+            layers = [Util2d(pkg.parent, attr.shape, np.float64, value, name=key).array]
+        layers = [
+            None if np.array_equal(np.float64(np.float32(a)), a) else a for a in layers
+        ]
+    _set_real8(pkg, key, layers)
+
+
+def _set_real8(pkg, key, layers):
+    """Set the double-precision copy (layers, or None) of array key of pkg
+    and keep the single-precision array of each layer, to see later changes
+    in place."""
+    attr = getattr(pkg, key)
+    u2ds = attr.util_2ds if isinstance(attr, Util3d) else [attr]
+    pkg._real8[key] = layers
+    pkg._real8_ref[key] = None if layers is None else [u2d.array for u2d in u2ds]
+
+
+def _single(u2d):
+    """Single-precision Util2d of a double-precision Util2d made by
+    Util2d.load, as Util2d.load makes it for the same record."""
+    value = u2d.get_value()
+    if np.isscalar(value):  # CONSTANT record
+        value = np.float32(value)
+    else:
+        value = u2d._array.astype(np.float32)
+    return Util2d(
+        u2d.model,
+        u2d.shape,
+        np.float32,
+        value,
+        name=u2d.name,
+        iprn=u2d.iprn,
+        fmtin="(FREE)",
+        cnstnt=u2d.cnstnt,
+    )
+
+
+def _check_real8_binary(pkg, keys):
+    """Binary output of the double-precision arrays is not implemented: the
+    binary record would be REAL. Raised before the file is opened."""
+    for key in keys:
+        attr = getattr(pkg, key)
+        u2ds = attr.util_2ds if isinstance(attr, Util3d) else [attr]
+        if any(u2d.format.binary for u2d in u2ds):
+            raise NotImplementedError(
+                f"{pkg.name[0]} {key}: USG-T reads this array in double "
+                "precision (REAL*8); binary output of it is not implemented, "
+                "write it as text"
+            )
+
+
+def _real4(text):
+    """REAL value of a number read from text, as float64."""
+    return np.float64(np.float32(float(text)))
+
+
+def _read_real8(entry, shape):
+    """Values USG-T reads in double precision from a CONSTANT or INTERNAL
+    record (free or fixed) written by Util2d: CONSTANT and the multiplier
+    as REAL, the values in double precision (utl7u1.f :838-844, :893-900)."""
+    lines = entry.splitlines()
+    first = lines[0]
+    word = first.split()[0].upper()
+    size = int(np.prod(shape))
+    if word == "CONSTANT":
+        return np.full(size, _real4(first.split()[1]))
+    if word == "INTERNAL":
+        cnstnt, fmtin = first.split()[1:3]
+    elif int(first[:10]) == 0:
+        return np.full(size, _real4(first[10:20]))
+    else:
+        cnstnt = first[10:20]
+        fmtin = re.search(r"\(.*?\)", first[20:]).group()
+    values = Util2d.load_txt(
+        shape, io.StringIO("\n".join(lines[1:]) + "\n"), np.float64, fmtin
+    ).ravel()
+    mult = _real4(cnstnt)
+    # a zero multiplier is not applied
+    return values * mult if mult != 0 else values
+
+
+def _layer_entry(u2d, values):
+    """Record of one layer that gives USG-T values (float64): the record of
+    the single-precision u2d when USG-T reads values from it, otherwise an
+    INTERNAL (or the same external) record of 17 significant digits."""
+    model = u2d.model
+    if model.external_path is None and (
+        u2d.how == "constant"
+        or (
+            u2d.how == "internal"
+            and (u2d.format.array_free_format or u2d.locat is not None)
+        )
+    ):
+        entry = u2d.get_file_entry()
+        if np.array_equal(_read_real8(entry, u2d.shape), np.ravel(values)):
+            return entry
+    how = u2d.how if u2d.how in ("external", "openclose") else "internal"
+    return Util2d(
+        model,
+        u2d.shape,
+        np.float64,
+        np.reshape(values, u2d.shape),
+        name=u2d.name,
+        iprn=u2d.iprn,
+        ext_filename=u2d.ext_filename,
+        locat=u2d.locat,
+        how=how,
+        array_free_format=u2d.format.array_free_format,
+    ).get_file_entry()
+
+
+def _real8_entry(pkg, key):
+    """File entry of array key of pkg, layer by layer. A layer with a copy
+    whose array has not changed since the copy was set is written from the
+    copy; a layer changed in place is written from its single-precision
+    values (the copy is replaced by them); a layer without a copy is
+    written as stored."""
+    attr = getattr(pkg, key)
+    u2ds = attr.util_2ds if isinstance(attr, Util3d) else [attr]
+    copies = pkg._real8.get(key)
+    refs = pkg._real8_ref.get(key)
+    entries = []
+    for k, u2d in enumerate(u2ds):
+        values = copies[k] if copies is not None and k < len(copies) else None
+        if values is None:
+            entries.append(u2d.get_file_entry())
+            continue
+        array = u2d.array
+        if not np.array_equal(refs[k], array):
+            values = copies[k] = array.astype(np.float64)
+            refs[k] = array
+        entries.append(_layer_entry(u2d, values))
+    return "".join(entries)
 
 
 def _trtoss_array(trtoss, nper, exact=True):

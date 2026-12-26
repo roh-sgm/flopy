@@ -16,6 +16,7 @@ from ..utils.utils_def import (
     get_util2d_shape_for_layer,
 )
 from .mfusg import MfUsg
+from .mfusgdpf import MfUsgDpf
 
 
 class MfUsgDpt(Package):
@@ -104,6 +105,16 @@ class MfUsgDpt(Package):
         initial concentration in the immobile domain of each component:
         the mcomp mobile components, then the imcomp immobile components
         (USG-T order). A scalar is used for every component.
+        With BAS DPIN or DPIO, USG-T reads CONCIM in double precision
+        (U1DREL8 by layer, also on structured grids) and it is stored as
+        float64 (create the BAS package first): a scalar that is not exact
+        in single precision is written as INTERNAL, CONSTANT and the
+        multiplier being read as REAL; REAL*8 binary records on a negative
+        unit are loaded (without the multiplier) and written back as text,
+        ``(BINARY)`` on a positive unit or with OPEN/CLOSE raises
+        ValueError on load, and binary output raises NotImplementedError
+        before the file is opened. Writing warns when the stored precision
+        no longer follows DPIN/DPIO.
     sd_mass_tr : bool, (default is False)
         SD_MASS_TR option (species-dependent mass transfer rate): ddtr
         (DDTTR) is then not written and ddtrsd (DDTTRSD) is written for each
@@ -451,9 +462,10 @@ class MfUsgDpt(Package):
                     )
 
         # mobile components, then immobile components (GWT2DPTU1AR loop
-        # ICOMP = 1..NTCOMP)
+        # ICOMP = 1..NTCOMP); read with U1DREL8 when BAS has DPIN or DPIO
+        concim_dtype = MfUsgDpf._hnewim_dtype(model)
         self.concim = [
-            Util3d(model, (nlay, nrow, ncol), np.float32, value, name="concim")
+            Util3d(model, (nlay, nrow, ncol), concim_dtype, value, name="concim")
             for value in concim
         ]
 
@@ -1116,6 +1128,19 @@ class MfUsgDpt(Package):
         # species loop over every component, mobile then immobile (364-634):
         # SPTLRCTIM, ADSORBIM, FLICHIM, ZODRWIM, ZODRSIM, ZODRAWIM, FODRWIM,
         # FODRSIM, FODRAWIM, DDTTRSD (mobile only), CONCIM
+        dtype = np.dtype(MfUsgDpf._hnewim_dtype(self.parent))
+        if any(
+            np.dtype(u2d.dtype) != dtype
+            for u3d in self.concim[: mcomp + imcomp]
+            for u2d in u3d.util_2ds
+        ):
+            active = dtype == np.float64
+            notes.append(
+                f"MfUsgDpt: concim is stored in {'single' if active else 'double'} "
+                f"precision but BAS DPIN/DPIO is {'' if active else 'not '}active "
+                f"(USG-T reads it in {'double' if active else 'single'} "
+                "precision): written as stored"
+            )
         immobile_data = False
         for icomp in range(mcomp + imcomp):
             n_entries = len(entries)
@@ -1320,8 +1345,19 @@ class MfUsgDpt(Package):
         )
         nparent = cls._sptlrctim_nparent(model)
 
-        def read(name, dtype=np.float32):
-            return cls._load_prop_arrays(f_obj, model, nlay, dtype, name, ext_unit_dict)
+        def read(name, dtype=np.float32, **u1drel8):
+            load = MfUsgDpf._load_prop_arrays if u1drel8 else cls._load_prop_arrays
+            return load(f_obj, model, nlay, dtype, name, ext_unit_dict, **u1drel8)
+
+        # CONCIM: U1DREL8 by layer in both grids with DPIN or DPIO (binary
+        # data only through a negative unit, without the multiplier)
+        concim_dtype = MfUsgDpf._hnewim_dtype(model, ext_unit_dict)
+        concim_flags = {}
+        if concim_dtype == np.float64:
+            concim_flags = {
+                "binary_multiplier": False,
+                "binary_negative_unit_only": True,
+            }
 
         # ICBUNDIM: IF(IC_BNDIM_FLG.EQ.0)
         if kwargs["icbndimflg"] == 0:
@@ -1386,7 +1422,7 @@ class MfUsgDpt(Package):
             # DDTTRSD: IF(ISD_MASS_TR.EQ.1.AND.ICOMP.LE.MCOMPT) (590-600)
             if kwargs["sd_mass_tr"] and icomp < mcomp:
                 ddtrsd[icomp] = read("ddtrsd")
-            concim.append(read("concim"))
+            concim.append(read("concim", concim_dtype, **concim_flags))
 
         kwargs.update(species)
         kwargs["concim"] = concim

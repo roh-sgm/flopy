@@ -25,7 +25,9 @@ from ._usgt_list import (
 )
 from .mfusg import MfUsg
 from .mfusgcln import MfUsgCln
+from .mfusgdis import _stofrac_word
 from .mfusgdisu import _connection_array_size
+from .mfusgdpf import MfUsgDpf
 
 # item 1 option words (glo2btnu1.f lines 64-141)
 _OPTION_WORDS = (
@@ -142,7 +144,18 @@ class MfUsgBct(Package):
         initial concentration of each contaminant species
     imconc : float or list of imcomp values, required when imcomp > 0
         initial concentration of each immobile component (keyword argument);
-        a scalar is used for every immobile component
+        a scalar is used for every immobile component.
+        With BAS DPIN or DPIO, USG-T reads CONC and IMCONC in double
+        precision (U2DREL8, or U1DREL8 on DISU grids) and they are stored
+        as float64 (create the BAS package first): a scalar that is not
+        exact in single precision is written as INTERNAL, CONSTANT and the
+        multiplier being read as REAL; REAL*8 binary records are loaded
+        and written back as text, and binary output raises
+        NotImplementedError before the file is opened. Writing warns when
+        the stored precision no longer follows DPIN/DPIO. HTCONDW, RHOW and
+        HTCAPW (item 1c) are written with 3 digits when USG-T reads the
+        same REAL value from them, otherwise with the shortest text that it
+        does.
     extension : string
         mbegwunf  : flow imbalance information
         mbegwunt  : transport mass imbalance information
@@ -773,12 +786,15 @@ class MfUsgBct(Package):
                 model, nlay, np.float32, blangaw, "blangaw", nspec
             )
 
-        self.conc = self.mcomp_arrays(model, nlay, np.float32, conc, "conc", mcomp)
+        # CONC and IMCONC are read with U1DREL8/U2DREL8 when BAS has DPIN or
+        # DPIO (glo2btnu1.f :1450, :2015); checked again by write_file
+        conc_dtype = MfUsgDpf._hnewim_dtype(model)
+        self.conc = self.mcomp_arrays(model, nlay, conc_dtype, conc, "conc", mcomp)
 
         if self.imcomp > 0:
             imconc = kwargs["imconc"]
             self.imconc = self.mcomp_arrays(
-                model, nlay, np.float32, imconc, "imconc", imcomp
+                model, nlay, conc_dtype, imconc, "imconc", imcomp
             )
 
         # counts the arrays above were built for; checked again by write_file
@@ -1372,6 +1388,24 @@ class MfUsgBct(Package):
                 f"{msg}; rebuild or reload the BCT package instead of "
                 "changing the counts afterwards"
             )
+        # CONC and IMCONC: precision against BAS DPIN/DPIO, and the records
+        # Util2d refuses for double precision (binary, CONSTANT not REAL)
+        dtype = np.dtype(MfUsgDpf._hnewim_dtype(self.parent))
+        for name in ("conc", "imconc"):
+            u2ds = [u2d for comp in getattr(self, name, None) or [] for u2d in comp]
+            if any(np.dtype(u2d.dtype) != dtype for u2d in u2ds):
+                active = dtype == np.float64
+                warnings.warn(
+                    f"BCT {name} is stored in "
+                    f"{'single' if active else 'double'} precision but BAS "
+                    f"DPIN/DPIO is {'' if active else 'not '}active (USG-T "
+                    f"reads it in {'double' if active else 'single'} "
+                    "precision): written as stored",
+                    UserWarning,
+                    stacklevel=3,
+                )
+            for u2d in u2ds:
+                u2d.check_real_fields()
 
     def _counts_mismatch(self):
         """Describe a difference between the counts the arrays were built
@@ -1552,6 +1586,15 @@ class MfUsgBct(Package):
         return irxncb, reactions, amwcomp
 
     @staticmethod
+    def _heat_word(value):
+        """Item 1c value (REAL, read list-directed): 3 digits when USG-T reads
+        the same REAL from them, otherwise the shortest text that it does."""
+        text = f"{value:9.2e}"
+        if np.float32(text) == np.float32(value):
+            return text
+        return f"{_stofrac_word(value):>9s}"
+
+    @staticmethod
     def _write_array(f_obj, arr):
         """Write a list-of-Util2d (per layer) or a single Util3d/Util2d."""
         if isinstance(arr, list):
@@ -1628,7 +1671,13 @@ class MfUsgBct(Package):
 
         # Item 1c: IHEAT == 1
         if self.iheat == 1:
-            f_obj.write(f" {self.htcondw:9.2e} {self.rhow:9.2e} {self.htcapw:9.2e}\n")
+            f_obj.write(
+                "".join(
+                    f" {self._heat_word(v)}"
+                    for v in (self.htcondw, self.rhow, self.htcapw)
+                )
+                + "\n"
+            )
 
         # Items 1d - 1h: A-W_ADSORB zones and map (iarea_fn = 5 or ikawi_fn = 4),
         # SIGMA_RT (ikawi_fn = 3) and area tables (iarea_fn = 5); iarea_fn = 3
@@ -2281,15 +2330,30 @@ class MfUsgBct(Package):
                     f_obj, model, nlay, np.float32, "fodraw", ext_unit_dict
                 )
 
-            # item 20 CONC (IMCONC for an immobile component)
-            if icomp < mcomp:
-                conc[icomp] = cls._load_prop_arrays(
-                    f_obj, model, nlay, np.float32, "conc", ext_unit_dict
+            # item 20 CONC (IMCONC for an immobile component); with BAS DPIN or
+            # DPIO read with U2DREL8 (structured) or U1DREL8 (DISU: binary
+            # data only through a negative unit, without the multiplier)
+            name = "conc" if icomp < mcomp else "imconc"
+            dtype = MfUsgDpf._hnewim_dtype(model, ext_unit_dict)
+            if dtype == np.float64 and not model.structured:
+                values = MfUsgDpf._load_prop_arrays(
+                    f_obj,
+                    model,
+                    nlay,
+                    dtype,
+                    name,
+                    ext_unit_dict,
+                    binary_multiplier=False,
+                    binary_negative_unit_only=True,
                 )
             else:
-                imconc[icomp - mcomp] = cls._load_prop_arrays(
-                    f_obj, model, nlay, np.float32, "imconc", ext_unit_dict
+                values = cls._load_prop_arrays(
+                    f_obj, model, nlay, dtype, name, ext_unit_dict
                 )
+            if icomp < mcomp:
+                conc[icomp] = values
+            else:
+                imconc[icomp - mcomp] = values
 
         if kwargs["imcomp"] > 0:
             kwargs["imconc"] = imconc
