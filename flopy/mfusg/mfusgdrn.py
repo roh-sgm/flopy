@@ -10,6 +10,10 @@ from ..utils import MfList
 from ..utils.recarray_utils import create_empty_recarray
 from ..utils.utils_def import get_unitnumber_from_ext_unit_dict
 from ._usgt_list import (
+    fixed_disu_list_lines,
+    fixed_header_words,
+    fixed_int_text,
+    load_is_free,
     read_disu_stress_lists,
     read_list_parameters,
     read_parameter_header,
@@ -145,6 +149,25 @@ class MfUsgDrn(ModflowDrn):
         nper = self.parent.nper
         n_base = len(self.get_default_dtype(structured=self.parent.structured).names)
 
+        if not self.parent.free_format_input:
+            # MXACTD IDRNCB '(2I10)', options from column 21
+            # (gwf2drn7u1.f:43-44); records built before the file is opened
+            line = fixed_int_text(self.stress_period_data.mxact)
+            line += fixed_int_text(self.ipakcb)
+            for opt in self.options:
+                line += f" {opt}"
+            lines = fixed_disu_list_lines(
+                self.stress_period_data,
+                nper,
+                ("elev", "cond"),
+                self.dtype.names[n_base:],
+                True,
+            )
+            with open(self.fn_path, "w") as f:
+                f.write(f"{self.heading}\n{line}\n")
+                f.write("".join(f"{ln}\n" for ln in lines))
+            return
+
         with open(self.fn_path, "w") as f:
             f.write(f"{self.heading}\n")
 
@@ -215,7 +238,11 @@ class MfUsgDrn(ModflowDrn):
         line, npar = read_parameter_header(f, line)
 
         # Parse header: MXACTD IDRNCB [AUX varname ...]
-        tokens = line.split()
+        free = load_is_free(model, ext_unit_dict)
+        if free:
+            tokens = line.split()
+        else:
+            tokens = fixed_header_words(line, 2, "DRN")
         ipakcb = int(tokens[1]) if len(tokens) > 1 else 0
         options = []
         aux_names = []
@@ -234,11 +261,21 @@ class MfUsgDrn(ModflowDrn):
             dtype = Package.add_to_dtype(dtype, aux_names, np.float32)
 
         sfac_columns = cls._get_sfac_columns()
+        # rows by columns in fixed format (None: free format)
+        nfixed = None if free else len(cls.get_default_dtype(structured=False).names)
         params = read_list_parameters(
-            f, npar, dtype, model, sfac_columns, ext_unit_dict
+            f, npar, dtype, model, sfac_columns, ext_unit_dict, nfixed
         )
         spd, _ = read_disu_stress_lists(
-            f, model, nper, dtype, sfac_columns, sfac_columns, params, ext_unit_dict
+            f,
+            model,
+            nper,
+            dtype,
+            sfac_columns,
+            sfac_columns,
+            params,
+            ext_unit_dict,
+            nfixed,
         )
 
         unitnumber, filenames = get_unitnumber_from_ext_unit_dict(

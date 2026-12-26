@@ -35,7 +35,13 @@ import numpy as np
 
 from ..pakbase import Package
 from ..utils.recarray_utils import create_empty_recarray
-from .mfusg import MfUsg
+from ._usgt_list import (
+    fixed_int_text,
+    fixed_real_text,
+    fixed_real_value,
+    load_is_free,
+)
+from .mfusg import MfUsg, _fixed_ints
 
 # Property names ordered exactly as USG-T reads/writes them.
 _PROPS = ("hk", "vka", "ss", "sy", "ddftr", "por")
@@ -52,6 +58,13 @@ def _next_data_line(fobj):
         s = line.strip()
         if s:
             return s
+
+
+def _next_fixed_line(fobj):
+    """Return the next line from *fobj* without its line end, or ``None``
+    at EOF."""
+    line = fobj.readline()
+    return line.rstrip("\r\n") if line else None
 
 
 class MfUsgTvm(Package):
@@ -217,36 +230,50 @@ class MfUsgTvm(Package):
         nper = self.parent.nper
         transport = self._has_transport()
         active_props = self._PROPS if transport else self._PROPS[:-1]
+        fixed = not self.parent.free_format_input
+
+        # Item 1: global interpolation controls
+        names = [
+            "tvmlogbasehk",
+            "tvmlogbasevka",
+            "tvmlogbasess",
+            "tvmlogbasesy",
+            "tvmddftr",
+        ]
+        if transport:
+            names.append("tvmlogbasepor")
+        bases = [getattr(self, n) for n in names]
+        if fixed:
+            # (I10,6F10.0) with BCT, (I10,5F10.0) without (tvmu2.f:109-121)
+            lines = [
+                fixed_int_text(self.itvmprint)
+                + "".join(fixed_real_text(b, n) for b, n in zip(bases, names))
+            ]
+        else:
+            lines = [f"{self.itvmprint:10d}" + "".join(f"{b:10g}" for b in bases)]
+
+        # nper + 1 SP boundaries
+        for ibnd in range(nper + 1):
+            sp = self.stress_period_data.get(ibnd, {})
+            counts = [len(sp.get(p, [])) for p in active_props]
+            lines.append(
+                "".join(f"{n:10d}" for n in counts) + f"    {self._sp_label(ibnd)}"
+            )
+            for prop in active_props:
+                for row in sp.get(prop, []):
+                    node_1based = int(row["node"]) + 1
+                    value = float(row["value"])
+                    if fixed:
+                        # (I10,F10.0) rows (tvmu2.f:346-347 and the like)
+                        lines.append(
+                            fixed_int_text(node_1based) + fixed_real_text(value, prop)
+                        )
+                    else:
+                        lines.append(f"{node_1based:10d}  {value:13.6g}")
 
         with open(self.fn_path, "w") as f:
             f.write(f"{self.heading}\n")
-
-            # Item 1: global interpolation controls
-            bases = [
-                self.tvmlogbasehk,
-                self.tvmlogbasevka,
-                self.tvmlogbasess,
-                self.tvmlogbasesy,
-                self.tvmddftr,
-            ]
-            if transport:
-                bases.append(self.tvmlogbasepor)
-            f.write(f"{self.itvmprint:10d}")
-            for b in bases:
-                f.write(f"{b:10g}")
-            f.write("\n")
-
-            # nper + 1 SP boundaries
-            for ibnd in range(nper + 1):
-                sp = self.stress_period_data.get(ibnd, {})
-                counts = [len(sp.get(p, [])) for p in active_props]
-                f.write("".join(f"{n:10d}" for n in counts))
-                f.write(f"    {self._sp_label(ibnd)}\n")
-                for prop in active_props:
-                    for row in sp.get(prop, []):
-                        node_1based = int(row["node"]) + 1
-                        value = float(row["value"])
-                        f.write(f"{node_1based:10d}  {value:13.6g}\n")
+            f.write("".join(f"{line}\n" for line in lines))
 
     # ------------------------------------------------------------------
     # load
@@ -287,6 +314,7 @@ class MfUsgTvm(Package):
 
         if nper is None:
             nper = model.nper
+        fixed = not load_is_free(model, ext_unit_dict)
 
         openfile = not hasattr(f, "read")
         if openfile:
@@ -303,13 +331,22 @@ class MfUsgTvm(Package):
 
             # Item 1: global header
             # Filter to contiguous numeric tokens; stop at first non-numeric.
-            num_tokens: list[str] = []
-            for tok in line.split():
-                try:
-                    float(tok)
-                    num_tokens.append(tok)
-                except ValueError:
-                    break
+            num_tokens: list = []
+            if fixed:
+                # (I10,6F10.0) with BCT, (I10,5F10.0) without (tvmu2.f:109-121)
+                text = line.rstrip("\r\n")
+                nbases = 6 if model.get_package("BCT") is not None else 5
+                num_tokens = _fixed_ints(text, 1, "TVM item 1") + [
+                    fixed_real_value(text[10 * k : 10 * k + 10])
+                    for k in range(1, nbases + 1)
+                ]
+            else:
+                for tok in line.split():
+                    try:
+                        float(tok)
+                        num_tokens.append(tok)
+                    except ValueError:
+                        break
 
             if len(num_tokens) < 6:
                 raise ValueError(
@@ -331,18 +368,25 @@ class MfUsgTvm(Package):
 
             # Read nper + 1 SP boundaries
             stress_period_data: dict[int, dict] = {}
+            # Fixed format reads every record with a FORMAT, so a blank line
+            # is a record of blank (zero) fields
+            next_line = _next_fixed_line if fixed else _next_data_line
             for ibnd in range(nper + 1):
-                hdr = _next_data_line(f)
+                hdr = next_line(f)
                 if hdr is None:
                     break  # file ends before all boundaries — tolerate
 
                 # Parse up to n_sp_fields integers; ignore trailing label text
                 counts: list[int] = []
-                for tok in hdr.split()[:n_sp_fields]:
-                    try:
-                        counts.append(int(tok))
-                    except ValueError:
-                        break
+                if fixed:
+                    # (6I10) with BCT, (5I10) without (tvmu2.f:281-298)
+                    counts = _fixed_ints(hdr, n_sp_fields, "TVM counts")
+                else:
+                    for tok in hdr.split()[:n_sp_fields]:
+                        try:
+                            counts.append(int(tok))
+                        except ValueError:
+                            break
                 # Pad with zeros if fewer fields than expected
                 counts.extend([0] * (n_sp_fields - len(counts)))
 
@@ -352,12 +396,17 @@ class MfUsgTvm(Package):
                         continue
                     arr = create_empty_recarray(n, cls._DTYPE)
                     for i in range(n):
-                        rec = _next_data_line(f)
+                        rec = next_line(f)
                         if rec is None:
                             raise EOFError(
                                 f"TVM boundary {ibnd}, property '{prop}': "
                                 f"expected {n} records but file ended early."
                             )
+                        if fixed:
+                            # (I10,F10.0) rows (tvmu2.f:346-347 and the like)
+                            arr[i]["node"] = _fixed_ints(rec, 1, "TVM row")[0] - 1
+                            arr[i]["value"] = fixed_real_value(rec[10:20])
+                            continue
                         toks = rec.split()
                         arr[i]["node"] = int(toks[0]) - 1  # 1-based → 0-based
                         arr[i]["value"] = float(toks[1])

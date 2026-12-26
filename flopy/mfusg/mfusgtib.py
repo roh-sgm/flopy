@@ -40,6 +40,7 @@ import io
 import numpy as np
 
 from ..pakbase import Package
+from ._usgt_list import fixed_int_text, load_is_free
 from ._usgt_returnflow import read_u1dint_list, write_u1dint_list
 from .mfusg import MfUsg
 
@@ -49,6 +50,12 @@ _SPD_KEYS = ("ib0", "ib1", "ibm1", "icb0", "icb1", "icbm1")
 def _fmt_num(v):
     """Format a float so it reloads exactly (repr round-trips Python floats)."""
     return repr(float(v))
+
+
+def _fmt_node(n1, fixed):
+    """Cell number of a TIB record: I10 in fixed format (glo2basu1.f:3801-3803,
+    :4037-4039), with the option word read free from column 11."""
+    return fixed_int_text(n1) if fixed else f" {n1}"
 
 
 class MfUsgTib(Package):
@@ -287,6 +294,7 @@ class MfUsgTib(Package):
         transport = getattr(self.parent, "bct", None) is not None
         ncomp = int(getattr(self.parent.bct, "mcomp", 0)) if transport else 0
         spd = self.stress_period_data or {}
+        fixed = not self.parent.free_format_input
 
         for kper in range(self.parent.nper):
             sp = spd.get(kper, {})
@@ -297,47 +305,48 @@ class MfUsgTib(Package):
             icb1 = sp.get("icb1", [])
             icbm1 = sp.get("icbm1", [])
 
+            counts = [len(ib0), len(ib1), len(ibm1)]
             if transport:
-                f.write(
-                    f" {len(ib0)} {len(ib1)} {len(ibm1)}"
-                    f" {len(icb0)} {len(icb1)} {len(icbm1)}\n"
-                )
+                counts += [len(icb0), len(icb1), len(icbm1)]
+            if fixed:
+                # (6I10) with BCT, (3I10) without (glo2basu1.f:3748-3753)
+                f.write("".join(fixed_int_text(n) for n in counts) + "\n")
             else:
-                f.write(f" {len(ib0)} {len(ib1)} {len(ibm1)}\n")
+                f.write("".join(f" {n}" for n in counts) + "\n")
 
             if len(ib0) > 0:
                 write_u1dint_list(f, [int(n) + 1 for n in ib0])
             for node, head in ib1:
-                f.write(self._fmt_head_record(node, head))
+                f.write(self._fmt_head_record(node, head, fixed))
             for node, head in ibm1:
-                f.write(self._fmt_head_record(node, head))
+                f.write(self._fmt_head_record(node, head, fixed))
 
             if transport:
                 if len(icb0) > 0:
                     write_u1dint_list(f, [int(n) + 1 for n in icb0])
                 for node, conc in icb1:
-                    f.write(self._fmt_conc_record(node, conc))
+                    f.write(self._fmt_conc_record(node, conc, fixed))
                 for node, conc in icbm1:
-                    f.write(self._fmt_conc_record(node, conc))
+                    f.write(self._fmt_conc_record(node, conc, fixed))
 
     @staticmethod
-    def _fmt_head_record(node, head):
-        n1 = int(node) + 1
+    def _fmt_head_record(node, head, fixed=False):
+        n1 = _fmt_node(int(node) + 1, fixed)
         if head is None:
-            return f" {n1}\n"
+            return f"{n1}\n"
         if isinstance(head, str):
-            return f" {n1} {head}\n"
-        return f" {n1} HEAD {_fmt_num(head)}\n"
+            return f"{n1} {head}\n"
+        return f"{n1} HEAD {_fmt_num(head)}\n"
 
     @staticmethod
-    def _fmt_conc_record(node, conc):
-        n1 = int(node) + 1
+    def _fmt_conc_record(node, conc, fixed=False):
+        n1 = _fmt_node(int(node) + 1, fixed)
         if conc is None:
-            return f" {n1}\n"
+            return f"{n1}\n"
         if isinstance(conc, str):
-            return f" {n1} {conc}\n"
+            return f"{n1} {conc}\n"
         vals = " ".join(_fmt_num(c) for c in conc)
-        return f" {n1} CONC {vals}\n"
+        return f"{n1} CONC {vals}\n"
 
     # ------------------------------------------------------------------ #
     # Loading
@@ -381,7 +390,9 @@ class MfUsgTib(Package):
         stress_period_data = None
         if parse:
             try:
-                stress_period_data = cls._parse_semantic(lines, model)
+                stress_period_data = cls._parse_semantic(
+                    lines, model, not load_is_free(model, ext_unit_dict)
+                )
             except (NotImplementedError, ValueError, IndexError) as e:
                 if model.verbose:
                     print(f"  TIB semantic parse failed ({e}); keeping raw round-trip.")
@@ -414,7 +425,7 @@ class MfUsgTib(Package):
         )
 
     @classmethod
-    def _parse_semantic(cls, lines, model):
+    def _parse_semantic(cls, lines, model, fixed):
         """Parse raw TIB lines into semantic 0-based ``stress_period_data``.
 
         Raises on any unsupported construct or inconsistency so ``load`` can
@@ -438,7 +449,16 @@ class MfUsgTib(Package):
                     "header(s); expected one block per stress period. "
                     "(load(parse=True) falls back to the raw round-trip.)"
                 )
-            toks = header.split()
+            if fixed:
+                # (6I10) with BCT, (3I10) without (glo2basu1.f:3748-3753);
+                # blanks in a field are ignored and a blank field is 0
+                text = header.rstrip("\n")
+                toks = [
+                    text[10 * k : 10 * k + 10].replace(" ", "") or "0"
+                    for k in range(6 if transport else 3)
+                ]
+            else:
+                toks = header.split()
             if transport:
                 if len(toks) < 6:
                     raise ValueError(
@@ -461,9 +481,9 @@ class MfUsgTib(Package):
                     [v - 1 for v in read_u1dint_list(fh, nib0)], dtype=int
                 )
             if nib1 > 0:
-                sp["ib1"] = [cls._read_head_record(fh) for _ in range(nib1)]
+                sp["ib1"] = [cls._read_head_record(fh, fixed) for _ in range(nib1)]
             if nibm1 > 0:
-                sp["ibm1"] = [cls._read_head_record(fh) for _ in range(nibm1)]
+                sp["ibm1"] = [cls._read_head_record(fh, fixed) for _ in range(nibm1)]
             if transport:
                 if nicb0 > 0:
                     sp["icb0"] = np.array(
@@ -471,11 +491,11 @@ class MfUsgTib(Package):
                     )
                 if nicb1 > 0:
                     sp["icb1"] = [
-                        cls._read_conc_record(fh, ncomp) for _ in range(nicb1)
+                        cls._read_conc_record(fh, ncomp, fixed) for _ in range(nicb1)
                     ]
                 if nicbm1 > 0:
                     sp["icbm1"] = [
-                        cls._read_conc_record(fh, ncomp) for _ in range(nicbm1)
+                        cls._read_conc_record(fh, ncomp, fixed) for _ in range(nicbm1)
                     ]
             if sp:
                 out[kper] = sp
@@ -488,11 +508,20 @@ class MfUsgTib(Package):
         return out
 
     @staticmethod
-    def _read_head_record(fh):
+    def _record_tokens(line, fixed):
+        """Tokens of a TIB cell record. In fixed format the cell number is
+        read I10 from columns 1-10 and the options free from column 11
+        (glo2basu1.f:3801-3815, :4037-4054)."""
+        if not fixed:
+            return line.split()
+        return [line[:10].replace(" ", "")] + line[10:].split()
+
+    @staticmethod
+    def _read_head_record(fh, fixed=False):
         line = fh.readline()
         if not line:
             raise ValueError("Unexpected EOF reading a TIB head record.")
-        toks = line.split()
+        toks = MfUsgTib._record_tokens(line, fixed)
         node = int(toks[0]) - 1
         if len(toks) == 1:
             return (node, None)
@@ -504,11 +533,11 @@ class MfUsgTib(Package):
         raise NotImplementedError(f"Unsupported TIB head option: {toks[1]!r}.")
 
     @staticmethod
-    def _read_conc_record(fh, ncomp):
+    def _read_conc_record(fh, ncomp, fixed=False):
         line = fh.readline()
         if not line:
             raise ValueError("Unexpected EOF reading a TIB conc record.")
-        toks = line.split()
+        toks = MfUsgTib._record_tokens(line, fixed)
         node = int(toks[0]) - 1
         if len(toks) == 1:
             return (node, None)

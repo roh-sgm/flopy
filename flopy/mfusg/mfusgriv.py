@@ -12,6 +12,10 @@ from ..utils import MfList
 from ..utils.recarray_utils import create_empty_recarray
 from ..utils.utils_def import get_unitnumber_from_ext_unit_dict
 from ._usgt_list import (
+    fixed_disu_list_lines,
+    fixed_header_words,
+    fixed_int_text,
+    load_is_free,
     read_disu_stress_lists,
     read_list_parameters,
     read_parameter_header,
@@ -66,6 +70,9 @@ class MfUsgRiv(ModflowRiv):
     not declared (the former undeclared trailing column) is rejected on
     write; a variable declared as ``AUX IRCH`` (any case) is an ordinary AUX
     variable and is kept.
+
+    In fixed format (no FREE in BAS6) a comment line (``#``) before an ITMP
+    record, which USG-T skips, is not accepted on load.
 
     Examples
     --------
@@ -222,6 +229,25 @@ class MfUsgRiv(ModflowRiv):
         # AUX values are read in the order of the declarations
         aux_fields = [fields[d.casefold()] for d in declared]
 
+        if not self.parent.free_format_input:
+            # MXACTR IRIVCB '(2I10)', options from column 21
+            # (gwf2riv7u1.f:42-43); records built before the file is opened
+            line = fixed_int_text(self.stress_period_data.mxact)
+            line += fixed_int_text(self.ipakcb)
+            for opt in self.options:
+                line += f" {opt}"
+            lines = fixed_disu_list_lines(
+                self.stress_period_data,
+                nper,
+                ("stage", "cond", "rbot"),
+                aux_fields,
+                True,
+            )
+            with open(self.fn_path, "w") as f:
+                f.write(f"{self.heading}\n{line}\n")
+                f.write("".join(f"{ln}\n" for ln in lines))
+            return
+
         with open(self.fn_path, "w") as f:
             f.write(f"{self.heading}\n")
 
@@ -293,7 +319,11 @@ class MfUsgRiv(ModflowRiv):
         line, npar = read_parameter_header(f, line)
 
         # Parse header: MXACTR IRIVCB [options] (GWF2RIV7U1AR)
-        tokens = line.split()
+        free = load_is_free(model, ext_unit_dict)
+        if free:
+            tokens = line.split()
+        else:
+            tokens = fixed_header_words(line, 2, "RIV")
         if len(tokens) == 1:
             # The record ends after MXACTR: URWORD returns a blank word for
             # IRIVCB, which USG-T reads as 0. MXACTR must still be one integer
@@ -320,16 +350,28 @@ class MfUsgRiv(ModflowRiv):
 
         n_base = len(cls.get_default_dtype(structured=model.structured).names)
         n_expected = n_base + len(aux_names)
+        # rows by columns in fixed format (None: free format)
+        nfixed = None if free else n_base
 
         sfac_columns = cls._get_sfac_columns()
         params = read_list_parameters(
-            f, npar, dtype, model, sfac_columns, ext_unit_dict
+            f, npar, dtype, model, sfac_columns, ext_unit_dict, nfixed
         )
         spd, max_values = read_disu_stress_lists(
-            f, model, nper, dtype, sfac_columns, sfac_columns, params, ext_unit_dict
+            f,
+            model,
+            nper,
+            dtype,
+            sfac_columns,
+            sfac_columns,
+            params,
+            ext_unit_dict,
+            nfixed,
         )
         # USG-T (ULSTRDU) does not read values after the AUX values; only the
-        # rows read from this file are seen, not those of OPEN/CLOSE or EXTERNAL
+        # rows read from this file are seen, not those of OPEN/CLOSE or EXTERNAL.
+        # In fixed format max_values is 0: the rows are read by columns and
+        # text in the columns USG-T does not read is reported by the reader
         if max_values > n_expected:
             warn(
                 "MfUsgRiv.load: values after node, stage, cond, rbot and the "

@@ -17,8 +17,29 @@ from ..utils.utils_def import (
     get_util2d_shape_for_layer,
     type_from_iterable,
 )
+from ._usgt_list import (
+    fixed_int_text,
+    fixed_int_value,
+    fixed_real_text,
+    fixed_real_value,
+)
 from .mfusg import MfUsg
+from .mfusgcln import MfUsgCln
 from .mfusgdisu import _connection_array_size
+
+# item 1 option words (glo2btnu1.f lines 64-141)
+_OPTION_WORDS = (
+    "MULTIFILE",
+    "TIMEWEIGHT",
+    "CHAINDECAY",
+    "SPATIALREACT",
+    "SOLUBILITY",
+    "VARIABLE_SOLUBILITY",
+    "ONLY_SATADSORB",
+    "A-W_ADSORB",
+    "WRITE_GWMASS",
+    "REACTION1",
+)
 
 
 class MfUsgBct(Package):
@@ -189,9 +210,13 @@ class MfUsgBct(Package):
     - In fixed format (no FREE in BAS6) USG-T only adds IMCOMP to the
       number of components in the free-format branch, so the immobile
       arrays would not be read: imcomp > 0 with fixed format raises
-      NotImplementedError. On load this uses the model's current
-      ``free_format_input``; MfUsg.load reads BCT before BAS6, so for a
-      fixed-format model the check fails when the BCT file is written.
+      NotImplementedError. On load with ``ext_unit_dict`` the format is
+      the one of the BAS6 file of the name file (MfUsg.load reads BCT
+      before BAS6), else the model's ``free_format_input``.
+    - In fixed format item 1a takes columns 1-190 (glo2btnu1.f line 174)
+      and USG-T reads only the first option word after them (lines
+      64-141): writing two or more option words raises ValueError, and on
+      load an option word after the first one is not loaded (UserWarning).
 
     The zero-order and first-order decay arrays follow the USG-T 2.8.1
     readers: ``izod=1`` zodrw; ``izod=2`` zodrs and ``izod=3`` zodrw and
@@ -1184,16 +1209,18 @@ class MfUsgBct(Package):
                 f"{self.izod:3d} {self.ifod:3d} {self.ifmbc:3d} {self.iheat:3d} "
                 f"{self.imcomp:3d} {self.idispcln:3d} {self.nseqitr:3d} "
             )
-        else:
-            text = (
-                f" {self.itrnsp:9d} {self.ipakcb:9d}"
-                f" {self.mcomp:9d} {self.icbndflg:9d} "
-                f"{self.itvd:9d} {self.iadsorb:9d} {self.ict:9d} {self.cinact:9.2e} "
-                f"{self.ciclose:9.2e} {self.idisp:9d}"
-                f" {self.ixdisp:9d} {self.diffnc:9.2e} "
-                f"{self.izod:9d} {self.ifod:9d} {self.ifmbc:9d} {self.iheat:9d} "
-                f"{self.imcomp:9d} {self.idispcln:9d} {self.nseqitr:9d} "
-            )
+        else:  # FORMAT 2, 7I10,2F10.3,2I10,F10.3,7I10 (glo2btnu1.f line 174)
+            ints = (self.itrnsp, self.ipakcb, self.mcomp, self.icbndflg)
+            ints += (self.itvd, self.iadsorb, self.ict)
+            text = "".join(fixed_int_text(v) for v in ints)
+            text += fixed_real_text(self.cinact, "cinact")
+            # CICLOSE is DOUBLE PRECISION (gmodules.f line 283)
+            text += fixed_real_text(self.ciclose, "ciclose", double=True)
+            text += fixed_int_text(self.idisp) + fixed_int_text(self.ixdisp)
+            text += fixed_real_text(self.diffnc, "diffnc")
+            ints = (self.izod, self.ifod, self.ifmbc, self.iheat, self.imcomp)
+            ints += (self.idispcln, self.nseqitr)
+            text += "".join(fixed_int_text(v) for v in ints) + " "
         return text + self.options + "\n"
 
     def _check_write(self):
@@ -1220,7 +1247,23 @@ class MfUsgBct(Package):
                     f"BCT {word}: the option word is set when the package is "
                     "built; build a new MfUsgBct to change reaction1 or solubility"
                 )
-        if self.reaction1 or self.solubility == 2:
+        if not self.parent.free_format_input:
+            for name in ("cinact", "ciclose", "diffnc"):
+                if not np.isfinite(getattr(self, name)):
+                    raise ValueError(
+                        f"BCT {name}={getattr(self, name)}: FloPy does not write "
+                        "a value that is not finite in a fixed-format field"
+                    )
+            words = [w for w in self.options.split() if w in _OPTION_WORDS]
+            if len(words) > 1:
+                raise ValueError(
+                    "BCT item 1: in fixed format the 19 fields take columns 1 "
+                    "to 190 and USG-T reads only the first option word after "
+                    "them (the option loop of glo2btnu1.f lines 64-141 ends at "
+                    f"column 200), so {' '.join(words[1:])} would not be read"
+                )
+        # in fixed format the rule above keeps item 1 to one option word
+        if self.parent.free_format_input and (self.reaction1 or self.solubility == 2):
             line = self._item1_text()
             words, read = line.split(), self._record1_words(line)
             if len(read) < len(words):
@@ -1450,12 +1493,12 @@ class MfUsgBct(Package):
         f_obj.write(self.amwcomp.get_file_entry())
 
     @classmethod
-    def _load_reactions(cls, f_obj, model, ntcomp, ext_unit_dict):
+    def _load_reactions(cls, f_obj, model, ntcomp, ext_unit_dict, free):
         """Read the REACTION1 block: (irxncb, reactions, amwcomp). AKRXN,
         NPARTL and NPARTR are list-directed reads of one value (gwt2rxnu1.f
         lines 79, 85 and 93); data USG-T 2.8.1 stops on raise ValueError."""
         line = f_obj.readline()
-        if model.free_format_input:  # URWORD: blank, comma or tab ends a word
+        if free:  # URWORD: blank, comma or tab ends a word
             t = [w for w in re.split(r"[ ,\t\r\n]+", line) if w]
             irxncb = int(t[0]) if t else 0
             nrxn = int(t[1]) if len(t) > 1 else 0
@@ -1563,15 +1606,18 @@ class MfUsgBct(Package):
                 stacklevel=2,
             )
 
+        # Item 1a: ITRNSP IPAKCB MCOMP ICBNDFLG ITVD IADSORB ICT CINACT CICLOSE
+        # IDISP IXDISP DIFFNC IZOD IFOD IFMBC IHEAT IMCOMP IDISPCLN NSEQITR IRCHCONC,
+        # built before the file is opened (opening truncates it)
+        item1 = self._item1_text()
+
         # Open file for writing
         close_on_exit = f is None
         f_obj = open(self.fn_path, "w") if f is None else f
 
-        # Item 1a: ITRNSP IPAKCB MCOMP ICBNDFLG ITVD IADSORB ICT CINACT CICLOSE
-        # IDISP IXDISP DIFFNC IZOD IFOD IFMBC IHEAT IMCOMP IDISPCLN NSEQITR IRCHCONC
         f_obj.write(f"{self.heading}\n")
 
-        f_obj.write(self._item1_text())
+        f_obj.write(item1)
 
         # Item 1b: mbegwunf mbegwunt mbeclnunf mbeclnunt (unit_number indices 2-5)
         if self.ifmbc:
@@ -1810,44 +1856,78 @@ class MfUsgBct(Package):
         while line.startswith("#"):
             line = f_obj.readline().upper()
 
+        # IFREFM: BCT is loaded before BAS6 by MfUsg.load
+        free = MfUsgCln._is_free(model, ext_unit_dict)
+
         # URWORD ends a word at a blank, a comma or a tab (utl7u1.f)
         t = [w for w in re.split(r"[ ,\t\r\n]+", line) if w]
         kwargs = {}
 
         # item 1a
-        vars = {
-            "itrnsp": int,
-            "ibctcb": int,
-            "mcomp": int,
-            "icbndflg": int,
-            "itvd": int,
-            "iadsorb": int,
-            "ict": int,
-            "cinact": float,
-            "ciclose": float,
-            "idisp": int,
-            "ixdisp": int,
-            "diffnc": float,
-        }
+        if not free:
+            # FORMAT 2, 7I10,2F10.3,2I10,F10.3,7I10 (glo2btnu1.f line 174)
+            names = (
+                "itrnsp ibctcb mcomp icbndflg itvd iadsorb ict cinact ciclose "
+                "idisp ixdisp diffnc izod ifod ifmbc iheat imcomp idispcln nseqitr"
+            ).split()
+            cols = line.rstrip("\r\n").ljust(190)
+            try:
+                for k, name in enumerate(names):
+                    text = cols[10 * k : 10 * k + 10]
+                    if name in ("cinact", "ciclose", "diffnc"):
+                        kwargs[name] = fixed_real_value(text, 3)
+                    else:
+                        kwargs[name] = fixed_int_value(text, f"BCT item 1a {name}")
+            except ValueError:
+                f_obj.close()
+                raise
+            # only the first option word after column 190 is read: the
+            # option loop ends at column 200 (glo2btnu1.f lines 64-141)
+            iopt = [i for i, w in enumerate(t) if w in _OPTION_WORDS]
+            for word in [t[i] for i in iopt[1:]]:
+                warnings.warn(
+                    f"BCT item 1: {word} after column 197 is not read by USG-T "
+                    "in fixed format, where only the first option word after "
+                    "column 190 is read (glo2btnu1.f lines 64-141); the file "
+                    "is loaded without it",
+                    UserWarning,
+                )
+            if len(iopt) > 1:
+                t = t[: iopt[1]]
+        else:
+            vars = {
+                "itrnsp": int,
+                "ibctcb": int,
+                "mcomp": int,
+                "icbndflg": int,
+                "itvd": int,
+                "iadsorb": int,
+                "ict": int,
+                "cinact": float,
+                "ciclose": float,
+                "idisp": int,
+                "ixdisp": int,
+                "diffnc": float,
+            }
 
-        for i, (v, c) in enumerate(vars.items()):
-            kwargs[v] = c(t[i].strip())
+            for i, (v, c) in enumerate(vars.items()):
+                kwargs[v] = c(t[i].strip())
+
+            vars = {
+                "izod": int,
+                "ifod": int,
+                "ifmbc": int,
+                "iheat": int,
+                "imcomp": int,
+                "idispcln": int,
+                "nseqitr": int,
+            }
+
+            for i, (v, c) in enumerate(vars.items()):
+                kwargs[v] = type_from_iterable(t, index=12 + i, _type=c, default_val=0)
 
         ibctcb = kwargs.pop("ibctcb")  # extract raw, rename to match constructor
         kwargs["ipakcb"] = ibctcb
-
-        vars = {
-            "izod": int,
-            "ifod": int,
-            "ifmbc": int,
-            "iheat": int,
-            "imcomp": int,
-            "idispcln": int,
-            "nseqitr": int,
-        }
-
-        for i, (v, c) in enumerate(vars.items()):
-            kwargs[v] = type_from_iterable(t, index=12 + i, _type=c, default_val=0)
 
         # item 1a - options
         if "TIMEWEIGHT" in t:
@@ -1913,7 +1993,7 @@ class MfUsgBct(Package):
             cls._check_counts(
                 kwargs["mcomp"],
                 kwargs["imcomp"],
-                model.free_format_input,
+                free,
                 kwargs["aw_adsorb"],
             )
             if kwargs["aw_adsorb"]:
@@ -1926,13 +2006,24 @@ class MfUsgBct(Package):
         mbegwunf, mbegwunt, mbeclnunf, mbeclnunt = 0, 0, 0, 0
         if kwargs["ifmbc"] != 0:
             line = f_obj.readline().upper()
-            t = line.split()
-            mbegwunf, mbegwunt, mbeclnunf, mbeclnunt = (
-                int(t[0]),
-                int(t[1]),
-                int(t[2]),
-                int(t[3]),
-            )
+            if free:
+                t = line.split()
+                mbegwunf, mbegwunt, mbeclnunf, mbeclnunt = (
+                    int(t[0]),
+                    int(t[1]),
+                    int(t[2]),
+                    int(t[3]),
+                )
+            else:  # four I10 fields of FORMAT 2 (glo2btnu1.f lines 364-365)
+                cols = line.rstrip("\r\n").ljust(40)
+                try:
+                    mbegwunf, mbegwunt, mbeclnunf, mbeclnunt = (
+                        fixed_int_value(cols[10 * k : 10 * k + 10], "BCT item 1b")
+                        for k in range(4)
+                    )
+                except ValueError:
+                    f_obj.close()
+                    raise
 
         # item 1c iheat == 1
         if kwargs["iheat"]:
@@ -1975,7 +2066,7 @@ class MfUsgBct(Package):
             ntcomp = kwargs["mcomp"] + kwargs["iheat"] + kwargs["imcomp"]
             try:
                 irxncb, kwargs["reactions"], kwargs["amwcomp"] = cls._load_reactions(
-                    f_obj, model, ntcomp, ext_unit_dict
+                    f_obj, model, ntcomp, ext_unit_dict, free
                 )
             except (ValueError, NotImplementedError):
                 f_obj.close()

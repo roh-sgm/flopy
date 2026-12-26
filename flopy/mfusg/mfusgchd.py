@@ -9,6 +9,10 @@ from ..pakbase import Package
 from ..utils import MfList
 from ..utils.recarray_utils import create_empty_recarray
 from ._usgt_list import (
+    fixed_disu_list_lines,
+    fixed_header_words,
+    fixed_int_text,
+    load_is_free,
     read_disu_stress_lists,
     read_list_parameters,
     read_parameter_header,
@@ -137,6 +141,24 @@ class MfUsgChd(ModflowChd):
         nper = self.parent.nper
         n_base = len(self.get_default_dtype(structured=self.parent.structured).names)
 
+        if not self.parent.free_format_input:
+            # MXACTC '(I10)', options from column 11 (gwf2chd7u1.f:35-36);
+            # records built before the file is opened
+            line = fixed_int_text(self.stress_period_data.mxact)
+            for opt in self.options:
+                line += f" {opt}"
+            lines = fixed_disu_list_lines(
+                self.stress_period_data,
+                nper,
+                ("shead", "ehead"),
+                self.dtype.names[n_base:],
+                False,
+            )
+            with open(self.fn_path, "w") as f:
+                f.write(f"{self.heading}\n{line}\n")
+                f.write("".join(f"{ln}\n" for ln in lines))
+            return
+
         with open(self.fn_path, "w") as f:
             f.write(f"{self.heading}\n")
 
@@ -207,7 +229,11 @@ class MfUsgChd(ModflowChd):
         line, npar = read_parameter_header(f, line)
 
         # Parse header: MXACTC [AUX varname ...]
-        tokens = line.split()
+        free = load_is_free(model, ext_unit_dict)
+        if free:
+            tokens = line.split()
+        else:
+            tokens = fixed_header_words(line, 1, "CHD")
         options = []
         aux_names = []
         i = 1
@@ -225,11 +251,21 @@ class MfUsgChd(ModflowChd):
             dtype = Package.add_to_dtype(dtype, aux_names, np.float32)
 
         sfac_columns = cls._get_sfac_columns()
+        # rows by columns in fixed format (None: free format)
+        nfixed = None if free else len(cls.get_default_dtype(structured=False).names)
         params = read_list_parameters(
-            f, npar, dtype, model, sfac_columns, ext_unit_dict
+            f, npar, dtype, model, sfac_columns, ext_unit_dict, nfixed
         )
         spd, _ = read_disu_stress_lists(
-            f, model, nper, dtype, sfac_columns, sfac_columns, params, ext_unit_dict
+            f,
+            model,
+            nper,
+            dtype,
+            sfac_columns,
+            sfac_columns,
+            params,
+            ext_unit_dict,
+            nfixed,
         )
 
         unitnumber = None

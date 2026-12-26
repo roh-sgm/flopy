@@ -18,12 +18,127 @@ values are already final (SFAC applied on read), so no control records are
 produced on output.
 """
 
+import math
 import os
+import warnings
 
 import numpy as np
 
 from ..utils.flopy_io import line_parse, ulstrd
 from ..utils.recarray_utils import create_empty_recarray
+
+
+def load_is_free(model, ext_unit_dict):
+    """Free format (FREE in BAS6) for a package being loaded: from the loaded
+    BAS6 package, else from the BAS6 file of the name file, else
+    ``model.free_format_input``. ``MfUsg.load`` may load a package before
+    BAS6, and ``load_only`` may leave BAS6 out."""
+    from .mfusgcln import MfUsgCln
+
+    return MfUsgCln._is_free(model, ext_unit_dict)
+
+
+def fixed_int_text(value, width=10):
+    """Right-justified integer for an Iw field of a fixed-format record."""
+    from .mfusgbcf import _fortran_int_field
+
+    return _fortran_int_field(value, width)
+
+
+def fixed_int_value(text, who):
+    """Value of an Iw field of a fixed-format record: blanks ignored, an
+    empty field is 0. Python digit separators (``0_0``) are rejected: USG-T
+    does not read them."""
+    from .mfusg import _fixed_field
+
+    if "_" in text:
+        raise ValueError(f"{who}: invalid fixed-format field {text!r}")
+    return _fixed_field(text, None, who)
+
+
+def fixed_real_value(text, decimals=0):
+    """Value of a Fortran Fw.d field of a fixed-format record (F10.0 when
+    ``decimals`` is 0, F10.3 when it is 3): blanks ignored, an empty field is
+    0, and without a decimal point the last ``decimals`` digits are
+    fractional."""
+    from .mfusgbcf import _read_fixed_real
+
+    return _read_fixed_real(text, decimals)
+
+
+def fixed_real_text(value, name, width=10, double=False):
+    """Right-justified text of at most ``width`` characters for a real field
+    of a fixed-format record, with a decimal point in the mantissa and an
+    exponent letter when there is an exponent.
+
+    When ``double`` is true, the first text found (fewest digits) that reads
+    back as the same double-precision value is used if it fits; otherwise,
+    the shortest text that reads back as the same single-precision value.
+    When no text of ``width`` characters keeps the single-precision value,
+    the closest one is written and a UserWarning names the field. A value
+    that is not finite raises ValueError, and so does a value beyond the
+    single-precision range when ``double`` is false. USG-T stores these
+    fields as REAL; rejecting such a value is a FloPy choice, since USG-T
+    stops with it in some fields and runs with an infinite value in others.
+
+    Limits: a text whose exponent has no letter (1.23457-4) is never written,
+    so some values that such a text would keep exactly lose digits and warn;
+    when no text is exact, the text written is not always the closest one
+    (a positional text without decimals is not tried).
+    """
+    from .mfusgbcf import _fortran_real_field, _read_fixed_real
+
+    value = float(value)
+    if not math.isfinite(value):
+        raise ValueError(f"{name}={value} cannot be written in a fixed-format field")
+    if not double:
+        with np.errstate(over="ignore"):
+            if not np.isfinite(np.float32(value)):
+                raise ValueError(
+                    f"{name}={value} is beyond the single-precision range of "
+                    "a USG-T REAL field"
+                )
+    if double:
+        for digits in range(1, 18):
+            mantissa, exponent = f"{value:.{digits - 1}E}".split("E")
+            for text in (f"{value:.{digits}G}", f"{mantissa}E{exponent}"):
+                if "E" not in text and "." not in text:
+                    text += "."
+                if len(text) <= width and _read_fixed_real(text) == value:
+                    return text.rjust(width)
+    try:
+        return _fortran_real_field(value, width)
+    except ValueError:
+        pass
+    # exponent without leading zeros (E-5), most digits first
+    fitting = []
+    for digits in range(width, 0, -1):
+        mantissa, exponent = f"{value:.{digits - 1}E}".split("E")
+        if "." not in mantissa:
+            mantissa += "."
+        text = f"{mantissa}E{int(exponent)}"
+        if len(text) <= width:
+            fitting.append(text)
+    # positional without the leading zero (.001234567)
+    candidates = list(fitting)
+    for decimals in range(1, width):
+        positional = f"{value:.{decimals}f}"
+        if positional.startswith(("0.", "-0.")):
+            positional = positional.replace("0.", ".", 1)
+        if len(positional) <= width:
+            candidates.append(positional)
+    target = np.float32(value)
+    exact = [t for t in candidates if np.float32(_read_fixed_real(t)) == target]
+    if exact:
+        return min(exact, key=len).rjust(width)
+    text = min(candidates, key=lambda t: abs(_read_fixed_real(t) - value))
+    warnings.warn(
+        f"{name}={value!r} loses digits in a {width}-column fixed-format "
+        f"field: written as {text}",
+        UserWarning,
+        stacklevel=3,
+    )
+    return text.rjust(width)
 
 
 def parse_open_close(line):
@@ -163,14 +278,134 @@ def read_parameter_header(f, line):
     return line, 0
 
 
-def read_list_parameters(f, npar, dtype, model, sfac_columns, ext_unit_dict=None):
+def fixed_header_words(line, nint, package):
+    """Words of item 2 of a USG-T list package in fixed format: ``nint`` I10
+    fields (MXACT, and IxxxCB when ``nint`` is 2; a blank field is 0), then
+    the option words from column 10*nint+1 (gwf2chd7u1.f:35-36,
+    gwf2drn7u1.f:43-44, gwf2ghb7u1.f:44-45, gwf2riv7u1.f:42-43)."""
+    from .mfusg import _fixed_ints
+
+    words = [str(v) for v in _fixed_ints(line, nint, package)]
+    return words + line[10 * nint :].split()
+
+
+def _read_fixed_rows(f, nlist, dtype, model, sfac_columns, nfixed, ext_unit_dict):
+    """Rows of a USG-T list on an unstructured grid in fixed format (ULSTRDU,
+    utl7u1.f 2.8.1:503-591).
+
+    The EXTERNAL, OPEN/CLOSE and SFAC records are read as ``ulstrd`` reads
+    them. Each row is read as READ(LINE,'(I10,9F10.0)') for the ``nfixed``
+    fields of the dtype (the node included), and the AUX values as words from
+    column 10*(nfixed+2)+1 (LLOC=10*NREAD1+1, :567-569 and :586-591). Text
+    in the 20 columns before that column is not read by USG-T: it is not
+    loaded and a UserWarning is issued.
+
+    Limit: AUX values are read with Python ``float``, so an AUX value with a
+    D exponent (1.5D0), which USG-T reads, raises ValueError.
+    """
+    from .mfusg import _fixed_ints
+
+    source, to_close = f, None
+    line = f.readline()
+    tok = line.split()
+    kw = tok[0].upper() if tok else ""
+    if kw == "EXTERNAL":
+        unit = int(tok[1])
+        if ext_unit_dict is None or unit not in ext_unit_dict:
+            raise OSError(f"Could not find a file for unit {unit}")
+        source = ext_unit_dict[unit].filehandle
+        line = source.readline()
+    elif kw == "OPEN/CLOSE":
+        fname = os.path.join(model.model_ws, _open_close_filename(line))
+        source = to_close = open(fname, "r")
+        line = source.readline()
+    try:
+        tok = line.split()
+        sfac = 1.0
+        if tok and tok[0].upper() == "SFAC":
+            sfac = float(tok[1])
+            line = source.readline()
+
+        rows = create_empty_recarray(nlist, dtype, default_value=0.0)
+        names = dtype.names
+        start = 10 * (nfixed + 2)
+        unread = False
+        for i in range(nlist):
+            if i != 0:
+                line = source.readline()
+            line = line.rstrip("\r\n")
+            rows[names[0]][i] = _fixed_ints(line, 1, "list row")[0]
+            for k in range(1, nfixed):
+                rows[names[k]][i] = fixed_real_value(line[10 * k : 10 * k + 10])
+            unread = unread or line[10 * nfixed : start].strip() != ""
+            for name, word in zip(names[nfixed:], line_parse(line[start:])):
+                rows[name][i] = float(word)
+    finally:
+        if to_close is not None:
+            to_close.close()
+
+    for column in sfac_columns:
+        rows[column] *= sfac
+    if unread:
+        warnings.warn(
+            f"columns {10 * nfixed + 1}-{start} of a fixed-format list row are "
+            "not read by USG-T; their values were not loaded",
+            UserWarning,
+            stacklevel=3,
+        )
+    return rows
+
+
+def _fixed_aux_text(value, name):
+    """Shortest word that reads back as the single-precision AUX value."""
+    value = np.float32(value)
+    if not np.isfinite(value):
+        raise ValueError(f"{name}={value} cannot be written in a fixed-format list")
+    return str(value)
+
+
+def fixed_disu_list_lines(spd, nper, fields, aux_fields, write_np):
+    """Stress-period records of a USG-T list package on an unstructured grid
+    in fixed format, without line ends.
+
+    ITMP is an I10 field, followed by NP = 0 in an I10 field when
+    ``write_np`` is true; ITMP = -1 reuses the previous rows. Each row is the
+    node in I10, ``fields`` in 10 columns each (read as F10.0), and, when
+    there are ``aux_fields``, 20 blank columns and the AUX values as words
+    (ULSTRDU reads them from column 10*NREAD1+1, utl7u1.f 2.8.1:567-591).
+    A value that is not finite raises ValueError.
+    """
+    np_text = fixed_int_text(0) if write_np else ""
+    lines = []
+    for kper in range(nper):
+        if kper in spd.data:
+            kdata = spd[kper]
+            itmp = fixed_int_text(len(kdata))
+            lines.append(f"{itmp}{np_text}    Stress Period {kper + 1}")
+            for rec in kdata:
+                row = fixed_int_text(int(rec["node"]) + 1)
+                row += "".join(fixed_real_text(rec[n], n) for n in fields)
+                if aux_fields:
+                    row += " " * 20
+                    row += " ".join(_fixed_aux_text(rec[n], n) for n in aux_fields)
+                lines.append(row)
+        else:
+            lines.append(f"{fixed_int_text(-1)}{np_text}    Stress Period {kper + 1}")
+    return lines
+
+
+def read_list_parameters(
+    f, npar, dtype, model, sfac_columns, ext_unit_dict=None, nfixed=None
+):
     """Parameter definitions of a USG-T list package on an unstructured grid
     (UPARLSTRP and UINSRP, parutl7.f 2.8.1:554-760).
 
     Each definition is ``PARNAM PARTYP Parval NLST [INSTANCES NUMINST]``,
     followed by NLST rows, or by an instance name and NLST rows for each
-    instance. The rows are read with ``ulstrd`` and the package SFAC columns:
-    USG-T reads them with ULSTRDU, which applies SFAC there too.
+    instance. The rows are read with ``ulstrd`` and the package SFAC columns
+    (by columns in fixed format, with the first ``nfixed`` fields of the
+    dtype fixed): USG-T reads them with ULSTRDU, which applies SFAC there too
+    (parutl7.f has no free/fixed branch of its own).
 
     Returns ``{name: (parval, {instance: recarray})}`` with lower-case names;
     a parameter without instances has the single instance ``None``. Node
@@ -185,8 +420,13 @@ def read_list_parameters(f, npar, dtype, model, sfac_columns, ext_unit_dict=None
         instances = {}
         for _ in range(max(ninst, 1)):
             iname = _parameter_word(f.readline())[0] if ninst else None
-            rows = create_empty_recarray(nlst, dtype, default_value=0.0)
-            rows = ulstrd(f, nlst, rows, model, sfac_columns, ext_unit_dict)
+            if nfixed is None:
+                rows = create_empty_recarray(nlst, dtype, default_value=0.0)
+                rows = ulstrd(f, nlst, rows, model, sfac_columns, ext_unit_dict)
+            else:
+                rows = _read_fixed_rows(
+                    f, nlst, dtype, model, sfac_columns, nfixed, ext_unit_dict
+                )
             rows["node"] -= 1
             instances[iname] = rows
         params[name] = (float(tok[1]), instances)
@@ -210,7 +450,15 @@ class _InlineValueCounter:
 
 
 def read_disu_stress_lists(
-    f, model, nper, dtype, sfac_columns, par_columns, params=None, ext_unit_dict=None
+    f,
+    model,
+    nper,
+    dtype,
+    sfac_columns,
+    par_columns,
+    params=None,
+    ext_unit_dict=None,
+    nfixed=None,
 ):
     """Stress-period lists of a USG-T list package on an unstructured grid
     (GWF2CHD7U1RP, GWF2DRN7U1RP, GWF2GHB7U1RP and GWF2RIV7U1RP with ULSTRDU
@@ -219,6 +467,8 @@ def read_disu_stress_lists(
     Each period starts with ``ITMP`` (``ITMP NP`` when the package defines
     parameters). The ITMP > 0 rows are read with ``ulstrd`` (EXTERNAL,
     OPEN/CLOSE and SFAC); ITMP < 0 reuses the previous non-parameter rows.
+    In fixed format ITMP and NP are I10 fields and the rows are read by
+    columns, with the first ``nfixed`` fields of the dtype fixed.
     Then NP lines ``Pname [Iname]`` activate parameters: their rows, with
     ``par_columns`` multiplied by the parameter value (the PVAL value when the
     model has one), follow the non-parameter rows. The definitions in
@@ -227,8 +477,11 @@ def read_disu_stress_lists(
     Returns ``(spd, max_values)``: ``spd`` maps each period to its recarray (a
     period with ITMP < 0, no earlier rows and no parameter is left out), and
     ``max_values`` is the largest number of values found on a row read from
-    ``f`` itself (rows from OPEN/CLOSE files or EXTERNAL units are not seen).
+    ``f`` itself (rows from OPEN/CLOSE files or EXTERNAL units are not seen;
+    0 in fixed format, where the rows are read by columns).
     """
+    from .mfusg import _fixed_ints
+
     counter = _InlineValueCounter(f)
     pval = model.mfpar.pval
     spd = {}
@@ -237,12 +490,24 @@ def read_disu_stress_lists(
         line = f.readline()
         if not line:
             break
-        tok = line.split()
-        itmp = int(tok[0])
-        npar = int(tok[1]) if params else 0
+        if nfixed is None:
+            tok = line.split()
+            itmp = int(tok[0])
+            npar = int(tok[1]) if params else 0
+        else:
+            # '(2I10)' ITMP NP with parameters, '(I10)' ITMP without
+            ints = _fixed_ints(line, 2 if params else 1, "ITMP")
+            itmp, npar = ints[0], ints[1] if params else 0
         if itmp > 0:
-            rows = create_empty_recarray(itmp, dtype, default_value=0.0)
-            current = ulstrd(counter, itmp, rows, model, sfac_columns, ext_unit_dict)
+            if nfixed is None:
+                rows = create_empty_recarray(itmp, dtype, default_value=0.0)
+                current = ulstrd(
+                    counter, itmp, rows, model, sfac_columns, ext_unit_dict
+                )
+            else:
+                current = _read_fixed_rows(
+                    f, itmp, dtype, model, sfac_columns, nfixed, ext_unit_dict
+                )
             current["node"] -= 1
         elif itmp == 0:
             current = create_empty_recarray(0, dtype, default_value=0.0)

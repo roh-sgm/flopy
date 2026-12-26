@@ -8,8 +8,10 @@ import numpy as np
 
 from ..pakbase import Package
 from ..utils import MfList
+from ..utils.flopy_io import ulstrd
 from ..utils.recarray_utils import create_empty_recarray
-from .mfusg import MfUsg
+from ._usgt_list import fixed_int_text, fixed_real_text, load_is_free
+from .mfusg import MfUsg, _fixed_ints
 
 
 class MfUsgPcb(Package):
@@ -179,14 +181,59 @@ class MfUsgPcb(Package):
                 verbose=self.parent.verbose,
                 level=1,
             )
+        fixed = not self.parent.free_format_input
+        if fixed:
+            periods = self._fixed_periods()
         f_pcb = open(self.fn_path, "w")
         f_pcb.write(f"{self.heading}\n")
         f_pcb.write(f"{self.stress_period_data.mxact:10d}{self.ipakcb:10d}")
         for option in self.options:
             f_pcb.write(f"  {option}")
         f_pcb.write("\n")
-        self.stress_period_data.write_transient(f_pcb)
+        if fixed:
+            f_pcb.write("".join(periods))
+        else:
+            self.stress_period_data.write_transient(f_pcb)
         f_pcb.close()
+
+    def _fixed_periods(self):
+        """Stress-period text of a fixed-format PCB file, built before the
+        file is opened so that a value that cannot be written fails first.
+
+        ITMP as written by MfList (columns 1-10, gwt2bndsu1.f:1394-1395); each
+        row has its integers in I10 fields and its reals in 10-column fields
+        read F10.0 (ULSTRDU '(I10,9F10.0)', utl7u1.f:567-569; ULSTRD for
+        layer, row and column).
+        """
+        spd = self.stress_period_data
+        kpers = sorted(spd.data.keys())
+        out = []
+        for kper in range(max(self.parent.nper, kpers[-1] + 1)):
+            rows = None
+            if kper < kpers[0]:
+                itmp = 0
+            elif kper in spd.data:
+                if spd.vtype[kper] in (int, None):
+                    itmp = spd.data[kper]
+                else:
+                    rows = spd[kper]
+                    itmp = rows.shape[0]
+            else:
+                itmp = -1
+            out.append(f" {itmp:9d} {0:9d} # stress period {kper + 1}\n")
+            if rows is None:
+                continue
+            for rec in rows:
+                fields = []
+                for name in rows.dtype.names:
+                    if name in ("k", "i", "j", "node"):
+                        fields.append(fixed_int_text(rec[name] + 1))
+                    elif np.issubdtype(rows.dtype[name], np.integer):
+                        fields.append(fixed_int_text(rec[name]))
+                    else:
+                        fields.append(fixed_real_text(rec[name], name.lower()))
+                out.append("".join(fields) + "\n")
+        return out
 
     def add_record(self, kper, index, values):
         try:
@@ -276,6 +323,11 @@ class MfUsgPcb(Package):
             )
             model.version = "mfusg"
 
+        if not load_is_free(model, ext_unit_dict):
+            pcb = cls._load_fixed(f, model, nper, ext_unit_dict)
+            if pcb is not None:
+                return pcb
+
         return Package.load(
             f,
             model,
@@ -283,6 +335,86 @@ class MfUsgPcb(Package):
             nper=nper,
             check=check,
             ext_unit_dict=ext_unit_dict,
+        )
+
+    @classmethod
+    def _load_fixed(cls, f, model, nper, ext_unit_dict):
+        """Load a fixed-format PCB file by columns, or return None (file
+        rewound) when it declares parameters.
+
+        MXPCB and IPCBCB are '(2I10)' with the options from column 21
+        (gwt2bndsu1.f:1232-1234) and ITMP is '(I10)' (:1394-1395). The rows
+        are read with all fields as reals, as the F10.0 fields of ULSTRDU
+        (utl7u1.f:567-569), so that ISPEC written as '1.' loads as 1.
+
+        Limit: the reals are read with Python ``float``, so a CONC with a D
+        exponent, an exponent without a letter or a blank inside the number,
+        which USG-T reads, raises ValueError.
+        """
+        openfile = not hasattr(f, "read")
+        if openfile:
+            f = open(f, "r")
+        start = f.tell()
+        line = f.readline()
+        while line.startswith("#"):
+            line = f.readline()
+        if "parameter" in line.lower():
+            if openfile:
+                f.close()
+            else:
+                f.seek(start)
+            return None
+
+        try:
+            line = line.rstrip("\r\n")
+            ipakcb = _fixed_ints(line, 2, "PCB item 1")[1]
+            options = [t.lower() for t in line[20:].split() if t.lower() == "noprint"]
+            if nper is None:
+                nper = model.nper
+            dtype = cls.get_default_dtype(structured=model.structured)
+            real = np.dtype([(name, np.float64) for name in dtype.names])
+            index = ["k", "i", "j"] if model.structured else ["node"]
+
+            stress_period_data = {}
+            current = None
+            for iper in range(nper):
+                line = f.readline()
+                if line == "":
+                    break
+                itmp = _fixed_ints(line, 1, "PCB ITMP")[0]
+                if itmp > 0:
+                    rows = create_empty_recarray(itmp, real)
+                    rows = ulstrd(
+                        f, itmp, rows, model, cls._get_sfac_columns(), ext_unit_dict
+                    )
+                    current = np.array(rows, dtype=dtype).view(np.recarray)
+                    for name in index:
+                        current[name] -= 1
+                elif itmp == 0:
+                    current = None
+                stress_period_data[iper] = itmp if current is None else current.copy()
+        finally:
+            if openfile:
+                f.close()
+
+        unitnumber = None
+        filenames = [None, None]
+        if ext_unit_dict is not None:
+            unitnumber, filenames[0] = model.get_ext_dict_attr(
+                ext_unit_dict, filetype=cls._ftype()
+            )
+            if ipakcb > 0:
+                _, filenames[1] = model.get_ext_dict_attr(ext_unit_dict, unit=ipakcb)
+                model.add_pop_key_list(ipakcb)
+
+        return cls(
+            model,
+            ipakcb=ipakcb,
+            stress_period_data=stress_period_data,
+            dtype=dtype,
+            options=options,
+            unitnumber=unitnumber,
+            filenames=filenames,
         )
 
     @staticmethod
