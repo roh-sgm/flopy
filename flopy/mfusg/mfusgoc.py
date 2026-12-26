@@ -7,6 +7,7 @@ the MfusgOc class as `flopy.mfusg.MfusgOc`.
 import math
 import os
 import re
+import warnings
 from decimal import Decimal, localcontext
 from itertools import pairwise
 from numbers import Real
@@ -190,6 +191,50 @@ def _first_record_words(line):
     return words
 
 
+def _int_field(words, idx, name):
+    """INTEGER field idx of the first OC record words as URWORD reads it: 0
+    when the record ends before it; ValueError for a word that is not an
+    integer (USG-T stops)."""
+    if idx >= len(words):
+        return 0
+    if re.fullmatch(r"[+-]?\d{1,29}", words[idx]) is None:
+        raise ValueError(
+            f"MfUsgOc: {name} {words[idx]!r} on the first OC record is not an "
+            "integer (USG-T stops)"
+        )
+    return int(words[idx])
+
+
+def _has_dpt(model, ext_unit_dict=None):
+    """True when the name file has DPT (IUNIT(30) of USG-T): a DPT package,
+    a DPT entry skipped by load_only, or, while the name file is loaded, a
+    DPT entry not loaded yet."""
+    if model.get_package("DPT") is not None:
+        return True
+    if ext_unit_dict is not None and any(
+        v.filetype == "DPT" for v in ext_unit_dict.values()
+    ):
+        return True
+    return any(ft == "DPT" for ft, _ in model._skipped_nam_entries.values())
+
+
+def _has_cln(model):
+    """True when the model has CLN (INCLN > 0 in USG-T): the flag set by
+    MfUsg.load from the name file, or a CLN package built in memory."""
+    return bool(model.icln) or model.get_package("CLN") is not None
+
+
+def _warn_unreached(option, isp, its, nper, nstp, ats):
+    """Warn when the FASTFORWARD(C) time step is not one of the model's
+    (without ATS the time steps of a period are NSTP)."""
+    if isp < 1 or its < 1 or isp > nper or (not ats and its > nstp[isp - 1]):
+        warnings.warn(
+            f"MfUsgOc: {option} stress period {isp} time step {its} is not a "
+            "time step of the model; USG-T does not reach it",
+            UserWarning,
+        )
+
+
 class _NumericAts:
     """Numeric output control with ATS records (ATS1RP) written as words.
 
@@ -199,8 +244,8 @@ class _NumericAts:
     the defaults, sets DELTAT=PERLEN in steady-state periods and caps DELTAT
     by TIMOT when the record has NPTIMES > 0, which the word form does not
     do. The record NPTIMES only switches TIMOT on or off (in the flow models
-    loaded here its value is not used otherwise; transport and FASTFORWARD
-    use it, and are rejected) and the record NPSTPS is used as
+    loaded here its value is not used otherwise; transport uses it, and
+    is rejected) and the record NPSTPS is used as
     MOD(KSTP,NPSTPS), so a negative value acts as its absolute value. IBOOT
     acts when it is 1 and IBOOTSCALE when it is not 0, and only with
     BOOTSTRAPPING; they become BOOTSTRAP, NOBOOTSTRAP, BOOTSTRAPSCALE and
@@ -237,8 +282,11 @@ class _NumericAts:
     USG-T ends normally with wrong results: a first transient time step
     beyond NPTIMES+1 (TIMOT read out of bounds; the period is not
     simulated) and INCODE < 0 in stress period 1 (IOFLG not set; undefined
-    output, no heads written). Also rejected: fixed format, FASTFORWARD(C),
-    transport, CLN and DPF (not validated).
+    output, no heads written). Also rejected: fixed format, FASTFORWARD(C)
+    with NPTIMES (the TIMOT checks assume a run from time 0), transport,
+    CLN and DPF (not validated). FASTFORWARD(C) without NPTIMES is loaded:
+    USG-T reads one record per stress period, also in the periods it skips
+    (mfusg.f 158-159).
     """
 
     def __init__(self, model, kwargs, words):
@@ -248,9 +296,11 @@ class _NumericAts:
                 "(5F10.3,4I10) is not supported"
             )
         for name in ("FASTFORWARD", "FASTFORWARDC"):
-            if name in words:
+            if name in words and kwargs["nptimes"] > 0:
+                # the TIMOT checks assume a run from time 0
                 raise NotImplementedError(
-                    f"MfUsgOc: numeric OC with ATS records and {name} is not supported"
+                    f"MfUsgOc: numeric OC with ATS records, NPTIMES and {name} "
+                    "is not supported"
                 )
         if model.itrnsp or model.icln or model.idpf:
             raise NotImplementedError(
@@ -508,6 +558,86 @@ class _NumericAts:
             start = end
 
 
+class _NumericFlags:
+    """Numeric output control without ATS written as words.
+
+    USG-T reads one set of flags per simulated time step (GWF2BAS7OC,
+    mfusg.f 503): 4 flags and 4 IOFLG values without transport, 5 flags
+    (ISPCFL) and 6 IOFLG values with it (glo2basu1.f 3584-3598, 3617-3697).
+    INCODE < 0 reuses IOFLG (3610-3614); IHDDFL = 0 writes no head or
+    drawdown (4341) and ISPCFL = 0 no concentration (glo2btnu1.f 4406), so
+    those actions are dropped (the order of the others is kept). ICBCFL = 2
+    makes every later budget compact (IBDOPT = 2, 3606); numeric output
+    control never saves auxiliary data (IAUXSV, 998 and 1460).
+
+    With FASTFORWARD(C), USG-T reads no record up to the fast-forward time
+    step (mfusg.f 279-290); the records go, in order, to the later steps.
+    With FASTFORWARD and FASTFORWARDC to different time steps, the step of
+    FASTFORWARDC decides (GWT2FASTFORWARD runs last and sets IFAST); the
+    heads are still read up to the step of FASTFORWARD, which the word form
+    keeps because both are written as read.
+
+    Rejected: INCODE < 0 in the first record read with IHDDFL (or, with
+    transport, ISPCFL) other than 0 (IOFLG has no value yet, glo2basu1.f
+    976; undefined output; with both 0 no IOFLG value is used) and ICBCFL
+    other than 0 before the first ICBCFL = 2 (the word form cannot
+    represent it).
+    """
+
+    def __init__(self, model, kwargs):
+        self.itrnsp = model.itrnsp
+        self.ioflg = None  # actions of the last IOFLG read
+        self.compact = False
+        self.cbc_before = 0  # first ICBCFL other than 0 before an ICBCFL = 2
+        ff = (kwargs["ispfast"], kwargs["itsfast"])
+        ffc = (kwargs["ispfastc"], kwargs["itsfastc"])
+        self.target = None  # (period, time step) of the fast-forward
+        if kwargs.get("fastforwardc"):
+            self.target = ffc
+        elif kwargs.get("fastforward"):
+            self.target = ff
+
+    def skipped(self, kper, kstp):
+        """True for a time step up to the fast-forward step (no record)."""
+        return self.target is not None and (kper + 1, kstp + 1) <= self.target
+
+    def flags(self, kper, kstp, incode, ihddfl, icbcfl, ispcfl):
+        """Check the flags of a time step before they are used."""
+        msg = (
+            "MfUsgOc: numeric OC without ATS, stress period "
+            f"{kper + 1} time step {kstp + 1}: "
+        )
+        uses_ioflg = ihddfl or (self.itrnsp and ispcfl)
+        if incode < 0 and self.ioflg is None and uses_ioflg:
+            raise NotImplementedError(
+                msg + "INCODE < 0 in the first record read reuses IOFLG, "
+                "which USG-T has not set before (undefined output)"
+            )
+        if icbcfl == 2:
+            if self.cbc_before:
+                raise NotImplementedError(
+                    msg + f"ICBCFL = 2 after ICBCFL = {self.cbc_before} in an "
+                    "earlier time step: USG-T writes the earlier budget "
+                    "non-compact and the later ones compact; it reads this, "
+                    "but the word form cannot represent it"
+                )
+            self.compact = True
+        elif icbcfl != 0 and not self.compact and not self.cbc_before:
+            self.cbc_before = icbcfl
+
+    def actions(self, ihddfl, ispcfl, ioflg=None):
+        """Head, drawdown and concentration actions of IOFLG (the new one,
+        or the last one when ioflg is None) that IHDDFL and ISPCFL let
+        USG-T write."""
+        if ioflg is not None:
+            self.ioflg = ioflg
+        return [
+            a
+            for a in self.ioflg or []
+            if ((self.itrnsp and ispcfl) if "CONC" in a.upper() else ihddfl)
+        ]
+
+
 class MfUsgOc(Package):
     """
     MODFLOW USG Transport Output Control (OC) Package Class.
@@ -628,8 +758,8 @@ class MfUsgOc(Package):
     USG-T crashes (NPTIMES in a record without TIMOT), where USG-T ends
     normally with wrong results (a first time step beyond NPTIMES+1, which
     is not simulated; INCODE < 0 in stress period 1, undefined output with
-    no heads written), and for fixed format, FASTFORWARD(C), transport, CLN
-    and DPF. A common NPSTPS of 0 is loaded as no output cadence; in the
+    no heads written), and for fixed format, FASTFORWARD(C) with NPTIMES,
+    transport, CLN and DPF. A common NPSTPS of 0 is loaded as no output cadence; in the
     numeric file USG-T then evaluates MOD(KSTP,0) at every step, also for
     a 0 in a steady-state record. The engine tests of such files pass
     with local macOS arm64 builds and did not end normally on Linux
@@ -637,10 +767,39 @@ class MfUsgOc(Package):
     with a word control on every platform. Not checked with the official
     binary.
 
-    Known limit of numeric output control without ATS (behavior kept as in
-    the upstream code): a time step with INCODE < 0 loses its flags (no
-    output is written for it), IHDDFL = 0 with head flags still writes SAVE
-    HEAD or PRINT HEAD, and ICBCFL = 2 loads as a non-compact budget.
+    Numeric output control without ATS is loaded as USG-T reads it: one
+    record per time step, INCODE < 0 reuses the head, drawdown and
+    concentration flags of the last record that gave them, IHDDFL = 0 writes
+    no head or drawdown action, ISPCFL = 0 (with transport) no concentration
+    action, ICBCFL = 2 loads as COMPACT BUDGET without AUX, and without
+    transport the fifth and later columns are not read. NotImplementedError
+    is raised for INCODE < 0 in the first record read (undefined output in
+    USG-T) and for ICBCFL other than 0 before the first ICBCFL = 2 (the word
+    form cannot represent it). With a BCT file in the name file the first
+    numeric line has ISPCFM and ISPCUN (a word in their place raises
+    ValueError, as USG-T stops); without it they are not read. Fixed format
+    and IXSEC are read as before (not checked).
+
+    FASTFORWARD and FASTFORWARDC are read on the first record only, with the
+    fields USG-T reads: ISPFAST ITSFAST IUGFAST and IUCFAST with CLN;
+    ISPFASTC ITSFASTC IUGFASTC, IUCFASTC with CLN and IUDFASTC with DPT. A
+    missing field is 0 and one that is not an integer raises ValueError.
+    write_file writes them on the first record (on the ATSA line, or as its
+    first words), FASTFORWARD before FASTFORWARDC and before BOOTSTRAPPING.
+    IUDFAST and IUMFASTC are not read by USG-T: write_file warns
+    (UserWarning) and does not write them. FASTFORWARDC with DPT on a
+    structured grid and IUDFASTC > 0 raises NotImplementedError on write
+    (USG-T reads into an array it does not allocate; USG-T 2.8.1 and 2.7.0
+    end with a segmentation fault).
+    Without ATS, USG-T reads no numeric record up to the fast-forward time
+    step: the records go, in order, to the later time steps and the ones
+    left over are not read. With FASTFORWARD and FASTFORWARDC to different
+    time steps, the step of FASTFORWARDC decides which records are not read.
+    A repeated FASTFORWARD(C) keeps the last one, as USG-T. A time step that
+    is not one of the model's (period or step below 1, period above NPER,
+    or, without ATS, step above NSTP) gives a UserWarning on load and on
+    write: USG-T does not reach it.
+    FloPy neither writes nor checks the files FASTFORWARD(C) read.
 
     HCLOSE, BTOL, THETA, AKAPPA, GAMMA, AMOMENTUM, NUMTRACK, BREDUC, RESLIM and
     TRUNCATEDNEWTONCUTOFF actions keep their value as written. FloPy requires
@@ -1084,6 +1243,30 @@ class MfUsgOc(Package):
         """Check the ATS settings before the file is opened; return the ATS
         flag and the TIMOT values (USG-T turns ATS on with ATSA, NPTIMES or
         NPSTPS)."""
+        if (
+            self.fastforwardc
+            and self.iudfastc > 0
+            and _has_dpt(self.parent)
+            and self.parent.get_package("DISU") is None
+        ):
+            raise NotImplementedError(
+                "MfUsgOc: FASTFORWARDC with DPT on a structured grid (DIS) and "
+                "IUDFASTC > 0 is not supported: USG-T reads the immobile "
+                "domain concentrations into an array it allocates only for "
+                "unstructured grids (glo2basu1.f 2380-2385, 2421)"
+            )
+        if self.fastforward and self.iudfast != 0:
+            warnings.warn(
+                f"MfUsgOc: IUDFAST {self.iudfast} is not written: USG-T does "
+                "not read it (IDPF is 0 when the OC file is read)",
+                UserWarning,
+            )
+        if self.fastforwardc and self.iumfastc != 0:
+            warnings.warn(
+                f"MfUsgOc: IUMFASTC {self.iumfastc} is not written: USG-T does "
+                "not read it",
+                UserWarning,
+            )
         for name in ("atsa", "nptimes", "npsteps"):
             value = getattr(self, name)
             if not isinstance(value, (int, np.integer)) or value < 0:
@@ -1091,6 +1274,13 @@ class MfUsgOc(Package):
                     f"MfUsgOc: {name} must be a non-negative integer, got {value!r}"
                 )
         ats = bool(self.atsa or self.nptimes > 0 or self.npsteps > 0)
+        dis = self.parent.get_package("DIS") or self.parent.get_package("DISU")
+        for option, isp, its in (
+            ("FASTFORWARD", self.ispfast, self.itsfast),
+            ("FASTFORWARDC", self.ispfastc, self.itsfastc),
+        ):
+            if getattr(self, option.lower()) and dis is not None:
+                _warn_unreached(option, isp, its, dis.nper, dis.nstp.array, ats)
         timot = []
         if self.timot is not None:
             if np.ndim(self.timot) != 1:
@@ -1157,30 +1347,34 @@ class MfUsgOc(Package):
                 boot += f" {self.iucboot:.0f}"
             if getattr(self.parent, "idpf", 0):
                 boot += f" {self.iudboot:.0f}"
+        # FASTFORWARD(C) is read on the first OC line only (SGWF2BAS7I),
+        # with the fields USG-T reads there
+        icln = _has_cln(self.parent)
+        ff = []
+        if self.fastforward:
+            ff += ["FASTFORWARD", self.ispfast, self.itsfast, self.iugfast]
+            ff += [self.iucfast] if icln else []
+        if self.fastforwardc:
+            ff += ["FASTFORWARDC", self.ispfastc, self.itsfastc, self.iugfastc]
+            ff += [self.iucfastc] if icln else []
+            ff += [self.iudfastc] if _has_dpt(self.parent) else []
+        ff = " ".join(str(w) for w in ff)
         if ats:
             f_oc.write("ATSA ")
             if self.nptimes > 0:
                 f_oc.write(f"NPTIMES {self.nptimes} ")
             if self.npsteps > 0:
                 f_oc.write(f"NPSTPS {self.npsteps} ")
-            f_oc.write(f"{boot}\n")
+            f_oc.write(f"{ff}{boot}\n")
             # TIMOT follows the first record once (PTIMES1RP); repr keeps
             # the DOUBLE value
             for i in range(0, len(timot), 10):
                 f_oc.write(" ".join(repr(t) for t in timot[i : i + 10]) + "\n")
+        elif ff:
+            # FASTFORWARD(C) as the first word: output control by words
+            f_oc.write(f"{ff}{boot}\n")
         elif boot:
             f_oc.write(f"{boot.strip()}\n")
-        if self.fastforward:
-            f_oc.write(
-                f"FASTFORWARD {self.ispfast:3.0f} {self.itsfast:3.0f}"
-                f" {self.iugfast:3.0f} {self.iucfast:3.0f} {self.iudfast:3.0f}\n"
-            )
-        if self.fastforwardc:
-            f_oc.write(
-                f"FASTFORWARDC {self.ispfastc:3.0f} {self.itsfastc:3.0f}"
-                f" {self.iugfastc:3.0f} {self.iucfastc:3.0f} {self.iudfastc:3.0f}"
-                f" {self.iumfastc:3.0f}\n"
-            )
 
         line = f"HEAD PRINT FORMAT {self.ihedfm:3.0f}\n"
         f_oc.write(line)
@@ -1645,8 +1839,13 @@ class MfUsgOc(Package):
                 "as numeric output control and stops; start the first line "
                 "with ATSA"
             )
-        ispcfm = type_from_iterable(lnlst, index=4)
-        ispcun = type_from_iterable(lnlst, index=5)
+        if not numericformat:
+            ispcfm = type_from_iterable(lnlst, index=4)
+            ispcun = type_from_iterable(lnlst, index=5)
+        elif model.get_package("BCT") is not None:
+            # 6 integers with BCT in the name file (glo2basu1.f 1190-1216)
+            ispcfm = _int_field(lnlst, 4, "ISPCFM")
+            ispcun = _int_field(lnlst, 5, "ISPCUN")
         if "ATS" in lnlst or "ATSA" in lnlst:
             kwargs["atsa"] = 1
         if "NPTIMES" in lnlst:
@@ -1655,26 +1854,22 @@ class MfUsgOc(Package):
         if "NPSTPS" in lnlst:
             idx = lnlst.index("NPSTPS")
             kwargs["npsteps"] = int(lnlst[idx + 1])
-        if "FASTFORWARD" in lnlst:
-            idx = lnlst.index("FASTFORWARD")
-            kwargs["ispfast"] = int(lnlst[idx + 1])
-            kwargs["itsfast"] = int(lnlst[idx + 2])
-            kwargs["iugfast"] = int(lnlst[idx + 3])
-            if model.icln:
-                kwargs["iucfast"] = int(lnlst[idx + 4])
-            if model.idpf:
-                kwargs["iudfast"] = int(lnlst[idx + 5])
-        if "FASTFORWARDC" in lnlst:
-            idx = lnlst.index("FASTFORWARDC")
-            kwargs["ispfastc"] = int(lnlst[idx + 1])
-            kwargs["itsfastc"] = int(lnlst[idx + 2])
-            kwargs["iugfastc"] = int(lnlst[idx + 3])
-            if model.icln:
-                kwargs["iucfastc"] = int(lnlst[idx + 4])
-            if model.idpt:
-                kwargs["iudfastc"] = int(lnlst[idx + 5])
-            if model.imdt:
-                kwargs["iumfastc"] = int(lnlst[idx + 5])
+        # the fields USG-T reads (glo2basu1.f 1079-1125): IUDFAST is never
+        # read (IDPF is 0 there) and IUMFASTC is commented out
+        fields = {
+            "FASTFORWARD": ["ispfast", "itsfast", "iugfast"]
+            + (["iucfast"] if _has_cln(model) else []),
+            "FASTFORWARDC": ["ispfastc", "itsfastc", "iugfastc"]
+            + (["iucfastc"] if _has_cln(model) else [])
+            + (["iudfastc"] if _has_dpt(model, ext_unit_dict) else []),
+        }
+        for option, names in fields.items():
+            if option in lnlst:
+                # repeated, the last one is kept (each one is read in turn)
+                idx = len(lnlst) - 1 - lnlst[::-1].index(option)
+                kwargs[option.lower()] = 1
+                for k, name in enumerate(names, 1):
+                    kwargs[name] = _int_field(lnlst, idx + k, f"{option} {name}")
         if "BOOTSTRAPPING" in lnlst:
             idx = lnlst.index("BOOTSTRAPPING")
             kwargs["iugboot"] = int(lnlst[idx + 1])
@@ -1685,6 +1880,10 @@ class MfUsgOc(Package):
         if kwargs["nptimes"] > 0 or kwargs["npsteps"] > 0:
             # USG-T turns ATS on when NPTIMES or NPSTPS is given
             kwargs["atsa"] = 1
+        for option in fields:
+            if kwargs.get(option.lower()):
+                isp, its = (kwargs[name] for name in fields[option][:2])
+                _warn_unreached(option, isp, its, nper, nstp, kwargs["atsa"])
 
         # read numeric formats
         if numericformat:
@@ -1693,6 +1892,8 @@ class MfUsgOc(Package):
                 kwargs["timot"] = _read_timot(f, kwargs["nptimes"])
             if kwargs["atsa"]:
                 atsconv = _NumericAts(model, kwargs, lnlst)
+            else:
+                numflags = _NumericFlags(model, kwargs)
             # process each line
             lines = []
             # Item 3 is read for each time step if adaptive time stepping is not used.
@@ -1701,6 +1902,9 @@ class MfUsgOc(Package):
                 if kwargs["atsa"]:
                     nstp[iperoc] = 1
                 for itsoc in range(nstp[iperoc]):
+                    if not kwargs["atsa"] and numflags.skipped(iperoc, itsoc):
+                        # USG-T reads no record up to the fast-forward step
+                        continue
                     lines = []
                     if kwargs["atsa"]:
                         lines += atsconv.record(f.readline(), iperoc)
@@ -1722,13 +1926,17 @@ class MfUsgOc(Package):
                                 lines += atsconv.head
                             stress_period_data[iperoc, itsoc] = list(lines)
                             continue
-
-                    # new print and save flags are needed if incode is not
-                    #  less than 0.
-                    if incode < 0:
-                        if len(lines) > 0:
+                    else:
+                        numflags.flags(iperoc, itsoc, incode, ihddfl, icbcfl, ispcfl)
+                        if incode < 0:
+                            # USG-T reuses IOFLG; the other flags are read
+                            if ibudfl != 0:
+                                lines.append("PRINT BUDGET")
+                            if icbcfl != 0:
+                                lines.append("SAVE BUDGET")
+                            lines += numflags.actions(ihddfl, ispcfl)
                             stress_period_data[iperoc, itsoc] = list(lines)
-                        continue
+                            continue
                     # set print and save budget flags
                     if ibudfl != 0:
                         lines.append("PRINT BUDGET")
@@ -1803,12 +2011,18 @@ class MfUsgOc(Package):
                         atsconv.head = lines[nbud:]
                         if ihddfl == 0:
                             del lines[nbud:]
+                    else:
+                        lines[nbud:] = numflags.actions(ihddfl, ispcfl, lines[nbud:])
                     stress_period_data[iperoc, itsoc] = list(lines)
             if kwargs["atsa"]:
                 atsconv.finish(kwargs)
                 if atsconv.compact:
                     compact = True
                     kwargs["compact_aux"] = False
+            elif numflags.compact:
+                # IAUXSV is never set by numeric output control
+                compact = True
+                kwargs["compact_aux"] = False
 
         # Output Control Using Words
         else:

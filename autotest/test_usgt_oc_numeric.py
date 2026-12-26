@@ -634,7 +634,13 @@ GUARDS = {
         False,
     ),
     "fixed": (num(), "fixed format", True),
-    "fastforward": (num(" FASTFORWARD 2 0 70"), "FASTFORWARD", False),
+    # FASTFORWARD without NPTIMES loads (test_usgt_oc_noats.py); with TIMOT
+    # it stays rejected
+    "fastforward_nptimes": (
+        num(" NPTIMES 3 FASTFORWARD 2 1 70", TIMOT3, [f"{ATS} 3 2 0 0"] * 3),
+        "FASTFORWARD",
+        False,
+    ),
     # NPTIMES mixed that the words cannot represent. TIMOT 20.000001 is
     # pending in period 2 (NPTIMES off), within TMINAT of its end: USG-T
     # outputs it with the words and not with the numeric file (ATS1AD 3271)
@@ -958,8 +964,8 @@ _NO_ATS_OC = (
     "# OC numeric without ATS (hand)\n 0 0 51 0\n 0 1 1 1\n 0 0 1 0\n"
     " -1 1 0 0\n 1 1 1 1\n 1 0 0 0\n"
 )
-# written by the base f88cc5a8 for _NO_ATS_OC (lines after the first);
-# INCODE < 0 in period 2 loses its flags (upstream behavior, CORE-17)
+# written for _NO_ATS_OC (lines after the first); INCODE < 0 in period 2
+# reuses IOFLG (save head) with IHDDFL 1, IBUDFL 0 and ICBCFL 0
 _NO_ATS_EXPECTED = [
     "HEAD PRINT FORMAT   0",
     "HEAD SAVE UNIT    51",
@@ -967,6 +973,8 @@ _NO_ATS_EXPECTED = [
     "period 1 step 1 ",
     "  PRINT BUDGET",
     "  SAVE BUDGET",
+    "  SAVE HEAD",
+    "period 2 step 1 ",
     "  SAVE HEAD",
     "period 3 step 1 ",
     "  PRINT BUDGET",
@@ -976,8 +984,9 @@ _NO_ATS_EXPECTED = [
 
 
 def test_oc_numeric_no_ats_bytes_unchanged(function_tmpdir):
-    """Control: numeric output control without ATS is written as in the
-    base f88cc5a8 (except the first line, which names the FloPy version)."""
+    """Numeric output control without ATS is written as an earlier FloPy
+    wrote it (except the first line, which names the FloPy version), plus
+    the time step with INCODE < 0, which reuses IOFLG."""
     oc = _load(function_tmpdir, _NO_ATS_OC)
     assert not oc.atsa
     path = function_tmpdir / "out.oc"
@@ -996,9 +1005,10 @@ def test_oc_words_bytes_unchanged(function_tmpdir):
     assert path.read_text().splitlines()[1:] == _WORDS_EXPECTED
 
 
+# USG-T writes "...AT END OF TIME STEP k IN STRESS PERIOD p"
 _BUDGET = re.compile(
     r"VOLUMETRIC BUDGET FOR ENTIRE MODEL AT END OF TIME STEP\s+(\d+),?\s+"
-    r"STRESS PERIOD\s+(\d+)"
+    r"(?:IN\s+)?STRESS PERIOD\s+(\d+)"
 )
 _SAVED = re.compile(
     r"HEAD WILL BE SAVED ON UNIT\s+\d+\s+AT END OF TIME STEP\s+(\d+),?\s+"
@@ -1022,7 +1032,8 @@ def _run(ws):
     lst = (ws / "t.list").read_text(errors="replace")
     return {
         "normal": success and any("normal termination" in b.lower() for b in buff),
-        # last line the engine printed (to say why a run did not end normally)
+        # last line the engine printed; when USG-T writes the error only to
+        # the listing this is the run start line
         "tail": next((b.strip() for b in reversed(buff) if b.strip()), ""),
         "steps": sorted(Counter(_STEP.findall(lst)).items()),
         "hds": (ws / "t.hds").read_bytes() if (ws / "t.hds").exists() else b"",
@@ -1054,6 +1065,8 @@ def _pair(ws, text, periods=_TR * 3, boot=None, nlay=1, bct=False):
     # every case saves heads and budget: absent files must not compare equal
     for out in (a, b):
         assert out["hds"] and out["cbc"] and out["steps"]
+    # lists compared below must not be empty
+    assert a["budgets"] and a["saved"]
     for key in ("steps", "hds", "cbc", "boot", "scaling", "budgets", "saved"):
         assert a[key] == b[key], key
     return a
@@ -1069,8 +1082,9 @@ def test_oc_numeric_ats_engine(function_tmpdir, case):
     ):
         pytest.skip(
             "the hand-written numeric file has NPSTPS 0: USG-T evaluates "
-            "MOD(KSTP,0) in ATS1AD, measured only on macOS arm64 (on x86-64 "
-            "the run stops); test_oc_numeric_ats_npstps0_words checks the "
+            "MOD(KSTP,0) in ATS1AD, measured only on macOS arm64 (did not end "
+            "normally on Linux x86-64; Windows not measured); "
+            "test_oc_numeric_ats_npstps0_words checks the "
             "words on every platform"
         )
     text, periods, _, _ = CASES[case]
@@ -1130,6 +1144,7 @@ def test_oc_numeric_ats_npstps0_words(function_tmpdir, case):
     a, b = _run(control), _run(flopy_ws)
     assert a["normal"] and b["normal"]
     assert a["hds"] and a["cbc"] and a["steps"]
+    assert a["budgets"] and a["saved"]
     for key in ("steps", "hds", "cbc", "budgets", "saved"):
         assert a[key] == b[key], key
 
@@ -1201,7 +1216,7 @@ _REJECTED_ENGINE = {
 @requires_usgt
 @pytest.mark.parametrize("case", list(_REJECTED_ENGINE))
 def test_oc_numeric_ats_rejected_engine(function_tmpdir, case):
-    """Probe of the guards (R-005): the hand-written numeric file and the
+    """Probe of the guards: the hand-written numeric file and the
     hand-written words that would replace it give different results in
     USG-T (heads or budget saved, time steps), except where the guard is
     wider than the defect (nptimes_tmaxat, no time series)."""
@@ -1210,6 +1225,8 @@ def test_oc_numeric_ats_rejected_engine(function_tmpdir, case):
     b = _run(_model(function_tmpdir / "words", words_text, periods))
     assert a["normal"] and b["normal"]
     assert a["hds"] and b["hds"]
+    # lists compared below must not be empty
+    assert a["steps"] and b["steps"] and a["saved"] and b["saved"]
     differs = [k for k in ("steps", "hds", "cbc", "saved") if a[k] != b[k]]
     assert (not differs) == same, differs
 
@@ -1246,7 +1263,7 @@ def _unguarded(ws, text, periods, monkeypatch):
 @requires_usgt
 @pytest.mark.parametrize("case", list(_GUARD_ENGINE))
 def test_oc_numeric_ats_guard_engine(function_tmpdir, monkeypatch, case):
-    """Probe of the NPTIMES off guards (R-005): without the check FloPy
+    """Probe of the NPTIMES off guards: without the check FloPy
     writes words that give different heads, budget or time steps, except
     where the guard is wider than the defect."""
     a, b = _unguarded(
@@ -1254,6 +1271,8 @@ def test_oc_numeric_ats_guard_engine(function_tmpdir, monkeypatch, case):
     )
     assert a["normal"] and b["normal"]
     assert a["hds"] and b["hds"]
+    # lists compared below must not be empty
+    assert a["steps"] and b["steps"] and a["saved"] and b["saved"]
     differs = [k for k in ("steps", "hds", "cbc", "saved") if a[k] != b[k]]
     assert (not differs) == _GUARD_ENGINE[case], differs
 
@@ -1373,8 +1392,8 @@ def _gen_case(rng):
 
 @requires_usgt
 def test_oc_numeric_ats_sweep(function_tmpdir):
-    """Reduced random sweep (fixed seed; the full sweep is in the evidence
-    of the lane): every generated file FloPy loads gives with the words it
+    """Reduced random sweep (fixed seed; a longer sweep was run outside
+    the test suite): every generated file FloPy loads gives with the words it
     writes the same heads, budget file and time steps in USG-T."""
     loaded = 0
     for seed in range(40):
