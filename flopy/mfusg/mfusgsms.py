@@ -197,6 +197,183 @@ def _check_sps_value(word, value, iper):
         )
 
 
+# range of the 4-byte INTEGER fields of the IMS line
+_INT4 = (-(2**31), 2**31 - 1)
+
+# attributes of the 8 fields of the IMS line, in their order: ACCEL ISCL
+# IORD RCLOSE RELAX LEVEL DROPTOL NORTH
+_IMS_ATTRIBUTES = (
+    "clin",
+    "iscl",
+    "iord",
+    "rclosepcgu",
+    "relaxpcgu",
+    "level",
+    "epsrn",
+    "north",
+)
+
+
+def _ims_values(clin, iscl, iord, rclose, relax, level, epsrn, north):
+    """Checks of the 8 fields of the IMS line (LINMETH 5 without a preset)
+    shared by load and write_file: ValueError for an ACCEL other than CG or
+    BCGS, an INTEGER field that is not an int or is outside the 4-byte
+    INTEGER range (USG-T stops), a REAL that is not finite or
+    beyond the REAL range, and the values with which USG-T stops (IMS SETUP
+    FAILURE): ISCL > 2, IORD > 2, NORTH < 0, RCLOSE == 0, RELAX < 0 or > 1.
+    Negative ISCL and IORD (used as 0) and a negative RCLOSE run."""
+    if not isinstance(clin, str) or clin.upper() not in ("CG", "BCGS"):
+        raise ValueError(
+            f"MfUsgSms: ACCEL (clin) {clin!r} of the IMS line must be CG or BCGS"
+        )
+    ints = {"ISCL": iscl, "IORD": iord, "LEVEL": level, "NORTH": north}
+    for name, value in ints.items():
+        if not isinstance(value, (int, np.integer)) or isinstance(
+            value, (bool, np.bool_)
+        ):
+            raise ValueError(
+                f"MfUsgSms: {name} ({name.lower()}) of the IMS line must be an "
+                f"integer, got {value!r}"
+            )
+        if not _INT4[0] <= value <= _INT4[1]:
+            raise ValueError(
+                f"MfUsgSms: {name} ({name.lower()}) {value} of the IMS line is "
+                "outside the 4-byte INTEGER range (-2147483648 to 2147483647): "
+                "USG-T stops with ERROR CONVERTING"
+            )
+    rclose = _check_real(rclose, "RCLOSE (rclosepcgu)")
+    relax = _check_real(relax, "RELAX (relaxpcgu)")
+    _check_real(epsrn, "DROPTOL (epsrn)")
+    stops = (
+        (iscl > 2, f"ISCL (iscl) {iscl} is above 2"),
+        (iord > 2, f"IORD (iord) {iord} is above 2"),
+        (north < 0, f"NORTH (north) {north} is below 0"),
+        (np.float32(rclose) == 0, f"RCLOSE (rclosepcgu) {rclose} is 0"),
+        (np.float32(relax) < 0, f"RELAX (relaxpcgu) {relax} is below 0"),
+        (np.float32(relax) > 1, f"RELAX (relaxpcgu) {relax} is above 1"),
+    )
+    for wrong, text in stops:
+        if wrong:
+            raise ValueError(f"MfUsgSms: {text}: USG-T stops with IMS SETUP FAILURE")
+
+
+def _read_ims_line(readline):
+    """IMS line read like IMS7U1AR (LINMETH 5 without a preset): URDCOM
+    skips lines with '#' in column 1, then 8 URWORD fields ACCEL ISCL IORD
+    RCLOSE RELAX LEVEL DROPTOL NORTH; a missing field is 0 (or 0.0) and a
+    field that is not a number stops USG-T. Returns the values in the order
+    of _ims_values, checked by it."""
+    line = readline()
+    while line and line[0] == "#":
+        line = readline()
+    if not line:
+        raise ValueError(
+            "MfUsgSms.load: the file ends before the IMS line of LINMETH 5 "
+            "(ACCEL ISCL IORD RCLOSE RELAX LEVEL DROPTOL NORTH)"
+        )
+    words = _urwords(line)
+    if _unclosed_quote(line) and 1 <= len(words) - 1 <= 7:
+        raise ValueError(
+            f"MfUsgSms.load: field {len(words)} of the IMS line starts with an "
+            "apostrophe that is not closed: USG-T reads it up to the end of "
+            "the line and stops with ERROR CONVERTING"
+        )
+    if not words:
+        raise ValueError(
+            "MfUsgSms.load: the IMS line of LINMETH 5 is blank (as FloPy wrote "
+            "it before): USG-T reads RCLOSE 0 and stops with IMS SETUP "
+            "FAILURE. Write the 8-field IMS line ACCEL ISCL IORD RCLOSE RELAX "
+            "LEVEL DROPTOL NORTH (for example: BCGS 0 0 0.1 1.0 7 0.001 2) or "
+            "use a preset (SIMPLE, MODERATE or COMPLEX) in record 1a"
+        )
+    if len(words) > 8:
+        warnings.warn(
+            f"MfUsgSms.load: the IMS line has {len(words)} words; USG-T reads "
+            "the first 8 (ACCEL ISCL IORD RCLOSE RELAX LEVEL DROPTOL NORTH, "
+            "not the 9 fields of MODFLOW 6) and FloPy keeps the same 8"
+        )
+    words = (words + [""] * 8)[:8]
+    accel = words[0]
+    clin = "BCGS" if accel[:4] == "BCGS" else "CG"
+    if accel not in ("CG", "BCGS"):
+        warnings.warn(
+            f"MfUsgSms.load: ACCEL {accel!r} of the IMS line is read by USG-T "
+            f"as {clin} (BCGS when it starts with BCGS, else CG); FloPy keeps "
+            f"{clin}"
+        )
+    values = [clin]
+    for k, name in enumerate(("ISCL", "IORD"), start=1):
+        values.append(_ims_int(words[k], name))
+    values.append(_ims_real(words[3], "RCLOSE"))
+    values.append(_ims_real(words[4], "RELAX"))
+    values.append(_ims_int(words[5], "LEVEL"))
+    values.append(_ims_real(words[6], "DROPTOL"))
+    values.append(_ims_int(words[7], "NORTH"))
+    _ims_values(*values)
+    return values
+
+
+def _unclosed_quote(line):
+    """True when the last word of the line starts with an apostrophe that
+    is not closed (split as in _urwords)."""
+    line = line.rstrip("\r\n")
+    i, n = 0, len(line)
+    while i < n:
+        if line[i] in " ,\t":
+            i += 1
+        elif line[i] == "'":
+            j = line.find("'", i + 1)
+            if j < 0:
+                return True
+            i = j + 1
+        else:
+            while i < n and line[i] not in " ,\t":
+                i += 1
+    return False
+
+
+def _ims_int(word, name):
+    """INTEGER field of the IMS line (a missing word is 0)."""
+    if not word:
+        return 0
+    if word != word.lstrip(" ") and re.fullmatch(r"[+-]?[0-9]+", word.lstrip(" ")):
+        raise ValueError(
+            f"MfUsgSms.load: {name} {word!r} of the IMS line has blanks before "
+            "the number inside apostrophes: USG-T reads it, FloPy does not "
+            "(write the number without them)"
+        )
+    # sign and ASCII digits, at most 30 characters, within INTEGER*4:
+    # USG-T stops on 1.0 or on a longer word (ERROR CONVERTING)
+    if len(word) > 30 or not re.fullmatch(r"[+-]?[0-9]+", word):
+        raise ValueError(
+            f"MfUsgSms.load: {name} {word!r} of the IMS line is not an INTEGER "
+            "of sign and digits with at most 30 characters (USG-T stops with "
+            "ERROR CONVERTING)"
+        )
+    value = int(word)
+    if not _INT4[0] <= value <= _INT4[1]:
+        raise ValueError(
+            f"MfUsgSms.load: {name} {word!r} of the IMS line is outside the "
+            "4-byte INTEGER range (-2147483648 to 2147483647): USG-T stops "
+            "with ERROR CONVERTING"
+        )
+    return value
+
+
+def _ims_real(word, name):
+    """REAL field of the IMS line (a missing word is 0.0)."""
+    try:
+        return _stofrac_from_word(word or "0", 0)
+    except ValueError:
+        raise ValueError(
+            f"MfUsgSms.load: {name} {word!r} of the IMS line is not a finite "
+            "number within the REAL range as FloPy reads it. USG-T stops with "
+            "ERROR CONVERTING on most such words; it reads Infinity, a value "
+            "beyond the REAL range and a number with blanks before it inside "
+            "apostrophes, which FloPy does not"
+        )
+
+
 def _read_periods(readline, nline, nper):
     """PERIOD blocks read like SMS_PERSP_READ (glo2sms-u1.f:451-517).
 
@@ -334,7 +511,9 @@ class MfUsgSms(Package):
     linmeth : int
         is a flag that controls the matrix solution method. 1 is the XMD
         solver of Ibaraki (2005). 2 is the unstructured pre-conditioned
-        conjugate gradient solver of White and Hughes (2011).
+        conjugate gradient solver of White and Hughes (2011). 5 is the IMS
+        linear solver of USG-T 2.8.1 (ported from MODFLOW 6), configured by
+        the IMS line (see Notes) or by a preset.
     theta : float
         is the reduction factor for the learning rate (under-relaxation term)
         of the delta-bar-delta algorithm. The value of THETA is between zero
@@ -399,26 +578,32 @@ class MfUsgSms(Package):
         is the flag for choosing the acceleration method. 0 is Conjugate
         Gradient; select this option if the matrix is symmetric. 1 is
         ORTHOMIN. 2 is BiCGSTAB.
+        Not used with IMS (LINMETH 5).
     norder : int
         is the flag for choosing the ordering scheme.
         0 is original ordering
         1 is reverse Cuthill McKee ordering
         2 is Minimum degree ordering
+        Not used with IMS (LINMETH 5).
     level : int
         is the level of fill for ILU decomposition. Higher levels of fill
         provide more robustness but also require more memory. For optimal
         performance, it is suggested that a large level of fill be applied
-        (7 or 8) with use of drop tolerance.
+        (7 or 8) with use of drop tolerance. With IMS it is LEVEL, the
+        number of levels of fill of the ILUT preconditioner: LEVEL > 0 or
+        DROPTOL > 0 selects ILUT.
     north : int
         is the number of orthogonalizations for the ORTHOMIN acceleration
         scheme. A number between 4 and 10 is appropriate. Small values require
         less storage but more iteration may be required. This number should
-        equal 2 for the other acceleration methods.
+        equal 2 for the other acceleration methods. With IMS it is NORTH,
+        the number of orthogonalizations (must be >= 0).
     iredsys : int
         is the index for creating a reduced system of equations using the
         red-black ordering scheme.
         0 is do not create reduced system
         1 is create reduced system using red-black ordering
+        Not used with IMS (LINMETH 5).
     rrctol : float
         is a residual tolerance criterion for convergence. The root mean
         squared residual of the matrix solution is evaluated against this
@@ -427,25 +612,29 @@ class MfUsgSms(Package):
         RRCTOL is achieved. Note that a value of zero ignores residual
         tolerance in favor of the absolute tolerance (HICLOSE) for closure of
         the matrix solver.
+        Not used with IMS (LINMETH 5).
     idroptol : int
         is the flag to perform drop tolerance.
         0 is do not perform drop tolerance
         1 is perform drop tolerance
+        Not used with IMS (LINMETH 5).
     epsrn : float
         is the drop tolerance value. A value of 1e-3 works well for most
-        problems.
+        problems. With IMS it is DROPTOL: a value > 0 selects the ILUT
+        preconditioner without idroptol (the default 1e-3 does).
     clin : string
         an option keyword that defines the linear acceleration method used by
         the PCGU solver.
         CLIN is "CG", then preconditioned conjugate gradient method.
         CLIN is "BCGS", then preconditioned bi-conjugate gradient stabilized
-        method.
+        method. With IMS it is ACCEL (CG or BCGS, any case).
     ipc : int
         an integer value that defines the preconditioner.
         IPC = 0, No preconditioning.
         IPC = 1, Jacobi preconditioning.
         IPC = 2, ILU(0) preconditioning.
         IPC = 3, MILU(0) preconditioning (default).
+        Not used with IMS (LINMETH 5).
     iscl : int
         is the flag for choosing the matrix scaling approach used.
         0 is no matrix scaling applied
@@ -453,11 +642,13 @@ class MfUsgSms(Package):
         preconditioner in Hill (1992).
         2 is symmetric matrix scaling using the l2 norm of each row of
         A (DR) and the l2 norm of each row of DRA.
+        Also ISCL of IMS (at most 2; a negative value is used as 0).
     iord : int
         is the flag for choosing the matrix reordering approach used.
         0 = original ordering
         1 = reverse Cuthill McKee ordering
         2 = minimum degree ordering
+        Also IORD of IMS (at most 2; a negative value is used as 0).
     rclosepcgu : float
         a real value that defines the flow residual tolerance for convergence
         of the PCGU linear solver. This value represents the maximum allowable
@@ -465,7 +656,7 @@ class MfUsgSms(Package):
         time, and must be consistent with MODFLOW-USG length and time units.
         Usually a value of 1.0x10-1 is sufficient for the flow-residual
         criteria when meters and seconds are the defined MODFLOW-USG length
-        and time.
+        and time. With IMS it is INNER_RCLOSE (must not be 0).
     relaxpcgu : float
         a real value that defines the relaxation factor used by the MILU(0)
         preconditioner. RELAXPCGU is unitless and should be greater than or
@@ -474,7 +665,8 @@ class MfUsgSms(Package):
         be optimized in some cases with RELAXPCGU values of 0.97. A RELAXPCGU
         value of 0.0 will result in ILU(0) preconditioning. RELAXPCGU is only
         specified if IPC=3. If RELAXPCGU is not specified and IPC=3, then a
-        default value of 0.97 will be assigned to RELAXPCGU.
+        default value of 0.97 will be assigned to RELAXPCGU. With IMS it is
+        RELAX (from 0.0 to 1.0).
     extension : str, optional
         File extension (default is 'sms'.
     unitnumber : int, optional
@@ -555,14 +747,40 @@ class MfUsgSms(Package):
     stress period, and a THETA of a block is used as given (USG-T does not
     correct it). Values of words that are not INTEGER are written as REAL
     text, also when given as Python ints. USG-T 2.7 ignores the option and
-    the blocks without an error (warning on write); it has no IMS solver
-    either. Not handled: record 1b beyond column 200 (USG-T reads 200
+    the blocks without an error (warning on write). Not handled: record 1b
+    beyond column 200 (USG-T reads 200
     columns, glo2sms-u1.f:32 and :157; FloPy does not check it, and the
     option added on write takes 21 more), lines of 400 characters or more (USG-T drops
     column 400, FloPy reads the whole line), words between apostrophes in
     the blocks (a quoted BEGIN is taken as a line that is not BEGIN: FloPy
     warns and drops what USG-T reads; a quoted value raises ValueError)
     and HCLOSE <= 0 in a block (no check).
+
+    IMS (LINMETH 5): without a preset USG-T 2.8.1 reads one free-format line
+    after record 2 (lines with '#' in column 1 before it are skipped) with 8
+    fields, not the 9 of MODFLOW 6: ACCEL ISCL IORD INNER_RCLOSE RELAX LEVEL
+    DROPTOL NORTH, kept in clin, iscl, iord, rclosepcgu, relaxpcgu, level,
+    epsrn and north. DVCLOSE is HICLOSE and ITER1 is the ITER1 of record 1b.
+    A missing field is 0 (or 0.0); ACCEL is BCGS when it starts with BCGS,
+    else CG (warning when it is not CG or BCGS); more than 8 words warn.
+    With SIMPLE, MODERATE or COMPLEX no line is read or written. Values
+    with which USG-T stops (ISCL or IORD > 2, NORTH < 0, RCLOSE 0, RELAX
+    outside 0 to 1, a field that is not a number, an INTEGER field of more
+    than 30 characters or outside -2147483648 to 2147483647, a number
+    field that starts with an apostrophe that is not closed) raise
+    ValueError on load and before the file is opened on write. Limits of
+    FloPy: on load it also rejects some words USG-T reads: a number with
+    blanks before it inside apostrophes (' 1'), Infinity and a REAL beyond
+    the REAL range (1.0E+39). FloPy never writes them. On write clin must
+    also be CG or BCGS (any case): USG-T reads any other ACCEL as CG,
+    FloPy rejects it. A model built with XMD or PCGU values and changed to
+    LINMETH 5 writes those values (level, north, epsrn, iscl, iord, ...)
+    for IMS: they are checked the same way. Behaviour change: a file with LINMETH 5,
+    no preset and a blank line in place of the IMS line (as FloPy wrote it
+    before) no longer loads; USG-T stopped on it. Not checked: CG with an
+    asymmetric GNCn (USG-T stops), as for XMD and PCGU; transport forces
+    BCGS. USG-T 2.7.0 stops on every file with LINMETH 5 (Incorrect value
+    for Linear solution method): warning on write.
 
     Order with the solver words of the OC file (MfUsgOc): without ATS the
     OC record of a time step is read after that step is solved, so an OC
@@ -711,7 +929,7 @@ class MfUsgSms(Package):
 
         """
         nopt = len(self.options)
-        blocks = self._check_before_writing(nopt)
+        blocks, ims = self._check_before_writing(nopt)
         # the added option goes first: after a TRUNCATEDNEWTONCUTOFF without
         # a value USG-T would read it as the cutoff REAL and stop
         options2 = self.options2
@@ -753,7 +971,9 @@ class MfUsgSms(Package):
                 f" {self.clin:9s} {self.ipc:9d} {self.iscl:9d} {self.iord:9d}"
                 f" {r(self.rclosepcgu)} {r(self.relaxpcgu)}\n"
             )
-        f.write("\n")
+        # the IMS line (LINMETH 5 without a preset) takes the place of the
+        # blank line
+        f.write("\n" if ims is None else ims + "\n")
         # PERIOD blocks, read by SMS_PERSP_READ after the records above
         for kper, words in (blocks or {}).items():
             f.write(f"BEGIN PERIOD {kper + 1}\n")
@@ -840,7 +1060,9 @@ class MfUsgSms(Package):
     def _check_before_writing(self, nopt):
         """Reject, before the file is opened, REAL values that are missing,
         not finite or beyond the REAL range in the records that will be
-        written and wrong PERIOD blocks; returns the blocks (_check_sps)."""
+        written, wrong IMS values (_ims_values) and wrong PERIOD blocks;
+        returns the blocks (_check_sps) and the IMS line (None when it is
+        not written)."""
         # same reading as load (separators, every option with its value)
         _scan_options(line_parse(" ".join(str(o) for o in self.options2)))
         names = ["hclose", "hiclose"]
@@ -854,7 +1076,22 @@ class MfUsgSms(Package):
             names += ["rclosepcgu", "relaxpcgu"]
         for name in names:
             _check_real(getattr(self, name), name.upper())
-        return self._check_sps()
+        ims = None
+        if self.linmeth == 5 and nopt == 0:
+            values = [getattr(self, name) for name in _IMS_ATTRIBUTES]
+            _ims_values(*values)
+            clin, iscl, iord, rclose, relax, level, epsrn, north = values
+            r = _real_text
+            ims = (
+                f" {clin:9s} {iscl:9d} {iord:9d} {r(rclose)} {r(relax)}"
+                f" {level:9d} {r(epsrn)} {north:9d}"
+            )
+        if self.linmeth == 5:
+            warnings.warn(
+                "MfUsgSms: LINMETH 5 (IMS) is read by USG-T 2.8.1; USG-T 2.7 "
+                "stops with Incorrect value for Linear solution method"
+            )
+        return self._check_sps(), ims
 
     @classmethod
     def load(cls, f, model, ext_unit_dict=None):
@@ -1098,12 +1335,22 @@ class MfUsgSms(Package):
                     f"   RCLOSEPCGU {rclosepcgu}  RELAXPCGU {relaxpcgu}"
                 )
 
+        # IMS line (LINMETH 5 without a preset), mapped onto the PCGU and XMD
+        # attributes of the same meaning
+        if linmeth == 5 and nopt == 0:
+            if model.verbose:
+                print("   loading ACCEL ISCL IORD RCLOSE RELAX LEVEL DROPTOL NORTH")
+            values = _read_ims_line(readline)
+            clin, iscl, iord, rclosepcgu, relaxpcgu, level, epsrn, north = values
+            if model.verbose:
+                print(f"   IMS {values}")
+
         # PERIOD blocks (STRESSPERIODSETTINGS), read after the lines USG-T
         # takes for the solver records: PCGU reads one line also with a
-        # preset (pcgu7.f:174) and IMS one line without a preset
+        # preset (pcgu7.f:174); the IMS line is read above
         stress_period_settings = None
         if "STRESSPERIODSETTINGS" in [w for w, _ in scanned]:
-            if (linmeth == 2 and nopt > 0) or (linmeth == 5 and nopt == 0):
+            if linmeth == 2 and nopt > 0:
                 while True:
                     line = readline()
                     if not line or line[0] != "#":
