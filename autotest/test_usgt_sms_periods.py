@@ -1161,8 +1161,8 @@ _EXE_CASES = {
         "SIMPLE\n 1.0E-3 1.0E-4 50 100 1 1 2 STRESSPERIODSETTINGS\n# c\n\t\n" + _B2,
         False,
     ),
-    # IMS (LINMETH 5) only with a preset: without it FloPy does not write the
-    # IMS record (CORE-22, not in this lane)
+    # IMS (LINMETH 5) with a preset (no IMS line); the IMS line without a
+    # preset is tested in test_usgt_sms_ims.py
     "simple_ims": (
         "SIMPLE\n 1.0E-3 1.0E-9 50 200 1 1 5 STRESSPERIODSETTINGS\n"
         "BEGIN PERIOD 2\n  ITER1 1\nEND PERIOD\n",

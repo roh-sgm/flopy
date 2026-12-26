@@ -105,24 +105,7 @@ ONLY_REWRITTEN = {
 OUTSIDE = {"ex3-conduit": {35}, "ex3-dispersion": {35}}
 
 # Paired but not compared.
-# ex6: BCT writes HTCONDW, RHOW and HTCAPW with three significant digits
-# (mfusgbct.py, 4174 written 4.17e+03).
-# ex7: the DISU TOP, read in double precision by the engine, is written with
-# E15.6 (0.0000999999975 -> 1.000000E-04, 0.839999973774 -> 8.400000E-01).
 PENDING = {
-    "ex6-heat": {
-        "Stallman_Heat.con",
-    },
-    "ex6-solute-heat": {
-        "STALL TMPR.CON",
-    },
-    "ex7-fracture": {
-        "USG_discrete_fracture001.con",
-        "USG_discrete_fracture.bct_ccm",
-    },
-    "ex7-sandtank": {
-        "usg_sand_tank001.con",
-    },
 }
 
 # Compared files that the changed input does not alter: Stallman.con is empty

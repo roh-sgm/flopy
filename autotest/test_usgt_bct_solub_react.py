@@ -137,6 +137,15 @@ def _head(mcomp=1, iadsorb=0, ifod=0, iheat=0, imcomp=0, icbndflg=1, opts=""):
     )
 
 
+def _head_fixed(mcomp=1, iadsorb=0, ifod=0, opts=""):
+    """Item 1 of ``_head`` in fixed format: FORMAT 2 of glo2btnu1.f:174
+    (7I10,2F10.3,2I10,F10.3,7I10), options after column 190."""
+    ints7 = (1, 0, mcomp, 1, 0, iadsorb, 0)
+    tail7 = (0, ifod, 0, 0, 0, 0, 0)
+    fields = (*ints7, "-999.0", "1.0e-6", 0, 0, "0.0", *tail7)
+    return "".join(f"{v:>10}" for v in fields) + f"{opts}\n"
+
+
 def _consts(*values):
     return "".join(f"CONSTANT {v}\n" for v in values)
 
@@ -249,7 +258,7 @@ VS_CASES = {
             "solslopevar": [0.5, 0.6],
             "conc": [21.0, 22.0],
         },
-        _head(mcomp=2, iadsorb=1, ifod=1, opts=VS)
+        _head_fixed(mcomp=2, iadsorb=1, ifod=1, opts=VS)
         + _consts(PRS, BULK, 1.1, 5.0, 0.5, 3.1, 21.0, 1.2, 6.0, 0.6, 3.2, 22.0),
     ),
 }
@@ -527,7 +536,7 @@ RX_CASES = {
     "fixed": (
         {"free": False},
         {"mcomp": 2, "conc": [21.0, 0.0], **RX_KW},
-        _head(mcomp=2, opts=RX)
+        _head_fixed(mcomp=2, opts=RX)
         + _block(first="         0         1\n")
         + _consts(PRS, 21.0, 0.0),
     ),

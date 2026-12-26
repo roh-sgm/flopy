@@ -9,10 +9,10 @@ executable is available.
 
 Executable selection (single contract for the whole executable tier):
 
-- Set ``USGT_EXE`` to a **USG-Transport 2.7** executable (a name on ``PATH`` or
-  an absolute path); it is used without falling back to another executable. If
-  unset, ``mfusgt`` and then ``mfusg_gsi`` are looked up on ``PATH``
-  (``autotest/usgt_exe.py``).
+- Set ``USGT_EXE`` to a USG-Transport 2.7.0 or 2.8.1 executable (the CI runs
+  2.8.1), a name on ``PATH`` or an absolute path; it is used without falling
+  back to another executable. If unset, ``mfusgt`` and then ``mfusg_gsi`` are
+  looked up on ``PATH`` (``autotest/usgt_exe.py``).
 - ``@requires_usgt`` skips every test here cleanly when no executable is
   selected, so the default suite is unaffected.
 

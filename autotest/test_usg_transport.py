@@ -12532,8 +12532,9 @@ def test_mfusglak_sill_normalizes_numeric_input(function_tmpdir):
 # SUB/SWT have no validated USG-T unstructured layout, so MfUsg registers
 # guarded wrappers that fail explicitly on a DISU/unstructured MfUsg model
 # (load *and* authoring), rather than silently reading/writing a non-USG-T file.
-# SFR is intentionally NOT guarded (freyberg_usg = DISU+SFR loads/writes/runs via
-# base ModflowSfr2 in test_usg.py); FHB/GAGE are intentionally NOT guarded
+# SFR is intentionally NOT guarded (freyberg_usg = DISU+SFR loads/writes/runs;
+# MfUsgSfr adds data set 4g with BCT to ModflowSfr2, see
+# test_usgt_sfr_transport.py); FHB/GAGE are intentionally NOT guarded
 # (GAGE round-trips via base in Ex8; FHB is MfUsgFhb, the base class plus the
 # USG-T STAIRCASE keyword). STR is on its base class too (ModflowStr handles
 # the unstructured reach list; see test_usgt_str_disu.py).
@@ -12575,9 +12576,10 @@ def test_mfusg_compat_sub_swt_write_guard(function_tmpdir):
 
 def test_mfusg_compat_guard_noop_and_sfr_untouched(function_tmpdir):
     """The guard is a no-op for a structured MfUsg model and for plain
-    flopy.modflow.Modflow; and STR/SFR/GAGE stay on their base classes in
-    the MfUsg registry, FHB is MfUsgFhb (only SUB/SWT are guarded)."""
-    from flopy.mfusg import MfUsgFhb, MfUsgSub, MfUsgSwt
+    flopy.modflow.Modflow; and STR/GAGE stay on their base classes in the
+    MfUsg registry, FHB is MfUsgFhb and SFR is MfUsgSfr (only SUB/SWT are
+    guarded)."""
+    from flopy.mfusg import MfUsgFhb, MfUsgSfr, MfUsgSub, MfUsgSwt
     from flopy.mfusg.mfusgcompat import _guard_compat
     from flopy.modflow import (
         Modflow,
@@ -12592,13 +12594,14 @@ def test_mfusg_compat_guard_noop_and_sfr_untouched(function_tmpdir):
         for label in ("SUB", "SWT"):
             _guard_compat(model, label)  # must not raise
 
-    # Registry: SUB/SWT guarded; STR/SFR/GAGE untouched (base classes);
-    # FHB is MfUsgFhb.
+    # Registry: SUB/SWT guarded; STR/GAGE untouched (base classes);
+    # FHB is MfUsgFhb; SFR is MfUsgSfr, a subclass of ModflowSfr2.
     reg = MfUsg(structured=False, model_ws=str(function_tmpdir)).mfnam_packages
     assert reg["str"] is ModflowStr
     assert reg["sub"] is MfUsgSub
     assert reg["swt"] is MfUsgSwt
-    assert reg["sfr"] is ModflowSfr2
+    assert reg["sfr"] is MfUsgSfr
+    assert issubclass(MfUsgSfr, ModflowSfr2)
     assert reg["fhb"] is MfUsgFhb
     assert reg["gage"] is ModflowGage
 
@@ -14826,8 +14829,8 @@ def test_mfusg_oc_numeric_ats_load(function_tmpdir, text, periods, spd, npsteps)
         ),
         (
             _g05_num(
-                " FASTFORWARD 1 1 60",
-                "",
+                " NPTIMES 2 FASTFORWARD 1 1 60",
+                "3.5 6.25\n",
                 " 1.0 1.0E-5 10.0 2.0 5.0",
                 " 0.5 1.0E-5 2.0 2.0 5.0",
             ),
@@ -14840,7 +14843,7 @@ def test_mfusg_oc_numeric_ats_load(function_tmpdir, text, periods, spd, npsteps)
     ],
     ids=[
         "incode_negative",
-        "fastforward",
+        "fastforward_nptimes",
         "four_reals",
     ],
 )
@@ -16478,9 +16481,20 @@ def test_mfusgbct_load_imcomp_per_species_order(function_tmpdir):
     assert p.read_text() == _NTC_HAND_ADSORB
 
 
+_NTC_HAND_IMCOMP2_FIXED = (
+    "# hand-written BCT in fixed format (FORMAT 2, glo2btnu1.f:174):"
+    " IMCOMP=2 in columns 161-170\n"
+    "         1         0         1         1         0         0"
+    "         0    -999.0    1.0e-6         0         0       0.0"
+    "         0         0         0         0         2         0"
+    "         0\n"
+    "CONSTANT 0.25\nCONSTANT 23.0\nCONSTANT 45.0\nCONSTANT 46.0\n"
+)
+
+
 def test_mfusgbct_load_imcomp_fixed_format_guard(function_tmpdir):
     p = function_tmpdir / "fx.bct"
-    p.write_text(_NTC_HAND_IMCOMP2)
+    p.write_text(_NTC_HAND_IMCOMP2_FIXED)
     ml = _ntc_model(function_tmpdir, free=False)
     before = _ntc_state(ml)
     with pytest.raises(NotImplementedError, match="fixed format"):
