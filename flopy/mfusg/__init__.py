@@ -33,6 +33,7 @@ from .mfusgrch import MfUsgRch
 from .mfusgriv import MfUsgRiv
 from .mfusgrts import MfUsgRts
 from .mfusgsf import MfUsgGsf
+from .mfusgsfr import MfUsgSfr
 from .mfusgsgb import MfUsgSgb
 from .mfusgsms import MfUsgSms
 from .mfusgtib import MfUsgTib
@@ -71,6 +72,7 @@ __all__ = [
     "MfUsgRch",
     "MfUsgRiv",
     "MfUsgRts",
+    "MfUsgSfr",
     "MfUsgSgb",
     "MfUsgSms",
     "MfUsgSub",

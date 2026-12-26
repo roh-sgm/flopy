@@ -195,12 +195,12 @@ class MfUsg(Modflow):
             "qrt": flopy.mfusg.MfUsgQrt,
             # SUB/SWT: guarded so unstructured-MfUsg use fails explicitly
             # (Stage 4.6A; the USG-T DISU layouts are unvalidated for these).
-            # STR/SFR/GAGE stay on the base classes: ModflowStr handles
-            # the unstructured reach list, unstructured SFR is base-validated
-            # by freyberg_usg, and GAGE round-trips via base in the Ex8 real
-            # model. FHB uses MfUsgFhb for the USG-T STAIRCASE keyword.
+            # STR/GAGE stay on the base classes: ModflowStr handles the
+            # unstructured reach list and GAGE round-trips via base in the Ex8
+            # real model. SFR uses MfUsgSfr for data set 4g with BCT and FHB
+            # uses MfUsgFhb for the USG-T STAIRCASE keyword.
             "str": flopy.modflow.ModflowStr,
-            "sfr": flopy.modflow.ModflowSfr2,
+            "sfr": flopy.mfusg.MfUsgSfr,
             "gage": flopy.modflow.ModflowGage,
             "sub": flopy.mfusg.MfUsgSub,
             "swt": flopy.mfusg.MfUsgSwt,
