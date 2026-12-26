@@ -221,9 +221,6 @@ class MfUsgDis(Package):
             unit_number=unitnumber,
             filenames=self._prepare_filenames(filenames),
         )
-        # double-precision copies of the TOP and BOTM layers (see Notes)
-        self._real8 = {}
-        self._real8_ref = {}
 
         self.url = "dis.html"
         self.nrow = nrow
@@ -1038,9 +1035,41 @@ def _stofrac_word(value):
 
 # TOP and BOT of DIS (U2DREL8) and DISU (U1DREL8 by layer) are read in double
 # precision (gwf2basu1.f :393, :419-421, :549, :558). The arrays of the
-# packages keep single precision; pkg._real8[key] holds one float64 array per
-# layer (or None) with the values to write, and pkg._real8_ref[key] the
-# single-precision array of each layer when its copy was set.
+# packages keep single precision; pkg._real8_<key> is None or a _Real8Layers
+# that holds one float64 array per layer (or None) with the values to write,
+# and the single-precision array of each layer when its copy was set.
+
+
+class _Real8Layers:
+    """Double-precision copy of the layers of one array: ``copies`` (float64
+    arrays, or None) and ``refs`` (the single-precision arrays when the copy
+    was set). Compared by value, layer by layer (== gives a bool); printed
+    without the arrays."""
+
+    __hash__ = None
+
+    def __init__(self, copies, refs):
+        self.copies = copies
+        self.refs = refs
+
+    def __eq__(self, other):
+        if not isinstance(other, _Real8Layers):
+            return NotImplemented
+        return _same_layers(self.copies, other.copies) and _same_layers(
+            self.refs, other.refs
+        )
+
+    def __repr__(self):
+        n = sum(c is not None for c in self.copies)
+        return f"double-precision copy of {n} of {len(self.copies)} layers"
+
+
+def _same_layers(a, b):
+    return len(a) == len(b) and all(
+        (x is None and y is None)
+        or (x is not None and y is not None and np.array_equal(x, y))
+        for x, y in zip(a, b)
+    )
 
 
 def _is_number(value):
@@ -1080,8 +1109,11 @@ def _set_real8(pkg, key, layers):
     in place."""
     attr = getattr(pkg, key)
     u2ds = attr.util_2ds if isinstance(attr, Util3d) else [attr]
-    pkg._real8[key] = layers
-    pkg._real8_ref[key] = None if layers is None else [u2d.array for u2d in u2ds]
+    setattr(
+        pkg,
+        f"_real8_{key}",
+        None if layers is None else _Real8Layers(layers, [u2d.array for u2d in u2ds]),
+    )
 
 
 def _single(u2d):
@@ -1186,8 +1218,8 @@ def _real8_entry(pkg, key):
     written as stored."""
     attr = getattr(pkg, key)
     u2ds = attr.util_2ds if isinstance(attr, Util3d) else [attr]
-    copies = pkg._real8.get(key)
-    refs = pkg._real8_ref.get(key)
+    real8 = getattr(pkg, f"_real8_{key}", None)
+    copies, refs = (None, None) if real8 is None else (real8.copies, real8.refs)
     entries = []
     for k, u2d in enumerate(u2ds):
         values = copies[k] if copies is not None and k < len(copies) else None

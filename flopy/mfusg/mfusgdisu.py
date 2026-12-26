@@ -370,9 +370,6 @@ class MfUsgDisU(Package):
             unit_number=unitnumber,
             filenames=self._prepare_filenames(filenames),
         )
-        # double-precision copies of the TOP and BOT layers (see Notes)
-        self._real8 = {}
-        self._real8_ref = {}
 
         # Set values of all parameters
         self._generate_heading()

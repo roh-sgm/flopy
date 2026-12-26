@@ -49,6 +49,7 @@ from flopy.mfusg import (
     MfUsgOc,
     MfUsgSms,
 )
+from flopy.utils import Util2d, Util3d
 
 GRIDS = ["dis", "disu"]
 ATOL = 1e-14  # solver noise on concentrations and temperatures
@@ -823,6 +824,52 @@ def test_topbot_changed_layer_written(function_tmpdir, grid, change):
     np.testing.assert_array_equal(layer[where], values)
     others = [i for i in range(len(want)) if i != index]
     _assert_records([got[i] for i in others], [want[i] for i in others])
+
+
+def _assert_same_attributes(pkg1, pkg2):
+    """Attributes compared as the official test_usg.py compares two loads
+    of one DISU file."""
+    for (key1, value1), (key2, value2) in zip(
+        pkg1.__dict__.items(), pkg2.__dict__.items()
+    ):
+        assert key1 == key2
+        if isinstance(value1, (Util2d, Util3d)):
+            assert np.array_equal(value1.array, value2.array), key1
+        elif isinstance(value1, list):
+            assert np.all([np.all(v1 == v2) for v1, v2 in zip(value1, value2)]), key1
+        else:
+            assert value1 == value2, key1
+
+
+@pytest.mark.parametrize("copy8", ["double_copy", "single_values", "copies_differ"])
+@pytest.mark.parametrize("grid", GRIDS)
+def test_topbot_loaded_twice_same_attributes(function_tmpdir, grid, copy8):
+    """The same DIS/DISU file loaded twice gives equal attributes, with
+    the double-precision copy (17-digit values) and without it (values
+    exact in single precision assigned after the load). Two files whose
+    TOP differs only in double precision (same single-precision values)
+    give attributes that are not equal."""
+    hand = _topbot_hand(function_tmpdir / "hand", grid, "free17")
+    files = [hand / _dis_name(grid)] * 2
+    if copy8 == "copies_differ":
+        top2 = np.nextafter(TOP, np.inf)
+        assert np.array_equal(np.float32(top2), np.float32(TOP))
+        other = _flow_hand(function_tmpdir / "other", grid, _free(top2), _free(BOT))
+        files[1] = other / _dis_name(grid)
+    cls = MfUsgDis if grid == "dis" else MfUsgDisU
+    m = MfUsg(modelname="m", model_ws=str(function_tmpdir), structured=grid == "dis")
+    pkgs = [cls.load(str(f), m, check=False) for f in files]
+    if copy8 == "single_values":
+        for pkg in pkgs:
+            if grid == "dis":
+                pkg.top, pkg.botm = f32(TOP).reshape(1, 3), f32(BOT).reshape(1, 1, 3)
+            else:
+                pkg.top, pkg.bot = f32(TOP), f32(BOT)
+    if copy8 == "copies_differ":
+        with pytest.raises(AssertionError, match="_real8_top"):
+            _assert_same_attributes(pkgs[1], pkgs[0])
+    else:
+        _assert_same_attributes(pkgs[1], pkgs[0])
 
 
 @pytest.mark.parametrize("how", ["deepcopy", "change_model_ws"])
