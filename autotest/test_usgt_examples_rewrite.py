@@ -92,6 +92,11 @@ EXPOSED = {c for c in CASE_IDS if c.startswith("ex1-")} | {
 # empty.
 ONLY_ORIGINAL = {"ex3-dispersion": {"Conduit_Dispersion_CLN.CBB"}}
 
+# Outputs that a run of an example in its own folder leaves there (another
+# test of the suite runs it in place): not copied, so the original run of this
+# file writes them again.
+LEFTOVER = {"conduit_dispersion_cln.cbb"}
+
 # Outputs of the rewritten run only: units FloPy adds.
 ONLY_REWRITTEN = {
     "ex8-lake": {"lak_usg_01.con"},
@@ -527,7 +532,11 @@ def _copy_example(sub, ws, nam):
             if name.casefold() == Path(fname).name.casefold():
                 cited[folder / name] = fname
     shutil.copytree(
-        source, ws, ignore=lambda d, names: [n for n in names if Path(d) / n in cited]
+        source,
+        ws,
+        ignore=lambda d, names: [
+            n for n in names if Path(d) / n in cited or n.casefold() in LEFTOVER
+        ],
     )
     for path, fname in cited.items():
         shutil.copy2(path, ws / fname)
@@ -541,11 +550,11 @@ def test_usgt_example_copy_has_cited_names(function_tmpdir, case):
     ignores case on macOS and Windows."""
     case_id, sub, nam = case
     ws = _copy_example(sub, function_tmpdir / case_id, nam)
-    assert _fold(os.listdir(ws)) == _fold(os.listdir(EXAMPLES / sub))
+    assert _fold(os.listdir(ws)) == _fold(os.listdir(EXAMPLES / sub)) - LEFTOVER
     for _, _, fname in _entries(ws, nam):
         source = EXAMPLES / sub / fname
-        if source.parent.is_dir() and Path(fname).name.casefold() in _fold(
-            os.listdir(source.parent)
+        if source.parent.is_dir() and Path(fname).name.casefold() in (
+            _fold(os.listdir(source.parent)) - LEFTOVER
         ):
             assert Path(fname).name in os.listdir((ws / fname).parent), fname
 
