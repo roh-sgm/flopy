@@ -16,10 +16,11 @@ Scope and non-goals:
   ``flopy.modflow.Modflow`` use is entirely unaffected (it keeps registering the
   base classes directly).
 * **SFR is intentionally not guarded.** ``examples/data/freyberg_usg`` is a
-  DISU model that uses SFR and is loaded, written, and run via the base
-  ``ModflowSfr2`` in ``autotest/test_usg.py`` — so unstructured SFR is
-  empirically supported by the base class. SFR stays compatibility/base support
-  (it is *not* promoted to a Full USG-T transport implementation).
+  DISU model that uses SFR and is loaded, written, and run in
+  ``autotest/test_usg.py``. ``MfUsgSfr`` is ``ModflowSfr2`` plus data set 4g
+  (CONCQ, CONCRUN, CONCPPT), which USG-T reads when the model has BCT; without
+  BCT it reads and writes as the base class. SFR stays compatibility/base
+  support (it is *not* promoted to a Full USG-T transport implementation).
 * **FHB and GAGE are intentionally not guarded.** GAGE round-trips via its
   base class in the ``Ex8`` real model; FHB uses ``MfUsgFhb``, which adds the
   USG-T ``STAIRCASE`` keyword to the base class.

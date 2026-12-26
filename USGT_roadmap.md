@@ -65,7 +65,7 @@ All packages are listed in USG-T CUNIT array order from `mfusg.f`.
 | TIB | `TIB` | `MfUsgTib` | ✅ Full (authoring) | `glo2basu1.f` | Transient Ibound. Semantic `stress_period_data` authoring + `parse=True` load covering the full `GWF2TIB1RP` grammar: flow blocks (`NIB0` deactivate / `NIB1` activate / `NIBM1` prescribed-head, with `HEAD`/`AVHEAD`/bare-reuse) and transport blocks (`NICB0`/`NICB1`/`NICBM1`, with multi-component `CONC`/`AVCONC`/bare); `NIB0`/`NICB0` node lists via `U1DINT`; 3- vs 6-int header keyed to BCT presence; 0-based internal / 1-based file. From-scratch authoring, semantic write/reload, multi-node `U1DINT`, transport-conc, and explicit-rejection tests. `MfUsgTib.load` defaults to byte-exact raw round-trip (what `MfUsg.load` uses); `load(parse=True)` returns semantic data and falls back to raw on `U1DINT` `EXTERNAL`/`OPEN-CLOSE` rather than writing partial data. **Verified (Stage 4.1)** |
 | TVM | `TVM` | `MfUsgTvm` | ✅ Full | `tvmu2.f` | Full semantic implementation (2026-05-20). HK/VKA/SS/SY/DDFTR/POR; transport-aware field counts; nper+1 boundaries; 20 autotests pass. **Verified** |
 | GSF | `GSF` | `MfUsgGsf` | ✅ Full (authoring) | — | Grid Specification File (not solver input — consumed by post-processors / `UnstructuredGrid.from_gridspec`, so no Fortran reader). Stage 4.2: semantic `vertices` + `node_data` authoring and `parse=True` load — header (`UNSTRUCTURED`/`UNSTRUCTURED GWF`, validated), `nnodes`/`nlay`, vertex `(x,y,z)`, per-node `(node, xc, yc, zc, layer, vertices)`; 0-based internal nodes/vertices/layers, 1-based file ids; trailing line-2 gridgen flags preserved (default `(1,1)`). `from_grid(model, grid, top_zverts, bot_zverts)` writes the USG-T top/bottom doubled-vertex convention (single-surface `zverts` kept as legacy; per-vertex z required — the grid does not retain it); `from_disv_gridprops(model, disv_gridprops, top, botm, skip_degenerate=)` maps a MF6 DISV 2D template to a single-layer GSF (closing-vertex removal, degenerate-cell skip). Both accept `vertex_mode="shared"`/`"parsimonious"` (default; neighbours reuse vertex ids) or `"cell"`/`"nonparsimonious"` (unique top/bottom vertices per cell, 8 per quad) — the two GRIDGEN2GSF layouts (`gridgen2gsf.f90`, secondary ref; primary spec gwutil_a 2.17, line 2 = `NNODES NLAY IZ IC`). `to_grid()` delegates to `from_gridspec` (which now correctly accepts `UNSTRUCTURED GWF`). `load` defaults to byte-faithful raw round-trip; `parse=True` is strict (header exactly `UNSTRUCTURED`/`UNSTRUCTURED GWF`; `IZ IC` omitted or `1 1`; `inode` = `1..nnode` in order; trailing content) → raw fallback otherwise. Constructor validates header / `IZ IC`=`(1,1)` / contiguous-ordered node ids `0..nnodes-1` / `nlay >= max(layer)+1`. From-scratch authoring, write/reload, 0-based↔1-based, `to_grid`, invalid-ref, mode-exclusivity, top/bottom, DISV, vertex-mode, strict-header, IZ-IC, and inode tests. Companion utility `gridgen_to_gsf` (`flopy/mfusg/gridgen2gsf.py`, Stage 4.3) builds a GSF from a flopy `Gridgen` / `disv_gridprops` / `UnstructuredGrid` source (a non-interactive helper inspired by `GRIDGEN2GSF`; parsimonious mode compacts unused vertices; delegates to `MfUsgGsf`). **Verified (Stage 4.2 + follow-ups; Stage 4.3 utility)** |
-| SFR | `SFR` | base `ModflowSfr2` | Compatibility (DISU-validated) | `gwf2sfr7u1.f` | Base MODFLOW-2005 class, **kept enabled**: `examples/data/freyberg_usg` is a DISU model that uses SFR and is loaded → written → run via the base class in `autotest/test_usg.py` (`test_freyburg_usg`/`_external`), so unstructured SFR is empirically supported. **Not** promoted to Full USG-T transport (no transport-coupled authoring/tests); **not guarded** (Stage 4.6A deliberately leaves SFR on the base class). CLN remains the preferred coupling. |
+| SFR | `SFR` | `MfUsgSfr` | Compatibility (DISU-validated) | `gwf2sfr7u1.f` | `MfUsgSfr` is the base `ModflowSfr2` plus data set 4g (see Gap §15); without BCT it reads and writes as the base class. Base MODFLOW-2005 class, **kept enabled**: `examples/data/freyberg_usg` is a DISU model that uses SFR and is loaded → written → run via the base class in `autotest/test_usg.py` (`test_freyburg_usg`/`_external`), so unstructured SFR is empirically supported. **Not** promoted to Full USG-T transport (no transport-coupled authoring/tests); **not guarded** (Stage 4.6A deliberately leaves SFR on the base class). CLN remains the preferred coupling. |
 | STR | `STR` | base `ModflowStr` | Compatibility-only | `gwf2str7u1.f` | Base FloPy class, as registered by upstream FloPy; there is no USG-T-specific STR implementation and no USG-T transport support is claimed. `ModflowStr` reads and writes the node-based reach list of an unstructured grid, which with free format is the record USG-T reads (`gwf2str7u1.f:916-925`). The DISU example `usg_rch_evt_str.nam` (free format) loads and is rewritten with the same STR file as upstream FloPy (`autotest/test_usgt_str_disu.py`). **Known limitation (upstream defect, not fixed here):** with fixed format on an unstructured grid `ModflowStr` uses the field widths `3I5,F15.0,4F10.0` for the reach records, while the engine reads `3I10,5F10.0` (`gwf2str7u1.f:912-915`, `:927`), so such a file is read or written wrongly without a message. The Stage 4.6A guard (`MfUsgStr`) was removed in Stage 5.SMOKE and the name `flopy.mfusg.MfUsgStr` no longer exists; SUB and SWT keep their guards. |
 | GAG | `GAGE` | base `ModflowGage` | Compatibility-only | `gwf2gag7u1.f` | Base class. **Loads via base in the Ex8 real model** (round-trip exercised there); USG-T-specific records not independently validated. Compatibility-only (Card 6). |
 | FHB | `FHB` | `MfUsgFhb` | ⚠️ Partial | `gwf2fhb7u1.f` | **O13-C (USG-T 2.8.1 and 2.7.0):** `MfUsgFhb` is the base `ModflowFhb` plus the USG-T keyword STAIRCASE on record 1, registered in `MfUsg` for FHB (was Compatibility-only with the base class). `staircase=True` writes the keyword at the end of record 1; `staircase=False` writes the same bytes as the base class (Ex8 rewrite kept). `load` reads the keyword as URWORD does (`gwf2fhb7u1.f` :46-72): any letter case, after other words, quoted, after `#` lines, while the word before ends at column 197 or before. With STAIRCASE USG-T holds each flow rate and head from its time in BDTIME until the next time instead of interpolating; the value given for the last time is never used. `ValueError` when `staircase` is not a bool (construction and write) and, before the file is opened, when record 1 is so long that USG-T would not read the keyword. With ATS (`MfUsgOc` with ATSA, NPTIMES or NPSTPS) and STAIRCASE, USG-T 2.8.1 and 2.7.0 compute a negative time step and still report normal termination when NFLW = 0, NBDTIM = 1 or all stress periods are steady state with IFHBSS = 0: `write_file` raises `NotImplementedError` (a protection, not support) in exactly these cases, except a single steady-state stress period in a model without a BCT package (one time step, same result with or without the keyword, measured with both builds). With a BCT package (any ITRNSP, also 0) that single-period case is rejected too: with a first DELTAT shorter than PERLEN both builds computed a negative second step and ended at DELTAT (DIS and DISU); the rejection with DELTAT >= PERLEN comes from reading the USG-T source (a step that does not converge is cut and the next one can then be negative), not measured, and with DELTAT >= PERLEN and convergence no negative step was measured. Without a DIS or DISU package only NFLW = 0 and NBDTIM = 1 are checked. "All steady state" follows `dis.itrss` (USG-T 2.8.1 rule); USG-T 2.7.0 runs right with steady-state and TRTOSS periods only, which `MfUsgDis`/`MfUsgDisU` do not accept. Not detected: an ATS set up with the base `ModflowOc`, and a BCT file listed in the name file without a BCT package in the model; `load` does not check ATS. Run with local builds of USG-T 2.8.1 and 2.7.0 (`test_usgt_fhb_staircase.py`: hand-written file = FloPy rewrite = API build, plus sensitivity to the keyword): DIS and DISU (API), transient, steady state with IFHBSS 0 and 1, mixed periods, NBDTIM = 1, flows only, heads only, ATS with flows, fixed-format BAS, the keyword at columns 197 and 198, comment lines, CRLF, and the guarded cases (negative step with both builds). Inherited from `ModflowFhb` (separate items for upstream FloPy): an unstructured file with flows (NFLW > 0) does not load, auxiliary variables (NFHBX1, NFHBX2) are dropped, IFHBUN other than the FHB unit and `load` without `ext_unit_dict` fail, conditions that stop the engine are not checked, and record 1 with commas (`3,1,1,0,0,0,0` or `0,STAIRCASE`) fails to load with a `ValueError` from `int()` although USG-T reads it. The 2.8.1 and 2.7.0 results are from local macOS builds; the tests of this row also pass on Linux and Windows in the fork CI, with the USG-T build it uses. |
@@ -881,6 +881,65 @@ Limits (open):
   are not detected.
 - `MfUsgDisU` converts `ja` in place; `top`/`bot` are stored as float32; the
   `Gridgen.get_fahl` docstring is not corrected.
+
+### Gap §15 — SMS IMS line, numeric OC without ATS, SFR 4g, fixed format and double-precision records
+
+Checked against the USG-T 2.8.1 source and run with local macOS arm64 builds
+of USG-T 2.8.1 and 2.7.0, each against a hand-written control file. Not run
+with the official executables.
+
+**SMS, LINMETH 5.** `MfUsgSms` writes and loads the eight fields of the IMS
+solver line that USG-T 2.8.1 reads when LINMETH is 5 and no preset option is
+given. USG-T 2.7.0 stops with any LINMETH 5. An INTEGER field the engine
+cannot convert raises `ValueError` before the file is opened. FloPy rejects
+some marginal forms the engine reads (a number with blanks inside
+apostrophes, `Infinity`, a REAL beyond the single-precision range). Open:
+an unknown option word makes FloPy omit the line; `SIMPLE,` in record 1a is
+not loaded; changing a loaded IMS model to LINMETH 2 fails on write.
+
+**OC, numeric without ATS.** `MfUsgOc` loads and writes `FASTFORWARD` and
+`FASTFORWARDC` without NPTIMES in a model without ATS and resolves the target
+period and step as USG-T does; a repeated `FASTFORWARD` takes the last one.
+A target the engine does not reach (0 0, a step beyond NSTP) loads with a
+`UserWarning`. A structured dual-domain model with `FASTFORWARDC` is
+rejected: both local builds end abnormally with it. Open: `BOOTSTRAPPING`
+with a CLN package built in memory does not write its CLN unit.
+
+**SFR with transport.** `MfUsgSfr` reads and writes data set 4g (CONCQ,
+CONCRUN, CONCPPT per species) for every segment when the model has BCT. In
+the 2.8.1 source the values are read and echoed only. A missing 4g record
+raises `ValueError` when the records reach the end of the file; with fewer
+stress periods in the model than in the file it is read without notice, as
+USG-T reads it. FloPy rejects forms the engine reads: a 4g record split in
+two lines, a blank line before it, `3*5.0`, a `d` exponent and `/`. With
+ISFROPT 2 or 3 the limits of the base loader apply from stress period 2.
+
+**Fixed format (no FREE in BAS6).** BCT items 1a and 1b, the CHD, DRN, GHB
+and RIV lists of DISU models, and TIB, TVM and PCB are written and loaded by
+the columns USG-T reads; the format is taken from the BAS6 file of the name
+file. A value that does not fit its columns raises `ValueError`; one that
+fits with fewer digits gives a `UserWarning` naming the field. **Behaviour
+change:** fixed-format PCB now also applies to structured grids, as USG-T
+reads it; the rewritten PCB text of `Ex1_1D` and `Ex4` changes, with the
+same values. A fixed-format BCT file whose item 1a was written free-style
+is no longer loaded as free. FloPy rejects forms the engine reads: an AUX
+`1.5D0`, a `#` line before ITMP in RIV, a PCB CONC with a `D` exponent,
+without the letter or with a blank inside.
+
+**Double-precision records.** DIS and DISU keep `top`, `bot` and `botm` as
+float32 arrays, as upstream FloPy, with a double-precision copy that is
+written only for a layer whose given values do not fit in float32 (a
+float64 input, or a file loaded with more digits); arrays given as float32
+are written with the same bytes as before. BCT writes CONC and IMCONC in
+double precision with DPIN, and the heat line of item 1 with all its
+digits; DPT writes CONCIM in double precision with DPIN or DPIO. In a
+fixed-format record a float32 value keeps the digits of its FMTIN.
+
+**Examples.** `autotest/test_usgt_examples_rewrite.py` copies each USG-T
+example with the file names its name file cites, runs it as shipped, loads
+and rewrites it with FloPy and compares the outputs of both runs. `Ex4`
+is left out: DPT does not claim the unit of its immobile-concentration
+output file, so the rewritten model writes it outside the model folder.
 
 ---
 

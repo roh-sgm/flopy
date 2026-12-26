@@ -2282,6 +2282,25 @@ semantic implementation verified against `tvmu2.f`:
 | `mfusgddf.py` | ISHARP (sharp-interface model flag) missing entirely from `__init__`, `write_file`, and `load`. ISHARP is the 6th numeric field after IMPHDD. Loading any file with ISHARP≠0 silently lost the flag; round-trip discarded it. | High | `density.f` line 64: `CALL URWORD(...,ISHARP,...)` |
 | `mfusgdpf.py:191` | `f_obj` unbound `NameError` when `write_file(f=<open handle>)` called directly. The `else: f_obj = f` branch was missing. | Low | — |
 
+### SMS IMS line, numeric OC without ATS, SFR 4g, fixed format, double precision
+
+- `MfUsgSms`: the IMS solver line of LINMETH 5 (USG-T 2.8.1) is written and
+  loaded; LINMETH 1 and 2 and the presets are written as before.
+- `MfUsgOc`: numeric `FASTFORWARD`/`FASTFORWARDC` without ATS load and write
+  as USG-T reads them. The numeric OC tests compare the budget lines USG-T
+  prints (`IN STRESS PERIOD`); before, they compared empty lists.
+- `MfUsgSfr` (new, registered for `SFR` in `MfUsg`): `ModflowSfr2` plus data
+  set 4g with BCT; without BCT, the base class.
+- Fixed format: BCT items 1a and 1b, the CHD, DRN, GHB and RIV lists of DISU
+  models, TIB, TVM and PCB by columns. Fixed-format PCB also on structured
+  grids (behaviour change, same values).
+- Double precision: TOP/BOT of DIS and DISU, CONC/IMCONC of BCT with DPIN,
+  CONCIM of DPT with DPIN or DPIO, and the heat line of BCT item 1. Arrays
+  given as float32 are written as before.
+- `autotest/test_usgt_examples_rewrite.py`: the USG-T examples rewritten by
+  FloPy against the original runs.
+- Limits: see Gap §15 of `USGT_roadmap.md`.
+
 ## Install
 
 FloPy (the Python package) is installed from the fork. Executables such as
