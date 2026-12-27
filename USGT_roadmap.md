@@ -953,14 +953,16 @@ written in the model folder. **Behaviour change:** a model built in memory
 that relied on the engine default file (`fort.NN`, no name-file entry) now
 gets `<model>.cim` and `<model>.cbc`. On load, a DATA entry of the name file
 for either unit is kept with its name and file type; a loaded IDPTCON unit
-without an entry is not registered, so the model is written as it was read;
-a loaded IPAKCB unit without an entry is registered as `<model>.cbc`. With
+without an entry is not registered, so the model is written as it was read
+(when another output already has that unit, it stays registered); a loaded
+IPAKCB unit without an entry is registered as `<model>.cbc`. With
 BCT MULTIFILE, USG-T writes `<root><species>_DPT.CON` and IDPTCON is only a
 flag: the constructor does not register it. The registration follows the
 `ipakcb` and `idptcon` given to the constructor and the BCT package the
 model has then; changing them afterwards does not change the registered
-outputs. An IDPTCON equal to IPAKCB or to the unit of the mobile
-concentration file shares that output: USG-T writes both in one file.
+outputs. An IDPTCON equal to IPAKCB, to the unit of the mobile
+concentration file or to the unit of the head file shares that output:
+USG-T writes both in one file, and FloPy accepts it.
 
 **IDPTCON checks.** Without BCT MULTIFILE, `write_file` raises `ValueError`
 before the file is opened when IDPTCON is the unit of a package of the model
@@ -996,9 +998,11 @@ checked.
 the 2.8.1 source applies no immobile decay (:1331, :1409-1412); FloPy writes
 it without a warning, and this was read in the source, not run. The guards
 of the scalar and tabular A-W_ADSORBIM branches (`IAREA_FNIM` 2, 3, 5 and
-`IKAWI_FNIM` 3, 4) have no engine run. With MULTIFILE, a registered IDPTCON
-entry kept from a loaded name file gives an empty file. The Windows and
-Linux executables were not measured.
+`IKAWI_FNIM` 3, 4) have no engine run. With MULTIFILE, a file registered
+on the IDPTCON unit stayed empty in the local runs; that was measured with
+an output registered by the constructor, before the entry of a loaded name
+file was kept, and not run again with it. The Windows and Linux executables
+were not measured.
 
 ---
 
