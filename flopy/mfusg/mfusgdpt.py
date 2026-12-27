@@ -5,16 +5,14 @@ Contains the MfUsgDpt class. Note that the user can
 access the MfUsgDpt class as `flopy.mfusg.MfUsgDpt`.
 """
 
+import os
 import warnings
 
 import numpy as np
 
 from ..pakbase import Package
 from ..utils import Util2d, Util3d
-from ..utils.utils_def import (
-    get_unitnumber_from_ext_unit_dict,
-    get_util2d_shape_for_layer,
-)
+from ..utils.utils_def import get_util2d_shape_for_layer
 from .mfusg import MfUsg
 from .mfusgdpf import MfUsgDpf
 
@@ -27,10 +25,21 @@ class MfUsgDpt(Package):
     model : model object
         The model object (of type :class:`flopy.modflow.Modflow`) to which
         this package will be added.
-    ipakcb : int (0,1,-1), (default is 0)
-        a flag and a unit number >0 for cell-by-cell mass flux terms.
-    idptcon : int (0,1), (default is 0)
-        a flag and a unit number >0 for immobile domain concentrations
+    ipakcb : int, (default is 0)
+        cell-by-cell mass flux terms: 0 not saved; > 0 the unit, registered
+        as a binary output (``<model>.cbc`` by default, the name of the
+        file already registered on that unit when it is shared, for example
+        with the flow or BCT package); < 0 printed in the listing file.
+    idptcon : int, (default is 0)
+        immobile domain concentrations: 0 or negative not saved; > 0 the
+        unit, registered as an output (``<model>.cim`` by default, binary;
+        see Notes for text). With BCT MULTIFILE, USG-T writes
+        ``<root><species>_DPT.CON`` instead and IDPTCON is only a flag: the
+        constructor does not register it, it can be the unit of a package of
+        the model, and a DATA entry for it in a loaded name file is kept with
+        its name and file type. Without MULTIFILE, a value equal to the unit
+        of a package or of the listing file is rejected by ``write_file``
+        (see Notes).
     icbndimflg : int (0,1), (default is 1)
         a flag active domain for the immobile (matrix) domain the same as
         that for the mobile (fracture) domain
@@ -135,7 +144,9 @@ class MfUsgDpt(Package):
     unitnumber : int, default is 158.
         File unit number.
     filenames : str or list of str
-        Filenames to use for the package and the output files.
+        Filenames for the package, the ipakcb file and the idptcon file, in
+        this order. A unit that is already registered as an output keeps its
+        file name and file type; see Notes for registering it afterwards.
     add_package : bool, default is True
         Flag to add the initialised package object to the parent model object.
 
@@ -173,7 +184,12 @@ class MfUsgDpt(Package):
     2.8.1:1386, 1405) and the soil rate only with adsorption (1335, 1354):
     with option 4 the water rate, and the soil rate without adsorption, are
     read and not applied (a defect of USG-T 2.8.1, measured with the local
-    2.8.1 build: the results do not change with them). With BCT chain
+    2.8.1 build: the results do not change with them). ``write_file``
+    raises ``NotImplementedError`` (before the file is opened) when one of
+    those rates is not 0 in every cell; construction and load accept it, so
+    a loaded file can be corrected (the rate set to 0) before it is
+    written. The air-water rate, and the soil rate with adsorption, are
+    applied and not checked. With BCT chain
     decay, USG-T generates the daughter from the air-water decay of the
     parent (dpt2aw_adsorb.f 2.8.1:829, 848); this was run with the local
     2.8.1 build, with STOTIO and with SPTLRCTIM.
@@ -183,8 +199,49 @@ class MfUsgDpt(Package):
     mobile domain (dpt2aw_adsorb.f 2.8.1:739-741, 759-760), and USG-T
     allocates IKAWI_FN only with A-W_ADSORB (glo2btnu1.f 2.8.1:110-112).
     With a BCT package without A-W_ADSORB, the local builds of 2.8.1 and
-    2.7.0 stopped with IZODIM 0, 1 and 4 alike. FloPy does not check this
-    yet: it writes that combination without an error or a warning.
+    2.7.0 stopped with IZODIM 0, 1 and 4 alike. ``write_file`` raises
+    ``NotImplementedError`` for that combination (before the file is
+    opened); construction and load accept it, so a loaded model can be
+    corrected (A-W_ADSORB in BCT) before it is written.
+
+    The IDPTCON and IPAKCB units are registered as model outputs when the
+    package is built or loaded (the name-file entry and its file type are
+    kept on load, with BCT MULTIFILE too; built with MULTIFILE, IDPTCON is
+    not registered), so the name file lists them and the outputs are written
+    in the model folder. A model built in memory that relied on the engine
+    default file (``fort.NN``, no name-file entry) now gets ``<model>.cim``
+    and ``<model>.cbc``. A loaded IDPTCON unit without a name-file entry is
+    not registered, so the model is written as it was read; a loaded IPAKCB
+    unit without an entry is registered as ``<model>.cbc``. The registration
+    follows the ``ipakcb`` and ``idptcon`` given to the constructor, and the
+    BCT MULTIFILE option the model has then: changing them, or adding the
+    BCT package, afterwards does not change the registered outputs. An
+    IDPTCON equal to IPAKCB or to the unit of the mobile concentration file
+    shares that output: USG-T writes both in one file.
+
+    Without BCT MULTIFILE, ``write_file`` raises ``ValueError`` (before the
+    file is opened) when IDPTCON is the unit of a package of the model or of
+    the listing file: USG-T writes the immobile concentrations on that unit
+    when the OC saves the concentration, and then the local builds of 2.8.1
+    and 2.7.0 did not end normally. The check does not look at whether the
+    OC saves the concentration: with an OC that never does, USG-T writes
+    nothing on the unit and runs, but the value is still rejected.
+
+    USG-T writes the IDPTCON file as REAL*8 binary with DPOUT or DPIO in
+    BAS, as binary without CONC SAVE FORMAT in OC, and as text otherwise
+    (gwt2dptu1.f 2.8.1:2422-2430, 2621-2629); the local builds of 2.8.1 and
+    2.7.0 stop when the name-file entry has the other type. ``write_file``
+    raises ``ValueError`` (before the file is opened) when the registered
+    entry does not match. The constructor registers the unit as binary, or
+    keeps the file type of an output already registered on it: a model built
+    in memory with CONC SAVE FORMAT needs the unit registered as text, before
+    the package is built or afterwards, with
+    ``model.add_output_file(idptcon, fname=name, binflag=False,
+    package="DPT")`` (afterwards, without ``fname`` the file is renamed). The
+    check is skipped with BCT MULTIFILE. It does not look at whether the OC
+    saves the concentration: with CONC SAVE FORMAT and an OC that never
+    does, USG-T writes nothing on the unit and runs with either entry type,
+    but a binary entry is still rejected.
 
     The per-species data (``adsorbim``, ``flichim``, ``zodrwim``,
     ``zodrsim``, ``zodrawim``, ``fodrwim``, ``fodrsim``, ``fodrawim``)
@@ -286,12 +343,13 @@ class MfUsgDpt(Package):
         if unitnumber is None:
             unitnumber = self._defaultunit()
 
+        filenames = self._prepare_filenames(filenames, 3)
         super().__init__(
             model,
             extension,
             self._ftype(),
             unitnumber,
-            self._prepare_filenames(filenames),
+            filenames[0],
         )
 
         self._generate_heading()
@@ -530,6 +588,28 @@ class MfUsgDpt(Package):
                     blangawim[icomp],
                     name="blangawim",
                 )
+
+        # output units, after every check: a rejected package registers none
+        # (with BCT MULTIFILE, IDPTCON is only a flag and is not registered)
+        used = {u for p in model.packagelist for u in p.unit_number}
+        bct = model.get_package("BCT")
+        multifile = bct is not None and "MULTIFILE" in bct.options.split()
+        if self.ipakcb is not None and self.ipakcb > 0 and self.ipakcb not in used:
+            self.set_cbc_output_file(self.ipakcb, model, filenames[1])
+        listing = set(model.lst.unit_number)
+        if self.idptcon > 0 and not multifile and self.idptcon not in used | listing:
+            # an output already registered on the unit keeps its file type
+            binflag = True
+            if self.idptcon in model.output_units:
+                idx = model.output_units.index(self.idptcon)
+                binflag = model.output_binflag[idx]
+            model.add_output_file(
+                self.idptcon,
+                fname=filenames[2],
+                extension="cim",
+                binflag=binflag,
+                package=self._ftype(),
+            )
 
         if add_package:
             self.parent.add_package(self)
@@ -1174,7 +1254,106 @@ class MfUsgDpt(Package):
                 "2.7.0 reads only CONCIM for an immobile component, so it reads "
                 "this file out of order and without an error"
             )
+        self._check_aw_bct()
+        self._check_unapplied_decay()
+        self._check_idptcon_format()
         return "".join(entries), notes
+
+    def _check_unapplied_decay(self):
+        """NotImplementedError for an IZODIM/IFODIM=4 rate that USG-T 2.8.1
+        reads and does not apply (water; soil without adsorption) and that is
+        not 0 in every cell (checked when writing, after the other checks)."""
+        applied = {
+            "w": "only with options 1 and 3 (gwt2dptu1.f 2.8.1:1386, 1405)",
+            "s": "only with adsorption (gwt2dptu1.f 2.8.1:1335, 1354)",
+        }
+        for name, flag in self._decay_names(self.izodim, self.ifodim):
+            kind = name[4:-2]
+            if flag != 4 or kind not in applied or (kind == "s" and self.iadsorbim):
+                continue
+            for icomp, arr in enumerate(getattr(self, name)):
+                if isinstance(arr, Util3d) and np.any(arr.array != 0):
+                    option = "IZODIM" if name[0] == "z" else "IFODIM"
+                    raise NotImplementedError(
+                        f"MfUsgDpt: {name.upper()} of component {icomp + 1} is "
+                        f"not 0 with {option}=4. USG-T 2.8.1 reads it "
+                        "(gwt2dptu1.f 2.8.1:473-504, 554-585) and does not "
+                        f"apply it: it applies this rate {applied[kind]}; with "
+                        "the local 2.8.1 build the results did not change with "
+                        f"it. Set {name} to 0."
+                    )
+
+    def _check_aw_bct(self):
+        """NotImplementedError for A-W_ADSORBIM with a BCT package without
+        A-W_ADSORB (checked when writing, after the other checks)."""
+        bct = self.parent.get_package("BCT")
+        if self.aw_adsorbim and bct is not None and not bct.aw_adsorb:
+            raise NotImplementedError(
+                "MfUsgDpt: A-W_ADSORBIM needs A-W_ADSORB in the BCT package. "
+                "USG-T computes the air-water area of the mobile domain for "
+                "every node and uses it, with IKAWI_FN, for the immobile "
+                "air-water terms (dpt2aw_adsorb.f 2.8.1:355-415, 739-741, "
+                "759-761; gwt2dptu1.f 2.8.1:862-863), and allocates those "
+                "arrays only with A-W_ADSORB (glo2btnu1.f 2.8.1:111-112). The "
+                "local builds of "
+                "USG-T 2.8.1 and 2.7.0 stopped (SIGSEGV) with this input, with "
+                "IZODIM 0, 1 and 4. Add A-W_ADSORB to the BCT package or remove "
+                "A-W_ADSORBIM."
+            )
+
+    def _check_idptcon_format(self):
+        """ValueError, without BCT MULTIFILE, when IDPTCON is the unit of a
+        package of the model or of the listing file, or when the registered
+        IDPTCON output has another file type than the one USG-T writes on it
+        (binary with DPOUT or DPIO in BAS or without CONC SAVE FORMAT in OC,
+        text otherwise)."""
+        model = self.parent
+        if self.idptcon <= 0:
+            return
+        bct = model.get_package("BCT")
+        if bct is not None and "MULTIFILE" in bct.options.split():
+            return
+        owners = [
+            p.name[0]
+            for p in model.packagelist + [model.lst]
+            if self.idptcon in p.unit_number
+        ]
+        if owners:
+            raise ValueError(
+                f"MfUsgDpt: the IDPTCON unit {self.idptcon} is the unit of the "
+                f"{owners[0]} package. Without BCT MULTIFILE, USG-T writes the "
+                "immobile domain concentrations on that unit (gwt2dptu1.f "
+                "2.8.1:2392, 2590) when the OC saves the concentration, and "
+                "then the local builds of USG-T 2.8.1 and 2.7.0 did not end "
+                "normally. The check does not look at the OC. Build the DPT "
+                "package again with a unit of its own, or with IDPTCON 0 or "
+                "less."
+            )
+        if self.idptcon not in model.output_units:
+            return
+        bas = model.get_package("BAS6")
+        oc = model.get_package("OC")
+        # flopy.modflow.ModflowBas has no DPOUT or DPIO and ModflowOc no CONC
+        # SAVE FORMAT; without OC there is no CONC SAVE FORMAT either
+        binary = bool(
+            getattr(bas, "double_out", False)
+            or getattr(bas, "double_io", False)
+            or getattr(oc, "cspcfm", None) is None
+        )
+        idx = model.output_units.index(self.idptcon)
+        if bool(model.output_binflag[idx]) != binary:
+            want = "binary" if binary else "text"
+            have = "text" if binary else "binary"
+            fname = model.output_fnames[idx]
+            raise ValueError(
+                f"MfUsgDpt: the IDPTCON unit {self.idptcon} is registered as a "
+                f"{have} file, but USG-T writes it as {want} (binary with DPOUT "
+                "or DPIO in BAS or without CONC SAVE FORMAT in OC, text "
+                "otherwise; gwt2dptu1.f 2.8.1:2422-2430, 2621-2629) and stops on "
+                "the other type. Register it with model.add_output_file("
+                f"{self.idptcon}, fname={fname!r}, binflag={binary}, "
+                "package='DPT')."
+            )
 
     def write_file(self, f=None):
         """
@@ -1251,12 +1430,51 @@ class MfUsgDpt(Package):
             if openfile:
                 f_obj.close()
 
-        # set package unit number
-        unitnumber, filenames = get_unitnumber_from_ext_unit_dict(
-            model, cls, ext_unit_dict, kwargs["ipakcb"]
-        )
+        # package unit number, and the name-file entries of the output units
+        # (only DATA entries: with BCT MULTIFILE, IDPTCON is only a flag and
+        # can be the unit of a package)
+        unitnumber = None
+        filenames = [None, None, None]
+        data_units = []
+        package_units = []
+        no_entry = []
+        if ext_unit_dict is not None:
+            unitnumber, filenames[0] = model.get_ext_dict_attr(
+                ext_unit_dict, filetype=cls._ftype()
+            )
+            for idx, unit in ((1, kwargs["ipakcb"]), (2, kwargs["idptcon"])):
+                item = ext_unit_dict.get(unit) if unit > 0 else None
+                if item is None:
+                    if idx == 2 and unit > 0:
+                        no_entry.append(unit)
+                    continue
+                ftype = item.filetype.upper()
+                if not ftype.startswith("DATA"):
+                    package_units.append(unit)
+                    continue
+                filenames[idx] = os.path.basename(item.filename)
+                data_units.append((unit, filenames[idx], "BINARY" in ftype))
+                model.add_pop_key_list(unit)
 
-        return cls(model, unitnumber=unitnumber, filenames=filenames, **kwargs)
+        known = set(model.output_units)
+        dpt = cls(model, unitnumber=unitnumber, filenames=filenames, **kwargs)
+        # an IDPTCON unit without a name-file entry stays as it was (USG-T
+        # writes fort.NN); the default output is only for a model built in
+        # memory
+        for unit in no_entry:
+            if unit not in known and unit in model.output_units:
+                model.remove_output(unit=unit)
+        # a package loaded after this one is not known to the constructor
+        for unit in package_units:
+            if unit in model.output_units:
+                model.remove_output(unit=unit)
+        # a name-file entry is kept with its name and file type, also with
+        # BCT MULTIFILE, where the constructor registers no IDPTCON output
+        for unit, fname, binflag in data_units:
+            model.add_output_file(
+                unit, fname=fname, binflag=binflag, package=cls._ftype()
+            )
+        return dpt
 
     @classmethod
     def _load_kwargs(cls, f_obj, model, ext_unit_dict):
