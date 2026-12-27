@@ -2301,6 +2301,24 @@ semantic implementation verified against `tvmu2.f`:
   FloPy against the original runs.
 - Limits: see Gap §15 of `USGT_roadmap.md`.
 
+### DPT output units, A-W_ADSORB in BCT and decay option 4 rates
+
+- `MfUsgDpt` registers IPAKCB and IDPTCON as model outputs when built or
+  loaded (`<model>.cbc`, `<model>.cim` by default; the name-file entry and
+  its file type are kept on load). Behaviour change: a model built in memory
+  no longer leaves the IDPTCON output to the engine default `fort.NN`.
+- `write_file` rejects, before the file is opened: A-W_ADSORBIM without
+  A-W_ADSORB in BCT (`NotImplementedError`); a decay option 4 rate that
+  USG-T 2.8.1 reads and does not apply and is not 0 (`NotImplementedError`;
+  behaviour change, it was written before); an IDPTCON equal to the unit of
+  a package or of the listing file, and an IDPTCON output registered with
+  another file type than the one USG-T writes (`ValueError`; both skipped
+  with BCT MULTIFILE).
+- `filenames` takes the package, the IPAKCB file and the IDPTCON file.
+- `autotest/test_usgt_dpt_units.py` (new); `Ex4_Dual_Domain` added to
+  `autotest/test_usgt_examples_rewrite.py`.
+- Limits: see Gap §16 of `USGT_roadmap.md`.
+
 ## Install
 
 FloPy (the Python package) is installed from the fork. Executables such as
