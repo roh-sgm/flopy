@@ -629,6 +629,17 @@ AW = {
     "alangawim": 3.5,
     "blangawim": 4.5,
 }
+# A-W_ADSORB in BCT, which A-W_ADSORBIM in DPT needs (glo2btnu1.f 111-112)
+AW_BCT = {
+    "aw_adsorb": True,
+    "iarea_fn": 4,
+    "ikawi_fn": 1,
+    "awarea_x2": 0.0,
+    "awarea_x1": 0.0,
+    "awarea_x0": 50.0,
+    "alangaw": 0.01,
+    "blangaw": 0.1,
+}
 CHAIN_BCT = {
     "chaindecay": True,
     "spatialreact": True,
@@ -797,7 +808,7 @@ def test_dpt_write_rechecks_aw_enabled_after_build(function_tmpdir, counts, matc
     ],
 )
 def test_dpt_write_supported_mutations(function_tmpdir, built, mutation, head, vals):
-    m = _model(function_tmpdir, "wv", bct={})
+    m = _model(function_tmpdir, "wv", bct=AW_BCT if built is AW else {})
     dpt = MfUsgDpt(m, **{**BASE, **built})
     for key, value in mutation.items():
         setattr(dpt, key, value)

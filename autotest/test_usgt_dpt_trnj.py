@@ -40,6 +40,7 @@ from flopy.mfusg import (
     MfUsgSms,
 )
 from flopy.modflow import ModflowDis
+from flopy.utils import Util3d
 
 # distinct values per array (component 2 adds 0.01 where it has its own)
 PHIF, PRS, BULK, DLIM, DDTR, SIM, DDSD = 0.41, 0.21, 1.61, 0.51, 0.111, 0.91, 0.121
@@ -97,7 +98,16 @@ def _aw_kw(iarea, mcomp):
     return kw
 
 
-def _decay4_kw(ads, izod, ifod, mcomp):
+def _unapplied(name, ads, izod, ifod):
+    """Whether USG-T 2.8.1 reads the option-4 rate ``name`` and does not
+    apply it (water; soil without adsorption; 1335, 1354, 1386, 1405):
+    write_file rejects it unless it is 0."""
+    flag = izod if name[0] == "z" else ifod
+    return flag == 4 and (name[4] == "w" or (name[4] == "s" and not ads))
+
+
+def _decay4_kw(ads, izod, ifod, mcomp, applied_only=False):
+    """With applied_only, the rates USG-T reads and does not apply are 0."""
     kw = {"iadsorbim": ads, "izodim": izod, "ifodim": ifod}
     if ads:
         kw["adsorbim"] = _per(ADS, mcomp)
@@ -110,6 +120,8 @@ def _decay4_kw(ads, izod, ifod, mcomp):
         ("fodrawim", FAW),
     ):
         kw[name] = _per(value, mcomp)
+        if applied_only and _unapplied(name, ads, izod, ifod):
+            kw[name] = [0.0] * mcomp
     kw["concim"] = _per(C1, mcomp)
     return kw
 
@@ -164,34 +176,42 @@ DECAY4 = {
 }
 
 
-def _expected(ads, izod, ifod, iarea, mcomp):
+def _expected(ads, izod, ifod, iarea, mcomp, applied_only=False):
     """(header tokens, values) of the file USG-T reads, by hand: option 1
-    (427-437, 508-518) next to option 4 (473-504, 554-585)."""
+    (427-437, 508-518) next to option 4 (473-504, 554-585). With
+    applied_only, the rates USG-T reads and does not apply are 0, so the
+    order is checked with the applied ones."""
+    zw = 0.0 if applied_only and izod == 4 else ZW
+    zs = 0.0 if applied_only and izod == 4 and not ads else ZS
+    fw = 0.0 if applied_only and ifod == 4 else FW
+    fs = 0.0 if applied_only and ifod == 4 and not ads else FS
     head = ["0", "0", "1", str(ads), "0", str(izod), str(ifod)]
     head += ["A-W_ADSORBIM", str(iarea), "1"]
     vals = [PHIF, PRS] + ([BULK] if ads else []) + [DDTR]  # 263-308
     vals += [AMAX] if iarea == 1 else [X2, X1, X0]  # RP1, 356-358
     for i in range(mcomp):
         d = 0.01 * i
+        dzw, dzs = (d if zw else 0.0), (d if zs else 0.0)
+        dfw, dfs = (d if fw else 0.0), (d if fs else 0.0)
         vals += [AL + d, BL + d]  # RP2, 394-396
         if ads:
             vals.append(ADS + d)  # 399-410
-        vals += {0: [], 1: [ZW + d], 4: [ZW + d, ZS + d, ZAW + d]}[izod]
+        vals += {0: [], 1: [ZW + d], 4: [zw + dzw, zs + dzs, ZAW + d]}[izod]
         vals += {
             0: [],
             1: [FW + d],
-            4: [FW + d, FS + d, FAW + d],
+            4: [fw + dfw, fs + dfs, FAW + d],
         }[ifod]
         vals.append(C1 + d)  # 604-631
     return head, [round(v, 6) for v in vals]
 
 
 def _build_decay4(ws, name, case, structured=False):
+    """Built to be written: the rates USG-T reads and does not apply are 0."""
     ads, izod, ifod, iarea, mcomp = DECAY4[case]
     m = _model(ws, name, structured=structured, counts=(mcomp, 0, 0))
-    dpt = MfUsgDpt(
-        m, **BASE, **_aw_kw(iarea, mcomp), **_decay4_kw(ads, izod, ifod, mcomp)
-    )
+    kw = _decay4_kw(ads, izod, ifod, mcomp, applied_only=True)
+    dpt = MfUsgDpt(m, **BASE, **_aw_kw(iarea, mcomp), **kw)
     return m, dpt
 
 
@@ -203,7 +223,7 @@ def test_trnj_decay4_written_sequence(function_tmpdir, case):
     _, dpt = _build_decay4(function_tmpdir, "ws", case)
     _write_quiet(dpt)
     got = _values(Path(dpt.fn_path).read_text())
-    assert got == _expected(*DECAY4[case])
+    assert got == _expected(*DECAY4[case], applied_only=True)
 
 
 @pytest.mark.parametrize("structured", [False, True], ids=["disu", "structured"])
@@ -231,9 +251,17 @@ def test_trnj_decay4_load_hand_file(function_tmpdir, case, structured):
             ]
             assert _first(dpt.fodrawim[i]) == round(FAW + d, 6)
         assert _first(dpt.concim[i]) == round(C1 + d, 6)
-    # rewritten: the same data as the hand file
+    # rewritten as it is: rejected (rates read and not applied, not 0)
+    _assert_rejected_untouched(dpt, NotImplementedError, "ZODRWIM|FODRWIM")
+    # corrected in FloPy (those rates set to 0), then rewritten
+    for name in ("zodrwim", "zodrsim", "fodrwim", "fodrsim"):
+        if _unapplied(name, ads, izod, ifod):
+            arrs = getattr(dpt, name)
+            for i in range(mcomp):
+                arrs[i] = Util3d(m, arrs[i].shape, np.float32, 0.0, name=name)
     _write_quiet(dpt)
-    assert _values(Path(dpt.fn_path).read_text()) == (head, vals)
+    expected = _expected(*DECAY4[case], applied_only=True)
+    assert _values(Path(dpt.fn_path).read_text()) == expected
 
 
 def test_trnj_decay4_fixed_format_round_trip(function_tmpdir):

@@ -42,12 +42,7 @@ from flopy.utils import Util2d
 
 EXAMPLES = get_example_data_path() / "mfusg_transport"
 
-# (id, example folder, name file). Ex4_Dual_Domain is left out: DPT writes the
-# immobile concentration on its IDPTCON unit (33), FloPy does not claim that
-# unit, so the rewritten name file keeps it with the path of the source folder
-# and the rewritten run writes there. Claiming the unit is not enough to add
-# the case back: the example folder ships DualDomain.CIM, and a file that is
-# there before the run is not counted as an output.
+# (id, example folder, name file)
 CASES = [
     ("ex1-test1", "Ex1_1D", "BTN_Test1.nam"),
     ("ex1-test1-cn", "Ex1_1D", "BTN_Test1_C-N.nam"),
@@ -61,6 +56,7 @@ CASES = [
     ("ex3-conduit", "Ex3_CLN_Conduit/Conduit", "Conduit.nam"),
     ("ex3-dispersion", "Ex3_CLN_Conduit/Dispersion", "Conduit_Dispersion.nam"),
     ("ex3-nest", "Ex3_CLN_Conduit/Nest", "Conduit_Nest.nam"),
+    ("ex4-dualdomain", "Ex4_Dual_Domain", "DualDomain.nam"),
     ("ex5-henry", "Ex5_Henry", "Henry.nam"),
     ("ex6-heat", "Ex6_Stallman/Heat", "Stallman_Heat.nam"),
     ("ex6-solute", "Ex6_Stallman/Solute", "Stallman_Solute.nam"),
@@ -123,6 +119,10 @@ UNCHANGED = {
     "ex9-kd": {"PFAS_Kd.ddn"},
     "ex9-tracer": {"PFAS.ddn"},
 }
+
+# Outputs that an example folder ships from an earlier run. They are left out
+# of the copy, so the original run writes them and they count as its outputs.
+SHIPPED = {"Ex4_Dual_Domain": {"DualDomain.CIM"}}
 
 SENTINEL = b"SENTINEL"
 
@@ -531,11 +531,16 @@ def _copy_example(sub, ws, nam):
         for name in names:
             if name.casefold() == Path(fname).name.casefold():
                 cited[folder / name] = fname
+    shipped = {source / n for n in SHIPPED.get(sub, set())}
     shutil.copytree(
         source,
         ws,
         ignore=lambda d, names: [
-            n for n in names if Path(d) / n in cited or n.casefold() in LEFTOVER
+            n
+            for n in names
+            if Path(d) / n in cited
+            or Path(d) / n in shipped
+            or n.casefold() in LEFTOVER
         ],
     )
     for path, fname in cited.items():
@@ -550,9 +555,13 @@ def test_usgt_example_copy_has_cited_names(function_tmpdir, case):
     ignores case on macOS and Windows."""
     case_id, sub, nam = case
     ws = _copy_example(sub, function_tmpdir / case_id, nam)
-    assert _fold(os.listdir(ws)) == _fold(os.listdir(EXAMPLES / sub)) - LEFTOVER
+    assert _fold(os.listdir(ws)) == (
+        _fold(os.listdir(EXAMPLES / sub)) - LEFTOVER - _fold(SHIPPED.get(sub, set()))
+    )
     for _, _, fname in _entries(ws, nam):
         source = EXAMPLES / sub / fname
+        if fname in SHIPPED.get(sub, set()):
+            continue
         if source.parent.is_dir() and Path(fname).name.casefold() in (
             _fold(os.listdir(source.parent)) - LEFTOVER
         ):
