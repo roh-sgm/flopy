@@ -68,6 +68,13 @@ class MfUsgBct(Package):
         3: Langmuir isotherm)
     ict : int (default is 0)
         transport solution scheme (0:water phase concentration, 1:total concentration)
+        USG-T 2.8.1 and 2.7.0 stop while reading BCT with ICT = 1 (glo2btnu1.f
+        lines 279-283); with values other than 0 and 1 they run their unfinished
+        total concentration branches, which ignore porosity, adsorption and decay
+        (glo2btnu1.f lines 3666-3669 and 3893-3896; gwt2dptu1.f lines 1409-1412),
+        also without DPT. write_file raises NotImplementedError for 1 and ValueError
+        for any value other than 0 and 1; construction and load accept them, so
+        a loaded file can be corrected (ict set to 0) before it is written.
     cinact : float (default is -1.0)
         concentration value that will be output at inactive nodes
     ciclose : float (default is 1e-6)
@@ -1616,6 +1623,19 @@ class MfUsgBct(Package):
         """
         # checked before the file is opened (opening truncates it)
         self._check_write()
+        if self.ict == 1:
+            raise NotImplementedError(
+                "BCT ict=1 (total concentration): USG-T 2.8.1 and 2.7.0 stop while "
+                "reading BCT with 'OPTION CURRENTLY NOT AVAILABLE' (glo2btnu1.f "
+                "lines 279-283) and run no transport"
+            )
+        if self.ict != 0:
+            raise ValueError(
+                f"BCT ict={self.ict} must be 0 or 1: with another value USG-T runs "
+                "its unfinished total concentration branches, which ignore porosity, "
+                "adsorption and decay (glo2btnu1.f lines 3666-3669 and 3893-3896; "
+                "gwt2dptu1.f lines 1409-1412)"
+            )
         if self.parent.structured and self.chaindecay and any(self.nparent):
             warnings.warn(
                 "BCT CHAINDECAY with NPARENT > 0 on a structured grid: USG-T 2.8.1 "
