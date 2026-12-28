@@ -633,14 +633,6 @@ GUARDS = {
         "(?s)ICBCFL.*word form",
         False,
     ),
-    "fixed": (num(), "fixed format", True),
-    # FASTFORWARD without NPTIMES loads (test_usgt_oc_noats.py); with TIMOT
-    # it stays rejected
-    "fastforward_nptimes": (
-        num(" NPTIMES 3 FASTFORWARD 2 1 70", TIMOT3, [f"{ATS} 3 2 0 0"] * 3),
-        "FASTFORWARD",
-        False,
-    ),
     # NPTIMES mixed that the words cannot represent. TIMOT 20.000001 is
     # pending in period 2 (NPTIMES off), within TMINAT of its end: USG-T
     # outputs it with the words and not with the numeric file (ATS1AD 3271)

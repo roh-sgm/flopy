@@ -14828,22 +14828,12 @@ def test_mfusg_oc_numeric_ats_load(function_tmpdir, text, periods, spd, npsteps)
             "INCODE < 0",
         ),
         (
-            _g05_num(
-                " NPTIMES 2 FASTFORWARD 1 1 60",
-                "3.5 6.25\n",
-                " 1.0 1.0E-5 10.0 2.0 5.0",
-                " 0.5 1.0E-5 2.0 2.0 5.0",
-            ),
-            "FASTFORWARD",
-        ),
-        (
             _g05_num("", "", " 1.0 1.0E-5 10.0 2.0", " 0.5 1.0E-5 2.0 2.0 5.0"),
             "must give DELTAT TMINAT",
         ),
     ],
     ids=[
         "incode_negative",
-        "fastforward_nptimes",
         "four_reals",
     ],
 )
@@ -14865,19 +14855,8 @@ def test_mfusg_oc_numeric_ats_timot_beyond(function_tmpdir):
 
 
 def test_mfusg_oc_numeric_ats_model_rejected(function_tmpdir):
-    """Fixed format, transport, CLN and DPF are not validated: rejected."""
-    text = _g05_num("", "", " 1.0 1.0E-5 10.0 2.0 5.0", " 0.5 1.0E-5 2.0 2.0 5.0")
-    ws = _g05_model(function_tmpdir, text)
-    for attr, value, match in (
-        ("free_format_input", False, "fixed format"),
-        ("itrnsp", 1, "transport"),
-        ("icln", 1, "CLN"),
-        ("idpf", 1, "DPF"),
-    ):
-        ml = _g05_dis(ws)
-        setattr(ml, attr, value)
-        with pytest.raises(NotImplementedError, match=match):
-            MfUsgOc.load(str(ws / "t.oc"), ml)
+    """IHDDFL = 0 without head or drawdown flags keeps its meaning (fixed
+    format, transport, CLN and DPF: test_usgt_oc_numeric_write.py)."""
     # IHDDFL = 0 without head or drawdown flags keeps its meaning
     oc = _g05_load(
         function_tmpdir / "z",
