@@ -2319,6 +2319,19 @@ semantic implementation verified against `tvmu2.f`:
   `autotest/test_usgt_examples_rewrite.py`.
 - Limits: see Gap §16 of `USGT_roadmap.md`.
 
+### ICT check in BCT
+
+- `MfUsgBct.write_file` rejects, before the file is opened, ICT = 1
+  (`NotImplementedError`: USG-T 2.8.1 and 2.7.0 stop while reading BCT)
+  and values other than 0 and 1 (`ValueError`: USG-T runs unfinished
+  total concentration branches that ignore porosity, adsorption and
+  decay, with and without DPT). Behaviour change, also against the
+  official FloPy: the file was written before. Construction and load
+  accept any value.
+- `autotest/test_usgt_bct_ict.py` (new).
+- Limits: see the total concentration paragraph of Gap §16 of
+  `USGT_roadmap.md`.
+
 ## Install
 
 FloPy (the Python package) is installed from the fork. Executables such as
