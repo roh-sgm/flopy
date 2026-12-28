@@ -2332,6 +2332,22 @@ semantic implementation verified against `tvmu2.f`:
 - Limits: see the total concentration paragraph of Gap §16 of
   `USGT_roadmap.md`.
 
+### Numeric OC with ATS records: transport, CLN, DPF and fixed format
+
+- `MfUsgOc.load` converts numeric OC with ATS records to words also with
+  transport (ISPCFL and the concentration columns of IOFLG), CLN, DPF, in
+  fixed format `(5F10.3,4I10)` and with FASTFORWARD(C) and NPTIMES. These
+  used to raise `NotImplementedError`. Run with USG-T 2.8.1 and 2.7.0.
+- New rejections where USG-T reads the file (limits of FloPy): a
+  fixed-format ATS value that is not exact in single precision (0.1 and
+  1.0E-5), ITRNSP 2 or 4 without SAVE HEAD in any period, a record NPTIMES
+  other than the one of the first line with FASTFORWARD(C) or ITRNSP 2,
+  BOOTSTRAPPING with DPF or DPT, and short or unusual flag lines with
+  transport in free format.
+- `autotest/test_usgt_oc_numeric_write.py` (new); the tests of the retired
+  rejections leave `test_usgt_oc_numeric.py` and `test_usg_transport.py`.
+- Limits: see Gap §13 of `USGT_roadmap.md`.
+
 ## Install
 
 FloPy (the Python package) is installed from the fork. Executables such as
