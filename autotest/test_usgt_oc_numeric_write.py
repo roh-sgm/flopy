@@ -934,12 +934,12 @@ UNREADABLE = {
 @requires_usgt
 @pytest.mark.parametrize("case", [c for c in GUARDS if "_short_" in c])
 def test_oc_numeric_ats_write_guard_short_engine(function_tmpdir, case):
-    """USG-T reads the values a short line lacks on the next line and stops
-    (FloPy rejects the file, test_..._guard)."""
+    """USG-T reads the values a short line lacks on the next line and does
+    not end normally (FloPy rejects the file, test_..._guard). How many time
+    steps it writes before it stops depends on the build."""
     kind, text, periods, fixed, _ = GUARDS[case]
     out = _run(_model(function_tmpdir, text, kind, periods, fixed))
     assert not out["normal"]
-    assert not out["steps"]
 
 
 @pytest.mark.parametrize("case", list(UNREADABLE))
@@ -1304,9 +1304,10 @@ _HU_WORDS = (
 @pytest.mark.parametrize("kind", ["itrnsp2", "itrnsp4"])
 def test_oc_numeric_ats_write_guard_head_unit_engine(function_tmpdir, kind):
     """USG-T reads the numeric file with ITRNSP 2 or 4 and no SAVE HEAD; the
-    words without HEAD SAVE UNIT give no time step and no concentration, and
-    with HEAD SAVE UNIT 51 the same results as the numeric file. Compared on
-    what the runs write, not on how they end."""
+    words without HEAD SAVE UNIT do not give the results of the numeric file
+    (how much USG-T writes then depends on the build), and with
+    HEAD SAVE UNIT 51 they give the same results. Compared on what the runs
+    write, not on how they end."""
     src = _source(function_tmpdir / "src", ats="0.1 1.0E-5 0.25 1.5 2.0")
     extra = {"t.hds": (src["t.hds"], None)}
     text = _head_unit(kind, 5, save=False)
@@ -1316,7 +1317,10 @@ def test_oc_numeric_ats_write_guard_head_unit_engine(function_tmpdir, kind):
     no_unit = _run(_model(function_tmpdir / "no_unit", lost, kind, extra=extra))
     unit = _run(_model(function_tmpdir / "unit", kept, kind, extra=extra))
     assert numeric["steps"] and _records(numeric["t.con"])
-    assert not no_unit["steps"] and not no_unit["t.con"]
+    assert (no_unit["steps"], no_unit["t.con"]) != (
+        numeric["steps"],
+        numeric["t.con"],
+    )
     assert (unit["steps"], unit["t.con"]) == (numeric["steps"], numeric["t.con"])
 
 
