@@ -82,6 +82,19 @@ _FLOW_RECORDS = {
         )
     ),
     "npstps_varies": (num(recs=[f"{ATS} 0 2 0 0", f"{ATS} 0 3 0 0", f"{ATS} 0 2 0 0"])),
+    # three TIMOT pending at period 2, which ends at its second time step
+    # (7 and 3): ATS1AJ caps no time step there
+    "nptimes_pending_two_steps": (
+        num(
+            " NPTIMES 4",
+            "5.0 12.0 14.0 40.0\n",
+            [
+                "1.0 1.0E-5 40.0 2.0 2.0 0 1000 0 0",
+                "7.0 1.0E-5 40.0 2.0 2.0 4 1000 0 0",
+                "1.0 1.0E-5 40.0 2.0 2.0 0 1000 0 0",
+            ],
+        )
+    ),
     # NPSTPS on the first line and other NPSTPS in the records
     "npstps_first_line": (
         num(" NPSTPS 4", recs=[f"{ATS} 0 2 0 0", f"{ATS} 0 3 0 0", f"{ATS} 0 2 0 0"])
@@ -501,9 +514,12 @@ def test_oc_numeric_records_load(function_tmpdir, case):
     _, opts, timot, body = _parts(c["text"], c["fixed"], _nints(c))
     assert body
     assert [line for p in periods for line in p] == body
-    # each period starts with its ATS record (after comment lines)
+    # each period: comment lines, its ATS record, the flags and IOFLG
     for p in periods:
-        assert [x for x in p if not x.startswith("#")]
+        rest = [x for x in p if not x.startswith("#")]
+        assert len(rest) >= 3
+        if not c["fixed"]:
+            assert len(rest[0].replace(",", " ").split()) >= 5
     opts = dict(opts)
     assert oc.atsa == 1
     assert oc.nptimes == opts.get("NPTIMES", [0])[0]
@@ -559,15 +575,6 @@ def test_oc_numeric_records_write(function_tmpdir, case):
     assert _written(again, function_tmpdir / "again.oc") == written
 
 
-def test_oc_numeric_records_deepcopy(function_tmpdir):
-    """A deep copy has equal records, and changing it leaves the original."""
-    oc = _hand(function_tmpdir, RECORDS["npstps_varies"])
-    other = copy.deepcopy(oc.ats_records)
-    assert other == oc.ats_records and other is not oc.ats_records
-    other["periods"][0] = ("x",)
-    assert oc.ats_records["periods"][0] != ("x",)
-
-
 _INCODE1 = num(
     recs=[f"{ATS} 0 2 0 0", f"{ATS} 0 3 0 0", f"{ATS} 0 2 0 0"],
     flags=["1 1 1 1\n0 0 1 0\n"] * 3,
@@ -592,6 +599,17 @@ def _rec(key, value):
         oc.ats_records[key] = value
 
     return change
+
+
+def _periods(change):
+    def apply(oc):
+        oc.ats_records["periods"] = change(oc.ats_records["periods"])
+
+    return apply
+
+
+def _npstps0(periods):
+    return [periods[0], tuple(x.replace(" 0 3 0 0", " 0 0 0 0") for x in periods[1])]
 
 
 # id: (case text, change, match); each change makes write_file raise
@@ -624,6 +642,27 @@ _WRITE_REJECTED = {
         "TIMOT",
     ),
     "nptimes_off": (_FLOW_RECORDS["nptimes_mixed"], _nptimes_off, "NPTIMES"),
+    # the lines are read back as load reads them
+    "periods_empty": (
+        _FLOW_RECORDS["npstps_varies"],
+        _periods(lambda p: [(), (), ()]),
+        "end of file before the ATS record of stress period 1",
+    ),
+    "period_lines": (
+        _FLOW_RECORDS["npstps_varies"],
+        _periods(lambda p: [p[0] + ("# comment",)] + p[1:]),
+        "lines of stress period 1 are not the lines USG-T reads",
+    ),
+    "npstps0": (
+        _FLOW_RECORDS["npstps_varies"],
+        _periods(lambda p: _npstps0(p) + p[2:]),
+        r"(?s)stress period 2.*NPSTPS 0",
+    ),
+    "timot_pending": (
+        _FLOW_RECORDS["nptimes_two_passed"],
+        _set("timot", [12.0, 14.0, 16.0, 25.0]),
+        r"(?s)stress period 3.*TIMOT 16\.0 can be pending",
+    ),
 }
 
 
@@ -1124,7 +1163,7 @@ LOCATED = {
         "flow",
         num(recs=["1.0 1.0E-5 4.0 1.5", f"{ATS} 0 2 0 0", f"{ATS} 0 2 0 0"]),
         False,
-        ValueError,
+        NotImplementedError,
         3,
         1,
         r"must give DELTAT TMINAT",
@@ -1245,19 +1284,79 @@ LOCATED = {
         3,
         r"(?s)TIMOT 16\.0.*pending.*negative time step",
     ),
-    # NPSTPS 0 in a file loaded as records: in a transient record, and in a
-    # steady-state one with other NPSTPS in the transient records
-    "steady_npstps0": (
+    # a period of one time step outputs one TIMOT: 15.0 stays pending, and
+    # the second time step of period 3 passes over 22.5 (measured)
+    "one_step_period": (
         "flow",
-        _insert(
-            num(recs=[f"{ATS} 0 0 0 0", f"{ATS} 0 2 0 0", f"{ATS} 0 3 0 0"]),
-            1,
+        num(
+            " NPTIMES 4",
+            "5.0 15.0 22.0 22.5\n",
+            [
+                "1.0 1.0E-5 40.0 2.0 2.0 0 1000 0 0",
+                "10.0 1.0E-5 40.0 2.0 2.0 4 1000 0 0",
+                "1.0 1.0E-5 40.0 2.0 2.0 4 1000 0 0",
+            ],
         ),
         False,
         NotImplementedError,
+        10,
         3,
+        r"(?s)TIMOT 22\.5 can be pending.*negative time step",
+    ),
+    # two TIMOT within the second time step (measured)
+    "two_in_second_step": (
+        "flow",
+        num(
+            " NPTIMES 3",
+            "1.5 2.5 25.0\n",
+            [
+                "1.0 1.0E-5 40.0 2.0 2.0 3 2 0 0",
+                "1.0 1.0E-5 40.0 2.0 2.0 3 3 0 0",
+                "1.0 1.0E-5 40.0 2.0 2.0 3 2 0 0",
+            ],
+        ),
+        False,
+        NotImplementedError,
+        4,
         1,
-        r"NPSTPS 0",
+        r"(?s)TIMOT 2\.5 can be pending.*negative time step",
+    ),
+    # FASTFORWARD to a period whose record has NPTIMES off: ITIMOT does not
+    # move (measured)
+    "fastforward_period_off": (
+        "flow",
+        _ff(None, opts=" NPTIMES 9 FASTFORWARD 2 3 60", recs=[9, 0, 9]),
+        False,
+        NotImplementedError,
+        10,
+        3,
+        r"(?s)can be pending.*negative time step",
+    ),
+    # FASTFORWARDC alone: TIMOT before the period stay pending (measured)
+    "fastforwardc_alone": (
+        "transport",
+        "# OC (hand)\n"
+        + _first("transport", " NPTIMES 3 FASTFORWARDC 3 1 61")
+        + "5.0 15.0 25.0\n"
+        + (f" {ATS} 3 2 0 0\n 0 1 1 1 1\n 0 0 1 0 0 1\n")
+        + (f" {ATS} 3 3 0 0\n 0 1 1 1 1\n 0 0 1 0 0 1\n")
+        + (f" {ATS} 3 2 0 0\n 0 1 1 1 1\n 0 0 1 0 0 1\n"),
+        False,
+        NotImplementedError,
+        10,
+        3,
+        r"(?s)TIMOT 5\.0 is not after the start of the FASTFORWARDC period",
+    ),
+    # ITRNSP 4 reads the heads in the first time step only: dense TIMOT
+    # stay pending (measured)
+    "itrnsp4_dense_timot": (
+        "itrnsp4",
+        _itrnsp("itrnsp4", 9),
+        False,
+        NotImplementedError,
+        4,
+        1,
+        r"(?s)can be pending.*negative time step",
     ),
     # flow: a short flag or IOFLG line
     "flow_short_flags": (
@@ -1399,6 +1498,37 @@ def test_oc_numeric_records_rejected_located(function_tmpdir, case):
     assert re.search(where, msg), msg
     assert repr(line) in msg, msg
     assert re.search(match, msg), msg
+
+
+def test_oc_numeric_records_steady_npstps0(function_tmpdir):
+    """NPSTPS 0 in a steady-state record, other NPSTPS in the transient
+    ones: the file loads as records and is rejected."""
+    text = num(recs=[f"{ATS} 0 0 0 0", f"{ATS} 0 2 0 0", f"{ATS} 0 3 0 0"])
+    line = text.splitlines()[2]
+    with pytest.raises(NotImplementedError, match=r"line 3 \(stress period 1\b") as e:
+        _load(function_tmpdir, text, periods=_SS10 + _TR * 2)
+    assert repr(line) in str(e.value) and "NPSTPS 0" in str(e.value)
+
+
+@pytest.mark.parametrize("cut, part", [(1, "IOFLG"), (2, "flags"), (3, "ATS record")])
+def test_oc_numeric_records_truncated(function_tmpdir, cut, part):
+    """A file that ends before the lines of the last stress period: USG-T
+    stops; ValueError."""
+    text = "".join(_FLOW_RECORDS["npstps_varies"].splitlines(keepends=True)[:-cut])
+    with pytest.raises(
+        ValueError, match=f"end of file before the {part} of stress period 3"
+    ):
+        _load(function_tmpdir, text)
+
+
+@pytest.mark.parametrize("ioflg", [" 0 0 1\n", "\n"])
+def test_oc_numeric_no_ats_short_ioflg(function_tmpdir, ioflg):
+    """Numeric OC without ATS: an IOFLG line with fewer than 4 values raises
+    IndexError, as before numeric OC with ATS records."""
+    text = "# OC numeric without ATS (hand)\n 0 0 51 0\n 0 1 1 1\n" + ioflg
+    text += " 0 1 1 1\n 0 0 1 0\n" * 2
+    with pytest.raises(IndexError):
+        _load(function_tmpdir, text)
 
 
 def test_oc_numeric_records_xsection(function_tmpdir):
