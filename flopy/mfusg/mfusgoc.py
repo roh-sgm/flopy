@@ -108,8 +108,8 @@ def _read_timot(f, nptimes):
                 )
             if line[:1] == "#":
                 raise ValueError(
-                    "MfUsgOc: a comment line here: USG-T stops (it reads the "
-                    "line as TIMOT)"
+                    "MfUsgOc: a comment line here is not supported: USG-T stops "
+                    "(it reads the line as TIMOT)"
                 )
             words = re.split(r"\s*,\s*|\s+", line.strip())
             if words[-1] == "" and len(words) > 1:
