@@ -4,6 +4,7 @@ the MfusgOc class as `flopy.mfusg.MfusgOc`.
 
 """
 
+import io
 import math
 import os
 import re
@@ -95,30 +96,58 @@ def _timot_value(word):
 def _read_timot(f, nptimes):
     """Read the NPTIMES output times that follow the first OC record like
     USG-T (PTIMES1RP, list-directed READ of DOUBLE values over as many lines
-    as needed)."""
+    as needed). An error names the first TIMOT line."""
+    first = f.n + 1
     timot = []
-    while len(timot) < nptimes:
-        line = f.readline()
-        if not line:
-            raise ValueError(
-                f"MfUsgOc: end of file while reading {nptimes} TIMOT values"
-            )
-        words = re.split(r"\s*,\s*|\s+", line.strip())
-        if words[-1] == "" and len(words) > 1:
-            words.pop()  # a comma that ends the line
-        if words == [""]:
-            continue  # blank line
-        if "" in words:
-            raise ValueError(
-                f"MfUsgOc: TIMOT line {line.strip()!r} has a null value (not supported)"
-            )
-        timot += [_timot_value(w) for w in words]
+    try:
+        while len(timot) < nptimes:
+            line = f.readline()
+            if not line:
+                raise ValueError(
+                    f"MfUsgOc: end of file while reading {nptimes} TIMOT values"
+                )
+            if line[:1] == "#":
+                raise ValueError(
+                    "MfUsgOc: a comment line here: USG-T stops (it reads the "
+                    "line as TIMOT)"
+                )
+            words = re.split(r"\s*,\s*|\s+", line.strip())
+            if words[-1] == "" and len(words) > 1:
+                words.pop()  # a comma that ends the line
+            if words == [""]:
+                continue  # blank line
+            if "" in words:
+                raise ValueError(
+                    f"MfUsgOc: TIMOT line {line.strip()!r} has a null value (not "
+                    "supported)"
+                )
+            timot += [_timot_value(w) for w in words]
+    except ValueError as e:
+        if f.n < first:
+            raise
+        raise ValueError(_timot_where(f, first) + str(e)[9:]) from None
     if len(timot) > nptimes:
         raise ValueError(
-            f"MfUsgOc: the TIMOT lines have {len(timot)} values but NPTIMES is "
-            f"{nptimes} (USG-T would ignore the extra values)"
+            _timot_where(f, first) + f"the TIMOT lines have {len(timot)} values "
+            f"but NPTIMES is {nptimes} (USG-T would ignore the extra values)"
         )
     return timot
+
+
+def _timot_where(f, n):
+    """Start of the message of a TIMOT error at line n."""
+    return f"MfUsgOc: line {n} (TIMOT): {f.text(n)!r}: "
+
+
+def _check_timot_order(f, n, timot):
+    """PTIMES1RP stops unless TIMOT increases by more than TMINAT, which is
+    1.0E-10 there (glo2basu1.f 1152-1166 set it before 1276)."""
+    for a, b in pairwise(timot):
+        if not b - a > _TIMOT_GAP:
+            raise ValueError(
+                _timot_where(f, n) + f"TIMOT values {a!r} and {b!r} are not "
+                "increasing by more than TMINAT=1.0E-10 (USG-T stops)"
+            )
 
 
 def _ats_action(text):
@@ -246,7 +275,7 @@ def _fixed_int(field, name):
     if re.fullmatch(r"[+-]?\d+", text) is None or abs(int(text)) >= 2**31:
         raise ValueError(
             f"MfUsgOc: {name} field {field!r} of fixed-format numeric output "
-            "control is not an INTEGER (USG-T stops)"
+            "control is not an INTEGER FloPy reads under I10"
         )
     return int(text)
 
@@ -296,95 +325,123 @@ def _warn_unreached(option, isp, its, nper, nstp, ats):
         )
 
 
+class _Lines:
+    """A file read line by line that counts and keeps the lines it reads
+    (without the line end), for the line numbers of error messages."""
+
+    def __init__(self, f, start=0):
+        self.f = f
+        self.name = getattr(f, "name", "")
+        self.start = start  # lines before the first one read
+        self.n = start  # number of the last line read
+        self.lines = []
+
+    def readline(self):
+        line = self.f.readline()
+        if line:
+            self.n += 1
+            self.lines.append(line.rstrip("\r\n"))
+        return line
+
+    def seek(self, pos):
+        self.f.seek(pos)
+        if pos == 0:
+            self.n = self.start
+            self.lines = []
+
+    def text(self, n):
+        """Line n as read, without the line end."""
+        return self.lines[n - self.start - 1]
+
+
+def _ioflg_actions(rows, layers):
+    """PRINT and SAVE actions of IOFLG rows: one row for all layers, or with
+    layers one row per layer (HEAD, DRAWDOWN and, with transport, CONC)."""
+    names = ("PRINT HEAD", "PRINT DRAWDOWN", "SAVE HEAD", "SAVE DRAWDOWN")
+    names += ("PRINT CONC", "SAVE CONC")
+    on = [[] for _ in names]
+    for k, row in enumerate(rows):
+        values = [int(v) for v in row[:4]]
+        values += [type_from_iterable(row, index=4), type_from_iterable(row, index=5)]
+        for i, v in enumerate(values):
+            if v != 0:
+                on[i].append(f" {k + 1}")
+    if not layers:
+        order = (0, 1, 4, 2, 3, 5)
+        return [names[i] for i in order if on[i]]
+    return [names[i] + "".join(on[i]) for i in range(6) if on[i]]
+
+
 class _NumericAts:
-    """Numeric output control with ATS records (ATS1RP) written as words.
+    """Numeric output control with ATS records (ATS1RP), loaded as words or
+    as records.
 
     USG-T reads one ATS record and one set of flags per stress period
-    (GWF2BAS7OC once per period with ATS, mfusg.f 158-165). The word form
-    keeps the values USG-T uses: ATS1RP replaces values below its limits by
-    the defaults, sets DELTAT=PERLEN in steady-state periods and caps DELTAT
-    by TIMOT when the record has NPTIMES > 0, which the word form does not
-    do. The record NPTIMES switches TIMOT on or off; its value bounds the
-    TIMOT read in GWF2FASTFORWARD, GWT2FASTFORWARD and, with ITRNSP 2, in
-    GWF2READHEADS, so there it must be the one of the first line (with
-    ITRNSP 4 the heads are read at time 0 only, mfusg.f 316-321, and the
-    value does not act). The record NPSTPS is used as
-    MOD(KSTP,NPSTPS), so a negative value acts as its absolute value. IBOOT
-    acts when it is 1 and IBOOTSCALE when it is not 0, and only with
-    BOOTSTRAPPING; they become BOOTSTRAP, NOBOOTSTRAP, BOOTSTRAPSCALE and
-    NOBOOTSTRAPSCALE when they change (SGWF2BAS7N keeps them between
-    periods). INCODE < 0 reuses the head, drawdown and concentration flags of
-    the previous period; ICBCFL = 2 makes every later budget compact
-    (IBDOPT = 2). With transport USG-T reads ISPCFL and 6 IOFLG values per
-    layer (glo2basu1.f 3594-3671); ISPCFL = 0 writes no concentration, like
-    IHDDFL = 0 for heads and drawdowns. CLN and DPF read nothing more here.
+    (GWF2BAS7OC once per period with ATS, mfusg.f 158-165); the ATS record is
+    read with URDCOM, which skips lines with '#' in column 1 before it. The
+    word form keeps the values USG-T uses: ATS1RP replaces values below its
+    limits by the defaults, sets DELTAT=PERLEN in steady-state periods and
+    caps DELTAT by TIMOT when the record has NPTIMES > 0, which the word form
+    does not do. The record NPTIMES switches TIMOT on or off; its value
+    bounds the TIMOT read in GWF2FASTFORWARD, GWT2FASTFORWARD and, with
+    ITRNSP 2, in GWF2READHEADS (with ITRNSP 4 the heads are read at time 0
+    only, mfusg.f 316-321). The record NPSTPS is used as MOD(KSTP,NPSTPS),
+    so a negative value acts as its absolute value. IBOOT acts when it is 1
+    and IBOOTSCALE when it is not 0, and only with BOOTSTRAPPING; they become
+    BOOTSTRAP, NOBOOTSTRAP, BOOTSTRAPSCALE and NOBOOTSTRAPSCALE when they
+    change (SGWF2BAS7N keeps them between periods). INCODE < 0 reuses the
+    head, drawdown and concentration flags of the previous period; ICBCFL =
+    2 makes every later budget compact (IBDOPT = 2). With transport USG-T
+    reads ISPCFL and 6 IOFLG values per layer (glo2basu1.f 3594-3671);
+    ISPCFL = 0 writes no concentration, like IHDDFL = 0 for heads and
+    drawdowns. CLN and DPF read nothing more here.
 
     In fixed format USG-T reads the record with (5F10.3,4I10) as DOUBLE
     values (ATS1RP) and the flags and IOFLG with (4I10), (5I10) or (6I10);
     with transport and INCODE > 0 the six values of a layer under (5I10)
     take two lines. A field Fortran reads as a number with an explicit
-    point, implied decimals, an exponent or blanks is loaded; any other
-    field raises ValueError, also some that gfortran reads (a lone sign or
-    point, an exponent letter without digits, Q exponents, Inf, a value
-    beyond the DOUBLE range, a comma in an integer field). A value that,
-    once the defaults replace the values below the limits, is not a REAL
-    is rejected for any of the five values (0.1 and 1.0E-5 are rejected):
-    the word form gives REAL values, and USG-T uses the DOUBLE one.
+    point, implied decimals, an exponent or blanks is read; any other field
+    raises ValueError, also some that gfortran reads (a lone sign or point,
+    an exponent letter without digits, Q exponents, Inf, a value beyond the
+    DOUBLE range, a comma in an integer field). In free format the flag and
+    IOFLG values are the leading integers of their line, separated by
+    blanks or, with transport, by a comma, as USG-T reads them.
 
-    In free format with transport the flag and IOFLG values are the leading
-    integers of their line, separated by blanks or by a comma, as USG-T
-    reads them. A line with fewer than USG-T reads (5 and 6) is rejected:
-    USG-T goes on reading on the next line, and other text after the
-    integers (a comment, '/', an empty value) is not read by FloPy. Text
-    after the integers is rejected only on such a short line; a full line
-    followed by a comment is loaded. An empty value between commas and a
-    repeat count (4*1) among the values USG-T reads are rejected, although
-    USG-T reads them.
+    The file loads as words when the word form represents it. It loads as
+    records (MfUsgOc.ats_records, written back line by line) when the word
+    form cannot represent what USG-T reads: NPSTPS that changes between
+    transient records, NPTIMES on and off in records (other than where the
+    words act the same, _check_nptimes_off), a DELTAT capped by TIMOT or a
+    fixed-format value that is not a REAL, ICBCFL other than 0 before the
+    first ICBCFL = 2, a record NPTIMES larger than the one of the first line
+    with FASTFORWARD(C) or ITRNSP 2, FASTFORWARD(C) with NPTIMES on and off,
+    and ITRNSP 2 or 4 without SAVE HEAD in any period (the words write HEAD
+    SAVE UNIT only with SAVE HEAD).
 
-    The word form has one NPTIMES and one NPSTPS for all periods. NPSTPS
-    may differ in steady-state records: every time step of a steady-state
-    period is output (ATS1AD), so the words take the NPSTPS common to the
-    transient records (with none, the common NPSTPS or else none). NPTIMES
-    may be off in some records when the words, with NPTIMES on, act the same
-    in those periods in any case (_check_nptimes_off): up to the last such
-    period no time step of a period with NPTIMES on can reach two pending
-    TIMOT (ITIMOT moves by one per time step), and the first TIMOT not
-    reached for certain before a period with NPTIMES off (even if every
-    transient period ended TMINAT before PERLEN) is beyond its end plus
-    TMINAT and, in a transient period, minus TMINAT not before the end plus
-    TMAXAT (no time step cut at it, ATS1AJ 6C). A TIMOT within rounding of
-    these limits is rejected. This also rejects files where USG-T gives the
-    same results: two TIMOT reached in one time step and the second output
-    in the next one, two TIMOT in the first two time steps of a transient
-    period, a TIMOT that is reached only if no transient period ends early
-    (for example a TIMOT at the end of a transient period with NPTIMES on
-    followed by one with NPTIMES off), and, without RTS, ETS, FHB and QRT
-    time series, the TMAXAT limit.
-
-    Rejected because the word form cannot represent what USG-T reads: a
-    DELTAT capped by TIMOT to a value that is not a REAL, a fixed-format
-    value that is not a REAL, ICBCFL other than 0 before the first
-    ICBCFL = 2, NPSTPS that changes between transient records, and NPTIMES
-    on and off in records other than as above. Rejected as limits of FloPy
-    (USG-T reads the file): with FASTFORWARD(C) or ITRNSP 2, a record
-    NPTIMES > 0 other than the one of the first line; FASTFORWARD(C) with
-    NPTIMES on and off (the TIMOT checks assume a run from time 0); ITRNSP 2
-    or 4 without SAVE HEAD in any period (USG-T reads the heads from the
-    head unit of the first line, and the words write HEAD SAVE UNIT only
-    with SAVE HEAD); and, in MfUsgOc.load, BOOTSTRAPPING with DPF or DPT.
-    Rejected because USG-T crashes:
-    NPTIMES > 0 in a record without TIMOT (not allocated). Rejected because
-    USG-T ends normally with wrong results: a first transient time step
-    beyond NPTIMES+1 (TIMOT read out of bounds; the period is not
-    simulated) and INCODE < 0 in stress period 1 (IOFLG not set; undefined
-    output, no heads written). FASTFORWARD(C) without NPTIMES is loaded:
-    USG-T reads one record per stress period, also in the periods it skips
-    (mfusg.f 158-159).
+    The file is rejected, with the line, its stress period and the line as
+    it is in the file, where USG-T does not run it or where FloPy does not
+    read the line. ValueError where USG-T stops, NotImplementedError for a
+    limit of FloPy or where USG-T ends with wrong results; a flag or IOFLG
+    line with fewer values than USG-T reads raises NotImplementedError.
+    Checked in this order of the file, so a limit of FloPy does not hide a
+    later rejection: a line FloPy does not read; NPTIMES > 0 in a record
+    without TIMOT (USG-T reads TIMOT, which it did not allocate, and
+    crashes); a first transient time step beyond NPTIMES+1 (ATS1RP reads
+    TIMOT(KPER) outside TIMOT; the period is not simulated); INCODE < 0 in
+    stress period 1 (IOFLG not set); a record NPTIMES smaller than the one
+    of the first line with FASTFORWARD(C) or ITRNSP 2; INCODE > 0 with
+    XSECTION and more than one layer (USG-T reads one IOFLG line for all
+    layers, FloPy one per layer). Once the file is read, as records: a
+    record with NPSTPS 0 (MOD(KSTP,0) in ATS1AD), and TIMOT left pending
+    while NPTIMES is off (_check_lag).
     """
 
-    def __init__(self, model, kwargs, words):
+    def __init__(self, model, kwargs, words, f):
+        self.f = f
         self.fixed = not model.free_format_input
         self.itrnsp = model.itrnsp
+        bas = model.get_package("BAS6")
+        self.xsection = bool(getattr(bas, "ixsec", False))
         # FASTFORWARD(C) with NPTIMES: USG-T reads TIMOT up to the record
         # NPTIMES while it fast-forwards
         self.ff = ""
@@ -392,6 +449,8 @@ class _NumericAts:
             self.ff = " and ".join(
                 n for n in ("FASTFORWARD", "FASTFORWARDC") if n in words
             )
+        # GWF2FASTFORWARD moves ITIMOT past the TIMOT before the time it reads
+        self.ff_period = kwargs.get("ispfast", 0) if "FASTFORWARD" in words else 0
         dis = model.get_package("DIS")
         if dis is None:
             dis = model.get_package("DISU")
@@ -410,57 +469,162 @@ class _NumericAts:
         self.head = None  # head, drawdown and concentration words of IOFLG
         self.compact = False
         self.cbc_before = 0  # first ICBCFL other than 0 before an ICBCFL = 2
+        self.limit = False  # the word form cannot represent the file
+        self.records = []  # the lines of each stress period
+        self.record_lines = []  # line number of the ATS record of each period
+        self.npstps0 = None  # line number and period of a record NPSTPS 0
+
+    def where(self, n, kper, part):
+        """Start of the message of a rejected line."""
+        return (
+            f"MfUsgOc: numeric OC with ATS records, line {n} (stress period "
+            f"{kper + 1}, {part}): {self.f.text(n)!r}: "
+        )
+
+    def read_period(self, kper, nlay):
+        """Read the lines of stress period kper; return its word actions."""
+        f = self.f
+        first = f.n
+        line = f.readline()
+        while line[:1] == "#":
+            # URDCOM skips them before the ATS record
+            line = f.readline()
+        lines = self.record(line, kper)
+        if self.fixed:
+            values = self.flag_values(kper)
+        else:
+            n = 5 if self.itrnsp else 4
+            values = self.values(f.readline(), n, "flags", kper)
+        nflags = f.n
+        incode, ihddfl, ibudfl, icbcfl = (int(v) for v in values[:4])
+        ispcfl = int(values[4]) if self.itrnsp else 0
+        self.flags(kper, incode, icbcfl, nflags)
+        if ibudfl != 0:
+            lines.append("PRINT BUDGET")
+        if icbcfl != 0:
+            lines.append("SAVE BUDGET")
+        if incode < 0:
+            # USG-T reuses IOFLG
+            lines += self.actions(ihddfl, ispcfl)
+        else:
+            if incode > 0 and nlay > 1 and self.xsection:
+                raise NotImplementedError(
+                    self.where(nflags, kper, "flags") + "INCODE > 0 with "
+                    "XSECTION in BAS6: USG-T reads one IOFLG line for all "
+                    "layers (glo2basu1.f 3692-3699) and FloPy one per layer "
+                    "(a FloPy limit)"
+                )
+            rows = [self.ioflg(incode, kper) for _ in range(nlay if incode else 1)]
+            nbud = len(lines)
+            lines += _ioflg_actions(rows, incode > 0)
+            lines[nbud:] = self.actions(ihddfl, ispcfl, lines[nbud:])
+        self.records.append(tuple(f.lines[first - f.start : f.n - f.start]))
+        return lines
 
     def record(self, line, kper):
         """Word actions for the ATS record of stress period kper."""
         kp = kper + 1
+        n = self.f.n
+        self.record_lines.append(n)
+        where = self.where(n, kper, "ATS record")
+        if not line:
+            raise ValueError(
+                f"MfUsgOc: end of file before the ATS record of stress period {kp}"
+            )
         if self.fixed:
             # (5F10.3,4I10) read from the line (ATS1RP): DOUBLE values
             line = line.rstrip("\r\n")
-            values = [
-                _fixed_real(line[10 * i : 10 * i + 10], name)
-                for i, name in enumerate(_ATS_WORDS)
-            ]
-            nptk, npsk, iboot, ibootscale = [
-                _fixed_int(line[50 + 10 * i : 60 + 10 * i], name)
-                for i, name in enumerate(("NPTIMES", "NPSTPS", "IBOOT", "IBOOTSCALE"))
-            ]
+            try:
+                values = [
+                    _fixed_real(line[10 * i : 10 * i + 10], name)
+                    for i, name in enumerate(_ATS_WORDS)
+                ]
+                nptk, npsk, iboot, ibootscale = [
+                    _fixed_int(line[50 + 10 * i : 60 + 10 * i], name)
+                    for i, name in enumerate(
+                        ("NPTIMES", "NPSTPS", "IBOOT", "IBOOTSCALE")
+                    )
+                ]
+            except ValueError as e:
+                raise ValueError(where + str(e)) from None
         else:
             # upper case like the word form loaded from a file
             words = [w.upper() for w in re.split(r"[\s,]+", line.strip()) if w]
+            if not words:
+                raise ValueError(
+                    where + "an empty line: USG-T stops (it reads the line as "
+                    "the ATS record)"
+                )
+            if words[0].startswith("#"):
+                raise ValueError(
+                    where + "a comment that does not start in column 1: USG-T "
+                    "stops (it reads '#' as DELTAT; it skips comment lines only "
+                    "with '#' in column 1)"
+                )
             if len(words) < 5:
                 raise ValueError(
-                    f"MfUsgOc: ATS record of stress period {kp} must give "
-                    "DELTAT TMINAT TMAXAT TADJAT TCUTAT"
+                    where + "the ATS record must give DELTAT TMINAT TMAXAT "
+                    f"TADJAT TCUTAT (it gives {len(words)} values); USG-T reads "
+                    "the missing values as 0, and NPSTPS 0 gives MOD(KSTP, 0) "
+                    "in ATS1AD (undefined in Fortran)"
                 )
-            nptk, npsk, iboot, ibootscale = [
-                int(w) for w in (words[5:9] + ["0"] * 4)[:4]
-            ]
+            ints = []
+            for name, w in zip(
+                ("NPTIMES", "NPSTPS", "IBOOT", "IBOOTSCALE"), words[5:9]
+            ):
+                if w.startswith("#"):
+                    raise ValueError(
+                        where + f"after {5 + len(ints)} values, the comment "
+                        f"'#': USG-T stops (it reads '#' as {name})"
+                    )
+                if re.fullmatch(r"[+-]?\d{1,29}", w) is None:
+                    raise ValueError(
+                        where + f"{name} {w!r} is not an integer FloPy reads"
+                    )
+                ints.append(int(w))
+            nptk, npsk, iboot, ibootscale = (ints + [0] * 4)[:4]
             values = words[:5]
+            for name, value in zip(_ATS_WORDS, values):
+                try:
+                    _ats_real(value, name)
+                except ValueError:
+                    if _REAL_WORD.match(value) and len(value) <= 30:
+                        raise NotImplementedError(
+                            where + f"{name} {value!r} is beyond the REAL range "
+                            "FloPy writes back (a FloPy limit)"
+                        ) from None
+                    raise ValueError(
+                        where + f"{name} {value!r} is not a REAL number FloPy reads"
+                    ) from None
         on = nptk > 0
         if on and self.nptimes <= 0:
             raise NotImplementedError(
-                f"MfUsgOc: ATS record of stress period {kp} has NPTIMES {nptk} "
-                "but the first line gives no NPTIMES and TIMOT: USG-T reads "
-                "TIMOT, which it did not allocate (it crashes)"
+                where + f"NPTIMES {nptk}, but the first line gives no NPTIMES "
+                "and TIMOT: USG-T reads TIMOT, which it did not allocate (it "
+                "crashes)"
             )
-        if on and nptk != self.nptimes:
+        if on and nptk != self.nptimes and (self.ff or self.itrnsp == 2):
             if self.ff:
-                raise NotImplementedError(
-                    f"MfUsgOc: ATS record of stress period {kp} with {self.ff}: "
-                    f"USG-T reads TIMOT up to the record NPTIMES ({nptk}) while it "
-                    "fast-forwards; a record NPTIMES other than the one of the "
-                    f"first line ({self.nptimes}) is not supported (a FloPy "
-                    "limit; USG-T reads the file)"
+                how = (
+                    f"with {self.ff} USG-T reads TIMOT up to the record NPTIMES "
+                    f"({nptk}) while it fast-forwards"
                 )
-            if self.itrnsp == 2:
-                raise NotImplementedError(
-                    f"MfUsgOc: ATS record of stress period {kp} with ITRNSP 2: "
-                    f"USG-T reads TIMOT up to the record NPTIMES ({nptk}) when it "
-                    "reads the heads; a record NPTIMES other than the one of the "
-                    f"first line ({self.nptimes}) is not supported (a FloPy "
-                    "limit; USG-T reads the file)"
+            else:
+                how = (
+                    "with ITRNSP 2 USG-T reads the heads at TIMOT up to the "
+                    f"record NPTIMES ({nptk})"
                 )
+            if nptk < self.nptimes:
+                raise NotImplementedError(
+                    where + how + "; a record NPTIMES smaller than the one of "
+                    f"the first line ({self.nptimes}) can make USG-T compute a "
+                    "negative time step (it then ends the run there, still "
+                    "with normal termination)"
+                )
+            # larger: the TIMOT loops stop at TIMOT(NPTIMES+1) = 1.0E20
+            self.limit = True
+        if npsk == 0 and self.npstps0 is None:
+            self.npstps0 = (n, kper)
         self.timot_on.append(on)
         self.npstps.add(abs(npsk))
         text = {}
@@ -471,11 +635,9 @@ class _NumericAts:
             elif value < limit:
                 text[name] = default
             elif float(np.float32(value)) != value:
-                raise NotImplementedError(
-                    f"MfUsgOc: ATS record of stress period {kp} in fixed format: "
-                    f"{name} {value!r} is not a REAL value; USG-T reads it in "
-                    "DOUBLE, but the word form gives REAL values"
-                )
+                # USG-T uses the DOUBLE value; the word form gives REAL ones
+                self.limit = True
+                text[name] = repr(value)
             else:
                 text[name] = _stofrac_word(value).upper()
         if self.steady[kper]:
@@ -485,19 +647,20 @@ class _NumericAts:
         elif on:
             if kp > self.nptimes + 1:
                 raise NotImplementedError(
-                    f"MfUsgOc: ATS record of stress period {kp}: USG-T reads "
-                    "TIMOT beyond NPTIMES+1 for its first time step"
+                    where + "the first time step of this transient period reads "
+                    f"TIMOT({kp}), beyond NPTIMES+1 = {self.nptimes + 1} values "
+                    "of TIMOT: USG-T reads outside TIMOT (it computes a negative "
+                    "time step and ends the run there, still with normal "
+                    "termination)"
                 )
             cap = self.timot[1] if kp == 1 else self.timot[kp] - self.timot[kp - 1]
             if _ats_real(text["DELTAT"], "DELTAT") > cap:
                 if float(np.float32(cap)) != cap:
-                    raise NotImplementedError(
-                        f"MfUsgOc: ATS record of stress period {kp}: USG-T "
-                        f"caps DELTAT by TIMOT to {cap!r}, which is not a REAL "
-                        "value; USG-T reads it, but the word form cannot "
-                        "represent it"
-                    )
-                text["DELTAT"] = _stofrac_word(np.float32(cap)).upper()
+                    # USG-T caps DELTAT to a value that is not a REAL
+                    self.limit = True
+                    text["DELTAT"] = repr(cap)
+                else:
+                    text["DELTAT"] = _stofrac_word(np.float32(cap)).upper()
         real = [
             float(np.float32(_ats_real(text[name], name))) for name in _ATS_WORDS[:4]
         ]
@@ -512,38 +675,55 @@ class _NumericAts:
             self.ibootscale = scale
         return actions
 
-    def flags(self, kper, incode, icbcfl):
-        """Check the flags of stress period kper before they are used."""
-        msg = f"MfUsgOc: numeric OC with ATS records, stress period {kper + 1}: "
+    def flags(self, kper, incode, icbcfl, n):
+        """Check the flags of stress period kper (line n) before they are
+        used."""
         if incode < 0 and self.head is None:
             raise NotImplementedError(
-                msg + "INCODE < 0 reuses IOFLG, which USG-T has not set before "
-                "(undefined output)"
+                self.where(n, kper, "flags") + "INCODE < 0 reuses IOFLG, which "
+                "USG-T has not set before (undefined output)"
             )
         if icbcfl == 2:
             if self.cbc_before:
-                raise NotImplementedError(
-                    msg + f"ICBCFL = 2 after ICBCFL = {self.cbc_before} in an "
-                    "earlier period: USG-T writes the earlier budget "
-                    "non-compact and the later ones compact; it reads this, "
-                    "but the word form cannot represent it"
-                )
+                # USG-T writes the earlier budget non-compact and the later
+                # ones compact; the word form cannot represent it
+                self.limit = True
             self.compact = True
         elif icbcfl != 0 and not self.compact and not self.cbc_before:
             self.cbc_before = icbcfl
 
-    def flag_values(self, f):
+    def fixed_ints(self, n, per_line, name, kper, part):
+        """_fixed_ints with the first line of the values in the message."""
+        first = self.f.n + 1
+        try:
+            return _fixed_ints(self.f, n, per_line, name)
+        except ValueError as e:
+            if self.f.n < first:
+                raise
+            raise ValueError(self.where(first, kper, part) + str(e)) from None
+
+    def flag_values(self, kper):
         """INCODE, IHDDFL, IBUDFL, ICBCFL (and ISPCFL with transport) of a
         fixed-format file ((4I10) or (5I10))."""
         n = 5 if self.itrnsp else 4
-        return _fixed_ints(f, n, n, "INCODE IHDDFL IBUDFL ICBCFL")
+        return self.fixed_ints(n, n, "INCODE IHDDFL IBUDFL ICBCFL", kper, "flags")
 
     def values(self, line, n, name, kper):
-        """The n values of a free-format flag or IOFLG line with transport:
-        its leading integers, separated by blanks or by a comma as USG-T
-        reads them (list-directed READ). A line that gives fewer than n is
-        rejected."""
-        words = re.split(r"\s*,\s*|\s+", line.strip())
+        """The n values of a free-format flag or IOFLG line: its leading
+        integers, separated by blanks or, with transport, by a comma as
+        USG-T reads them (list-directed READ). A line that gives fewer than
+        n is rejected."""
+        where = self.where(self.f.n, kper, name if name == "IOFLG" else "flags")
+        if line[:1] == "#":
+            raise ValueError(
+                where + "a comment line here: USG-T stops (it reads the line "
+                f"as the {name}; it skips comment lines only before an ATS "
+                "record)"
+            )
+        if self.itrnsp:
+            words = re.split(r"\s*,\s*|\s+", line.strip())
+        else:
+            words = line.split() or [""]
         ints = []
         for word in words:
             if re.fullmatch(r"[+-]?\d+", word) is None:
@@ -552,30 +732,57 @@ class _NumericAts:
         if len(ints) >= n:
             return ints[:n]
         rest = words[len(ints) :]
-        msg = (
-            f"MfUsgOc: numeric OC with ATS records and transport, stress "
-            f"period {kper + 1}: the {name} line gives {len(ints)} of the {n} "
-            "integer values USG-T reads"
+        k = len(ints)
+        reads = (
+            f"{'with transport ' if self.itrnsp else ''}USG-T reads {n} integer "
+            f"values here; the line gives {k} of the {n}"
         )
+        limit = ". FloPy does not load it (a FloPy limit; USG-T reads this line)."
         if rest in ([], [""]):
-            msg += "; USG-T goes on reading on the next line"
-        elif rest[0]:
-            msg += f", then {rest[0]!r}, which FloPy does not read as a value"
-        else:
-            msg += ", then an empty value, which FloPy does not read"
-        raise NotImplementedError(msg + " (not supported by FloPy)")
+            raise NotImplementedError(
+                where + reads + ", and USG-T reads the rest on the next line. "
+                "FloPy does not read values split across lines."
+            )
+        word = rest[0]
+        if re.fullmatch(r"\d+\*\S*", word):
+            count = word.split("*")[0]
+            raise NotImplementedError(
+                where + f"{word!r} is a repeat count: USG-T reads it as {count} "
+                f"values of {word.split('*')[1] or 'the earlier value'}{limit}"
+            )
+        if word.startswith("#"):
+            raise NotImplementedError(
+                where + reads + ", then '#': USG-T stops (it reads '#' as a "
+                "value, and it is not an integer)."
+            )
+        if word.startswith("/"):
+            raise NotImplementedError(
+                where + reads + ", then '/': USG-T keeps the earlier values of "
+                "the rest" + limit
+            )
+        if not word:
+            raise NotImplementedError(
+                where + reads + ", then an empty value: USG-T keeps the earlier "
+                "value" + limit
+            )
+        if not self.itrnsp:
+            raise ValueError(
+                where + reads + f", then {word!r}, which FloPy does not read as "
+                "an integer (blanks separate the values)"
+            )
+        raise NotImplementedError(
+            where + reads + f", then {word!r}, which FloPy does not read as a value."
+        )
 
-    def ioflg(self, f, incode, kper):
+    def ioflg(self, incode, kper):
         """IOFLG values of one layer: 4, or 6 with transport. In fixed format
         (4I10) or (6I10) with INCODE = 0 and (5I10) with INCODE > 0, so with
         transport the sixth value is on the next line."""
         n = 6 if self.itrnsp else 4
         if self.fixed:
-            return _fixed_ints(f, n, n if incode == 0 else 5, "IOFLG")
-        if self.itrnsp:
-            return self.values(f.readline(), n, "IOFLG", kper)
-        # USG-T reads n values (the rest is skipped by the list-directed READ)
-        return f.readline().strip().split()[:n]
+            per_line = n if incode == 0 else 5
+            return self.fixed_ints(n, per_line, "IOFLG", kper, "IOFLG")
+        return self.values(self.f.readline(), n, "IOFLG", kper)
 
     def actions(self, ihddfl, ispcfl, ioflg=None):
         """Head, drawdown and concentration actions of IOFLG (the new one,
@@ -589,41 +796,113 @@ class _NumericAts:
             if ((self.itrnsp and ispcfl) if "CONC" in a.upper() else ihddfl)
         ]
 
-    def finish(self, kwargs):
-        """Set NPTIMES, TIMOT and NPSTPS once all ATS records are read."""
+    def finish(self, kwargs, stress_period_data, ihedun, nlay):
+        """Once all ATS records are read: set NPTIMES, TIMOT and NPSTPS of
+        the word form and return None, or return the records."""
         on = self.timot_on
         if any(on) and not all(on):
             if self.ff:
-                # the TIMOT checks assume a run from time 0
-                raise NotImplementedError(
-                    f"MfUsgOc: numeric OC with ATS records and {self.ff}: "
-                    "NPTIMES > 0 in some records and NPTIMES <= 0 in others is "
-                    "not supported"
-                )
-            self._check_nptimes_off()
+                # the TIMOT checks of the word form assume a run from time 0
+                self.limit = True
+            else:
+                try:
+                    self._check_nptimes_off()
+                except NotImplementedError:
+                    self.limit = True
         # the NPSTPS of a steady-state record does not act (ATS1AD outputs
         # every time step of a steady-state period)
         transient = {p[2] for p in self.periods if not p[0]}
         if len(transient) > 1:
-            raise NotImplementedError(
-                f"MfUsgOc: ATS records with different NPSTPS {sorted(transient)} "
-                "in transient stress periods: USG-T reads them, but the word "
-                "form has one NPSTPS for all periods"
-            )
+            self.limit = True
+        saves = any(
+            "save head" in t.lower() for v in stress_period_data.values() for t in v
+        )
+        if self.itrnsp in (2, 4) and ihedun != 0 and not saves:
+            # USG-T reads the heads from the head unit of the first line,
+            # which the words write only with SAVE HEAD
+            self.limit = True
+        if self.limit:
+            if self.npstps0 is not None:
+                n, kper = self.npstps0
+                raise NotImplementedError(
+                    self.where(n, kper, "ATS record") + "NPSTPS 0: USG-T decides "
+                    "the output with MOD(KSTP, NPSTPS) (ATS1AD), which is "
+                    "undefined for 0 in Fortran"
+                )
+            self._check_lag()
+            return {
+                "format": "fixed" if self.fixed else "free",
+                "itrnsp": self.itrnsp,
+                "nlay": nlay,
+                "periods": list(self.records),
+            }
         if transient:
             kwargs["npsteps"] = transient.pop()
         else:
             kwargs["npsteps"] = self.npstps.pop() if len(self.npstps) == 1 else 0
         if on and not any(on) and kwargs["nptimes"] > 0:
             # TIMOT is read and checked (PTIMES1RP) but not used
-            for a, b in pairwise(kwargs["timot"]):
-                if not b - a > _TIMOT_GAP:
-                    raise ValueError(
-                        f"MfUsgOc: TIMOT values {a!r} and {b!r} are not "
-                        "increasing by more than TMINAT=1.0E-10 (USG-T stops)"
-                    )
             kwargs["nptimes"] = 0
             kwargs["timot"] = None
+        return None
+
+    def _check_lag(self):
+        """Raise where USG-T can compute a negative time step because TIMOT
+        are pending (glo2basu1.f): ATS1AD (3270-3275) outputs at most one
+        TIMOT per time step and only with NPTIMES on, so TIMOT passed while
+        NPTIMES is off, or several in one time step, stay pending. ATS1AJ
+        caps the next time step at the pending TIMOT from the second time
+        step on (6C, 3426-3430: KSTP > 1, DELTAT = TIMOT(ITIMOT) - TOTIM);
+        if that TIMOT is behind TOTIM the time step is negative and USG-T
+        ends the run (mfusg.f 300-306), if it is less than TMINAT ahead the
+        run stops (ATS1AJ 9). The first two time steps of a transient period
+        output at most two TIMOT, so a third TIMOT that can be reached by
+        the end of the second time step is rejected; from the third time
+        step on, the steps end at the pending TIMOT. The end of the second
+        time step is taken at its latest (DELTAT capped as ATS1RP does, then
+        TMAXAT and TADJAT). Taken from the source, not checked for every
+        case: a steady-state period is a single time step and outputs one
+        TIMOT; a transient period with NPTIMES on ends at PERLEN (ATS1AJ 8)
+        with the TIMOT up to its end plus TMINAT output; with FASTFORWARD,
+        GWF2FASTFORWARD moves ITIMOT past the TIMOT before the time it reads
+        (2765-2774), so the periods up to the fast-forward one are not
+        checked. FASTFORWARDC alone moves only the TIMOT pointer of
+        transport (2970-2974) and is checked like a run from time 0. With
+        ITRNSP 2 USG-T reads the heads in every transient time step
+        (mfusg.f 319, 341) and GWF2READHEADS moves ITIMOT past the TIMOT
+        before TOTIM (glo2basu1.f 2123-2131): no TIMOT stays pending, and
+        nothing is checked."""
+        if self.itrnsp == 2:
+            return
+        timot = self.timot[1:]
+        done = 0  # TIMOT(1..done) output before the period
+        start = 0.0
+        for kper, period in enumerate(self.periods):
+            steady, on, _, deltat, tminat, tmaxat, tadjat = period
+            end = start + float(np.float32(self.perlen[kper]))
+            eps = 1.0e-9 * max(1.0, end)
+            pending = timot[done:]
+            if kper + 1 <= self.ff_period:
+                if kper + 1 == self.ff_period:
+                    done += sum(t - tminat <= end + eps for t in pending)
+            elif on and steady:
+                done += int(pending[0] - tminat <= end + eps)
+            elif on:
+                first = min(deltat, end - start)
+                second = min(tmaxat, first * tadjat)
+                reach = min(end, start + first + second + 5.0 * tminat)
+                if sum(t - tminat <= reach + eps for t in pending) > 2:
+                    n = self.record_lines[kper]
+                    raise NotImplementedError(
+                        self.where(n, kper, "ATS record") + f"TIMOT {pending[2]!r} "
+                        "can be pending at the end of the second time step of "
+                        "this period (USG-T outputs one TIMOT per time step and "
+                        "none while NPTIMES is off): USG-T can then compute a "
+                        "negative time step (ATS1AJ) and end the run there, "
+                        "still with normal termination"
+                    )
+                done += sum(t - tminat <= end + eps for t in pending)
+            start = end
 
     def _check_nptimes_off(self):
         """Raise unless the word form, with NPTIMES > 0 in all periods, acts
@@ -883,7 +1162,9 @@ class MfUsgOc(Package):
     nptimes : int, optional keyword (default is 0)
         Number of output times (NPTIMES).
     npsteps : int, optional keyword (default is 0)
-        Output every npsteps time steps (NPSTPS); 0 writes no NPSTPS.
+        Output every npsteps time steps (NPSTPS); 0 writes no NPSTPS. With
+        ats_records it is the NPSTPS of the first line, written there; the
+        records give their own NPSTPS.
     timot : sequence of float, optional keyword
         The nptimes output times (TIMOT), increasing by more than 1.0E-10.
         They are written once, after the first line, with their full double
@@ -892,6 +1173,14 @@ class MfUsgOc(Package):
         COMPACT BUDGET is written with AUX (auxiliary data are saved in the
         budget files). False writes COMPACT BUDGET alone; load sets it from
         the file.
+    ats_records : dict, optional keyword
+        Numeric output control with ATS records, kept as the lines of the
+        file (see Notes): "format" ("free" or "fixed"), "itrnsp", "nlay"
+        and "periods", one tuple of lines per stress period. ATS is then on
+        (atsa = 1) and stress_period_data must be None or the default
+        {(0, 0): ["save head"]}, which is taken as none (a ValueError
+        otherwise). The head, drawdown and concentration units of the first
+        line are the units given in unitnumber.
 
     Attributes
     ----------
@@ -912,9 +1201,10 @@ class MfUsgOc(Package):
     With ATS, USG-T reads output control once per stress period, so at most
     one non-empty stress_period_data entry per stress period is written, as
     ``PERIOD k [DDREFERENCE]``. DELTAT, TMINAT, TMAXAT, TADJAT and TCUTAT
-    actions keep their REAL text. Numeric output control with ATS records is
-    loaded as words for flow models in free format (one ATS record and one
-    set of flags per stress period). The record NPTIMES switches TIMOT on
+    actions keep their REAL text. Numeric output control with ATS records
+    (one ATS record and one set of flags per stress period) loads as words
+    when the word form represents it, and otherwise as records
+    (ats_records, below). In the word form the record NPTIMES switches TIMOT on
     (> 0) or off (<= 0): all off loads without NPTIMES and TIMOT, and a DELTAT
     that TIMOT caps is written as the cap when the cap is a REAL value.
     Records with NPTIMES off in some periods load with the NPTIMES and TIMOT
@@ -934,9 +1224,9 @@ class MfUsgOc(Package):
     or drawdown action, ICBCFL = 2 loads as COMPACT BUDGET without AUX, and
     with transport ISPCFL and the concentration columns of IOFLG give the
     concentration actions (ISPCFL = 0 writes none). Fixed format is read
-    as USG-T reads it (DOUBLE values of the ATS record), but loads only
-    with ATS values that are exact in single precision (0.1 and 1.0E-5 are
-    rejected). Known limit: when
+    as USG-T reads it (DOUBLE values of the ATS record), and loads as words
+    only with ATS values that are exact in single precision (0.1 and 1.0E-5
+    load as records). Known limit: when
     the run stops in a period with IHDDFL = 0
     (a steady-state period that does not converge, or a time step
     cut below TMINAT), USG-T sets IHDDFL = 1 (ATS1CT) and prints and saves
@@ -944,33 +1234,58 @@ class MfUsgOc(Package):
     (ATS1CT restores HOLD), labeled with that step and the time at its
     start, also when INCODE < 0 reuses IOFLG; the word form writes none of
     them. A transient time step that fails and is retried writes nothing.
-    NotImplementedError is raised where the word form cannot represent what
-    USG-T reads (a TIMOT cap or a fixed-format value that is not a REAL
-    value, ICBCFL other than 0
-    before the first ICBCFL = 2, NPSTPS that changes between transient
-    records, NPTIMES off where a TIMOT can be pending or act, or within
-    rounding of these limits; this check is wider than needed, see
-    _check_nptimes_off), where
-    USG-T crashes (NPTIMES in a record without TIMOT), where USG-T ends
-    normally with wrong results (a first time step beyond NPTIMES+1, which
-    is not simulated; INCODE < 0 in stress period 1, undefined output with
-    no heads written), and as limits of FloPy where USG-T reads the file:
-    with FASTFORWARD(C) or ITRNSP 2 a record NPTIMES > 0 other than the one
-    of the first line, FASTFORWARD(C) with NPTIMES on and off, ITRNSP 2 or 4
+
+    Files the word form cannot represent load as records: ats_records
+    holds, for each stress period, the lines USG-T reads (the comment lines
+    before the ATS record, the record, the flags and IOFLG) as they are in
+    the file, without the line end, and stress_period_data is empty. These
+    are a TIMOT cap or a fixed-format value that is not a REAL value,
+    ICBCFL other than 0 before the first ICBCFL = 2, NPSTPS that changes
+    between transient records, NPTIMES off where a TIMOT can be pending or
+    act (a check wider than needed, see _check_nptimes_off), a record
+    NPTIMES larger than the one of the first line with FASTFORWARD(C) or
+    ITRNSP 2, FASTFORWARD(C) with NPTIMES on and off, and ITRNSP 2 or 4
     without SAVE HEAD in any period (the words would lose the head unit
-    USG-T reads the heads from), BOOTSTRAPPING with DPF or DPT, and, in
-    free format with transport, a flag or IOFLG line with fewer leading
-    integers than USG-T reads (USG-T goes on reading on the next line; a
-    comment, '/' or an empty value after them is not read by FloPy; a full
-    line followed by a comment is loaded), and an empty value between commas
-    or a repeat count (4*1) among the values USG-T reads. A common
-    NPSTPS of 0 is loaded as no output cadence; in the
-    numeric file USG-T then evaluates MOD(KSTP,0) at every step, also for
-    a 0 in a steady-state record. The engine tests of such files pass
-    with local macOS arm64 builds and did not end normally on Linux
-    x86-64; the words FloPy writes have no NPSTPS 0 and are compared
-    with a word control on every platform. Not checked with the official
-    binary.
+    USG-T reads the heads from). write_file writes the first line from the
+    attributes (ihedfm, iddnfm, the units, ATSA, NPTIMES, npsteps,
+    FASTFORWARD(C), BOOTSTRAPPING), then TIMOT and the lines of each period
+    as they are. It raises ValueError when the model or the attributes no
+    longer match the records (NPER, format, ITRNSP, NLAY,
+    stress_period_data, a save format or saveibnd of the word form) or when
+    load would reject the lines. Set ats_records to None to write
+    stress_period_data as words instead. npsteps is the NPSTPS of the first
+    line with ats_records and the NPSTPS of the records in the word form.
+
+    Files USG-T does not run as written are rejected on load with the line,
+    its stress period and the line as it is in the file: ValueError where
+    USG-T stops (a record without the 5 REAL values or with a value that is
+    not a number, a comment or a blank line where USG-T reads a record, the
+    flags, IOFLG or TIMOT, TIMOT that do not increase by more than TMINAT,
+    1.0E-10 there), and NotImplementedError where USG-T crashes (NPTIMES in
+    a record without TIMOT) or ends the run early with normal termination:
+    a first time step beyond NPTIMES+1, INCODE < 0 in stress period 1, a
+    record NPTIMES smaller than the one of the first line with
+    FASTFORWARD(C) or ITRNSP 2, and TIMOT left pending while NPTIMES is off
+    that a time step can pass over (USG-T then computes a negative time step
+    and ends the run, see _NumericAts._check_lag). NPSTPS 0 in a file that
+    loads as records raises NotImplementedError (USG-T evaluates
+    MOD(KSTP,0)). A steady-state record with NPTIMES on beyond the last
+    TIMOT loads: USG-T reads TIMOT(KPER) beyond NPTIMES there (ATS1RP) and
+    then sets DELTAT to PERLEN. NotImplementedError also marks limits of
+    FloPy where USG-T reads the file: BOOTSTRAPPING with DPF or DPT, INCODE
+    > 0 with XSECTION and more than one layer (USG-T reads one IOFLG line
+    for all layers), a REAL value beyond the REAL range, and, in free
+    format, a flag or IOFLG line with fewer leading integers than USG-T
+    reads (USG-T goes on reading on the next line; a comment, '/' or an
+    empty value after them is not read by FloPy; a full line followed by a
+    comment is loaded), and an empty value between commas or a repeat count
+    (4*1) among the values USG-T reads. A common NPSTPS of 0 in the word
+    form is loaded as no output cadence; in the numeric file USG-T then
+    evaluates MOD(KSTP,0) at every step, also for a 0 in a steady-state
+    record. The engine tests of such files pass with local macOS arm64
+    builds and did not end normally on Linux x86-64; the words FloPy writes
+    have no NPSTPS 0 and are compared with a word control on every
+    platform. Not checked with the official binary.
 
     Numeric output control without ATS is loaded as USG-T reads it: one
     record per time step, INCODE < 0 reuses the head, drawdown and
@@ -1083,7 +1398,20 @@ class MfUsgOc(Package):
         if dis is None:
             dis = model.get_package("DISU")
 
-        if stress_period_data is None:
+        # numeric output control with ATS records kept as the lines of the
+        # file, written back as they are
+        self.ats_records = kwargs.pop("ats_records", None)
+        if self.ats_records is not None:
+            if stress_period_data is not None and stress_period_data != {
+                (0, 0): ["save head"]
+            }:
+                raise ValueError(
+                    "MfUsgOc: stress_period_data cannot be given with "
+                    "ats_records (numeric output control with ATS records has "
+                    "no stress_period_data); give None"
+                )
+            stress_period_data = {}
+        elif stress_period_data is None:
             stress_period_data = {
                 (kper, dis.nstp.array[kper] - 1): ["save head"]
                 for kper in range(dis.nper)
@@ -1149,6 +1477,8 @@ class MfUsgOc(Package):
             self.npsteps = int(kwargs.pop("npsteps"))
         if "timot" in kwargs:
             self.timot = kwargs.pop("timot")
+        if self.ats_records is not None:
+            self.atsa = 1
 
         # COMPACT BUDGET AUX (auxiliary data saved in the budget files)
         self.compact_aux = bool(kwargs.pop("compact_aux", True))
@@ -1227,6 +1557,12 @@ class MfUsgOc(Package):
                     self.savespc = True
                     if unitnumber[5] == 0:
                         unitnumber[5] = 55
+
+        if self.ats_records is not None:
+            # the units of the first numeric line
+            self.savehead = unitnumber[1] != 0
+            self.saveddn = unitnumber[2] != 0
+            self.savespc = unitnumber[5] != 0
 
         # do not create head, ddn, or cbc output files if output is not
         # specified in the oc stress_period_data
@@ -1536,15 +1872,111 @@ class MfUsgOc(Package):
 
         """
         ats, timot = self._check_before_writing()
+        text = None
+        if self.ats_records is not None:
+            text = self._records_text(timot)
         with open(self.fn_path, "w") as f_oc:
-            self._write(f_oc, ats, timot)
+            if text is not None:
+                f_oc.write(f"{self.heading}\n{text}")
+            else:
+                self._write(f_oc, ats, timot)
 
-    def _write(self, f_oc, ats, timot):
-        f_oc.write(f"{self.heading}\n")
+    def _records_text(self, timot):
+        """The numeric file of the ATS records: the first line from the
+        attributes, TIMOT, and the lines of each stress period as they are.
+        ValueError when the attributes or the model no longer match the
+        records, or when MfUsgOc.load would reject them."""
+        rec = self.ats_records
+        model = self.parent
+        nlay, nper = model.get_nrow_ncol_nlay_nper()[2:]
+        msg = "MfUsgOc: ats_records "
+        if self.stress_period_data:
+            raise ValueError(
+                msg + "and stress_period_data cannot both be given: numeric "
+                "output control with ATS records has no stress_period_data"
+            )
+        for name, word in (
+            ("chedfm", "HEAD SAVE FORMAT"),
+            ("cddnfm", "DRAWDOWN SAVE FORMAT"),
+            ("cboufm", "IBOUND SAVE FORMAT"),
+            ("cspcfm", "CONC SAVE FORMAT"),
+        ):
+            if getattr(self, name) is not None:
+                raise ValueError(
+                    msg + f"cannot be written with {name}: numeric output "
+                    f"control has no {word}"
+                )
+        if self.saveibnd:
+            raise ValueError(
+                msg + "cannot be written with saveibnd: numeric output control "
+                "does not save IBOUND"
+            )
+        periods = rec["periods"]
+        if len(periods) != nper:
+            raise ValueError(
+                msg + f"has {len(periods)} stress periods, but the model has NPER "
+                f"{nper}"
+            )
+        fmt = "free" if model.free_format_input else "fixed"
+        if rec["format"] != fmt:
+            raise ValueError(
+                msg + f"format {rec['format']!r} is not the format of the model "
+                f"({fmt!r})"
+            )
+        if rec["itrnsp"] != model.itrnsp:
+            raise ValueError(
+                msg + f"ITRNSP {rec['itrnsp']} is not the ITRNSP {model.itrnsp} "
+                "of the model"
+            )
+        if rec["nlay"] != nlay:
+            raise ValueError(
+                msg + f"NLAY {rec['nlay']} is not the NLAY {nlay} of the model"
+            )
+        ints = [self.ihedfm, self.iddnfm, self.iuhead, self.iuddn]
+        if model.get_package("BCT") is not None:
+            # 6 integers with BCT in the name file (glo2basu1.f 1190-1216)
+            ints += [self.ispcfm, self.iuspc]
+        if fmt == "fixed":
+            first = "".join(f"{int(v):10d}" for v in ints)
+        else:
+            first = "".join(f" {int(v)}" for v in ints)
+        first += " ATSA"
+        if self.nptimes > 0:
+            first += f" NPTIMES {self.nptimes}"
+        if self.npsteps > 0:
+            first += f" NPSTPS {self.npsteps}"
+        ff, boot = self._first_options()
+        lines = [first + (f" {ff}" if ff else "") + boot]
+        # TIMOT follows the first record once (PTIMES1RP); repr keeps the
+        # DOUBLE value
+        for i in range(0, len(timot), 10):
+            lines.append(" ".join(repr(t) for t in timot[i : i + 10]))
+        body = [line for p in periods for line in p]
+        # read the lines back as MfUsgOc.load reads them
+        f = _Lines(io.StringIO("".join(f"{x}\n" for x in body)), len(lines) + 1)
+        words = ["FASTFORWARD"] if self.fastforward else []
+        words += ["FASTFORWARDC"] if self.fastforwardc else []
+        kwargs = {"nptimes": self.nptimes, "timot": timot, "ispfast": self.ispfast}
+        try:
+            reader = _NumericAts(model, kwargs, words, f)
+            spd = {(k, 0): reader.read_period(k, nlay) for k in range(nper)}
+            reader.finish(kwargs, spd, self.iuhead, nlay)
+            for k, p in enumerate(periods):
+                if tuple(p) != reader.records[k]:
+                    raise ValueError(
+                        f"MfUsgOc: the lines of stress period {k + 1} are not "
+                        "the lines USG-T reads for it"
+                    )
+        except (ValueError, NotImplementedError) as e:
+            raise ValueError(
+                f"MfUsgOc: the ATS records cannot be written: {e}"
+            ) from None
+        return "".join(f"{x}\n" for x in lines + body)
 
-        # write options. BOOTSTRAPPING must sit on the first OC line (USG-T's
-        # SGWF2BAS7I parses it there; SGWF2BAS7J rejects it as a standalone
-        # record), so it is appended to the ATSA line or written as line 1.
+    def _first_options(self):
+        """FASTFORWARD(C) and BOOTSTRAPPING words of the first line."""
+        # BOOTSTRAPPING must sit on the first OC line (USG-T's SGWF2BAS7I
+        # parses it there; SGWF2BAS7J rejects it as a standalone record)
         boot = ""
         if self.bootstrapping:
             boot = f" BOOTSTRAPPING {self.iugboot:.0f}"
@@ -1564,6 +1996,14 @@ class MfUsgOc(Package):
             ff += [self.iucfastc] if icln else []
             ff += [self.iudfastc] if _has_dpt(self.parent) else []
         ff = " ".join(str(w) for w in ff)
+        return ff, boot
+
+    def _write(self, f_oc, ats, timot):
+        f_oc.write(f"{self.heading}\n")
+
+        # write options: BOOTSTRAPPING is appended to the ATSA line or
+        # written as line 1
+        ff, boot = self._first_options()
         if ats:
             f_oc.write("ATSA ")
             if self.nptimes > 0:
@@ -1927,6 +2367,8 @@ class MfUsgOc(Package):
 
         if model.verbose:
             print("loading oc package file...")
+        # line numbers for the messages
+        f = _Lines(f)
 
         # set nper
         if nper is None or nlay is None:
@@ -2028,6 +2470,8 @@ class MfUsgOc(Package):
         while line[0] == "#":
             line = f.readline().upper()
 
+        nfirst = f.n
+        ftext = f.text(nfirst)
         lnlst = line.strip().split()
         try:
             ihedfm, iddnfm = int(lnlst[0]), int(lnlst[1])
@@ -2040,9 +2484,9 @@ class MfUsgOc(Package):
         lnlst = _first_record_words(line)
         if not numericformat and lnlst and lnlst[0] in _NUMERIC_FIRST:
             raise ValueError(
-                f"MfUsgOc: USG-T reads an OC file whose first word is {lnlst[0]} "
-                "as numeric output control and stops; start the first line "
-                "with ATSA"
+                f"MfUsgOc: line {nfirst} (first line): {ftext!r}: USG-T "
+                f"reads an OC file whose first word is {lnlst[0]} as numeric "
+                "output control and stops; start the first line with ATSA"
             )
         if not numericformat:
             ispcfm = type_from_iterable(lnlst, index=4)
@@ -2082,7 +2526,8 @@ class MfUsgOc(Package):
             and (model.idpf or _has_dpt(model, ext_unit_dict))
         ):
             raise NotImplementedError(
-                "MfUsgOc: numeric OC with ATS records and BOOTSTRAPPING with "
+                f"MfUsgOc: numeric OC with ATS records, line {nfirst} (first "
+                f"line): {ftext!r}: BOOTSTRAPPING with "
                 f"{'DPF' if model.idpf else 'DPT'} is not supported (a FloPy "
                 "limit; USG-T reads the file)"
             )
@@ -2105,155 +2550,59 @@ class MfUsgOc(Package):
         if numericformat:
             # read TIMOT values
             if kwargs["nptimes"] > 0:
+                ntimot = f.n + 1
                 kwargs["timot"] = _read_timot(f, kwargs["nptimes"])
+                _check_timot_order(f, ntimot, kwargs["timot"])
             if kwargs["atsa"]:
-                atsconv = _NumericAts(model, kwargs, lnlst)
+                # one ATS record and one set of flags per stress period
+                atsconv = _NumericAts(model, kwargs, lnlst, f)
+                for iperoc in range(nper):
+                    stress_period_data[iperoc, 0] = atsconv.read_period(iperoc, nlay)
+                records = atsconv.finish(kwargs, stress_period_data, ihedun, nlay)
+                if records is not None:
+                    # the word form cannot represent the file: keep its lines
+                    stress_period_data = None
+                    kwargs["ats_records"] = records
+                elif atsconv.compact:
+                    compact = True
+                    kwargs["compact_aux"] = False
             else:
                 numflags = _NumericFlags(model, kwargs)
-            # process each line
-            lines = []
-            # Item 3 is read for each time step if adaptive time stepping is not used.
-            for iperoc in range(nper):
-                # adaptive time stepping is used, read item 3 for each stress period
-                if kwargs["atsa"]:
-                    nstp[iperoc] = 1
-                for itsoc in range(nstp[iperoc]):
-                    if not kwargs["atsa"] and numflags.skipped(iperoc, itsoc):
-                        # USG-T reads no record up to the fast-forward step
-                        continue
-                    lines = []
-                    if kwargs["atsa"]:
-                        lines += atsconv.record(f.readline(), iperoc)
-
-                    if kwargs["atsa"] and atsconv.fixed:
-                        lnlst = atsconv.flag_values(f)
-                    else:
+                # Item 3 is read for each time step
+                for iperoc in range(nper):
+                    for itsoc in range(nstp[iperoc]):
+                        if numflags.skipped(iperoc, itsoc):
+                            # USG-T reads no record up to the fast-forward step
+                            continue
+                        lines = []
                         line = f.readline()
                         lnlst = line.strip().split()
-                        if kwargs["atsa"] and atsconv.itrnsp:
-                            lnlst = atsconv.values(line, 5, "flag", iperoc)
-                    incode, ihddfl = int(lnlst[0]), int(lnlst[1])
-                    ibudfl, icbcfl = int(lnlst[2]), int(lnlst[3])
-                    ispcfl = type_from_iterable(lnlst, index=4)
-                    if kwargs["atsa"]:
-                        atsconv.flags(iperoc, incode, icbcfl)
-                        if incode < 0:
-                            # USG-T reuses IOFLG; the budget flags are read
-                            if ibudfl != 0:
-                                lines.append("PRINT BUDGET")
-                            if icbcfl != 0:
-                                lines.append("SAVE BUDGET")
-                            lines += atsconv.actions(ihddfl, ispcfl)
-                            stress_period_data[iperoc, itsoc] = list(lines)
-                            continue
-                    else:
+                        incode, ihddfl = int(lnlst[0]), int(lnlst[1])
+                        ibudfl, icbcfl = int(lnlst[2]), int(lnlst[3])
+                        ispcfl = type_from_iterable(lnlst, index=4)
                         numflags.flags(iperoc, itsoc, incode, ihddfl, icbcfl, ispcfl)
+                        # set print and save budget flags
+                        if ibudfl != 0:
+                            lines.append("PRINT BUDGET")
+                        if icbcfl != 0:
+                            lines.append("SAVE BUDGET")
                         if incode < 0:
                             # USG-T reuses IOFLG; the other flags are read
-                            if ibudfl != 0:
-                                lines.append("PRINT BUDGET")
-                            if icbcfl != 0:
-                                lines.append("SAVE BUDGET")
                             lines += numflags.actions(ihddfl, ispcfl)
                             stress_period_data[iperoc, itsoc] = list(lines)
                             continue
-                    # set print and save budget flags
-                    if ibudfl != 0:
-                        lines.append("PRINT BUDGET")
-                    if icbcfl != 0:
-                        lines.append("SAVE BUDGET")
-                    nbud = len(lines)
-                    if incode == 0:
-                        if kwargs["atsa"]:
-                            lnlst = atsconv.ioflg(f, incode, iperoc)
-                        else:
-                            line = f.readline()
-                            lnlst = line.strip().split()
-                        hdpr, ddpr = int(lnlst[0]), int(lnlst[1])
-                        hdsv, ddsv = int(lnlst[2]), int(lnlst[3])
-                        cnpr = type_from_iterable(lnlst, index=4)
-                        cnsv = type_from_iterable(lnlst, index=5)
-                        if hdpr != 0:
-                            lines.append("PRINT HEAD")
-                        if ddpr != 0:
-                            lines.append("PRINT DRAWDOWN")
-                        if cnpr != 0:
-                            lines.append("PRINT CONC")
-                        if hdsv != 0:
-                            lines.append("SAVE HEAD")
-                        if ddsv != 0:
-                            lines.append("SAVE DRAWDOWN")
-                        if cnsv != 0:
-                            lines.append("SAVE CONC")
-                    elif incode > 0:
-                        headprint = ""
-                        headsave = ""
-                        ddnprint = ""
-                        ddnsave = ""
-                        spcprint = ""
-                        spcsave = ""
-                        for k in range(nlay):
-                            if kwargs["atsa"]:
-                                lnlst = atsconv.ioflg(f, incode, iperoc)
-                            else:
-                                line = f.readline()
-                                lnlst = line.strip().split()
-                            hdpr, ddpr = int(lnlst[0]), int(lnlst[1])
-                            hdsv, ddsv = int(lnlst[2]), int(lnlst[3])
-                            cnpr = type_from_iterable(lnlst, index=4)
-                            cnsv = type_from_iterable(lnlst, index=5)
-                            if hdpr != 0:
-                                headprint += f" {k + 1}"
-                            if ddpr != 0:
-                                ddnprint += f" {k + 1}"
-                            if hdsv != 0:
-                                headsave += f" {k + 1}"
-                            if ddsv != 0:
-                                ddnsave += f" {k + 1}"
-                            if cnpr != 0:
-                                spcprint += f" {k + 1}"
-                            if cnsv != 0:
-                                spcsave += f" {k + 1}"
-                        if len(headprint) > 0:
-                            lines.append(f"PRINT HEAD{headprint}")
-                        if len(ddnprint) > 0:
-                            lines.append(f"PRINT DRAWDOWN{ddnprint}")
-                        if len(headsave) > 0:
-                            lines.append(f"SAVE HEAD{headsave}")
-                        if len(ddnsave) > 0:
-                            lines.append(f"SAVE DRAWDOWN{ddnsave}")
-                        if len(spcprint) > 0:
-                            lines.append(f"PRINT CONC{spcprint}")
-                        if len(spcsave) > 0:
-                            lines.append(f"SAVE CONC{spcsave}")
-                    if kwargs["atsa"]:
-                        lines[nbud:] = atsconv.actions(ihddfl, ispcfl, lines[nbud:])
-                    else:
+                        nbud = len(lines)
+                        rows = [
+                            f.readline().strip().split()
+                            for _ in range(nlay if incode > 0 else 1)
+                        ]
+                        lines += _ioflg_actions(rows, incode > 0)
                         lines[nbud:] = numflags.actions(ihddfl, ispcfl, lines[nbud:])
-                    stress_period_data[iperoc, itsoc] = list(lines)
-            if kwargs["atsa"]:
-                atsconv.finish(kwargs)
-                saves = any(
-                    "save head" in t.lower()
-                    for v in stress_period_data.values()
-                    for t in v
-                )
-                if model.itrnsp in (2, 4) and ihedun != 0 and not saves:
-                    # the words write HEAD SAVE UNIT only with SAVE HEAD
-                    raise NotImplementedError(
-                        f"MfUsgOc: numeric OC with ATS records and ITRNSP "
-                        f"{model.itrnsp} without SAVE HEAD in any period: USG-T "
-                        f"reads the heads from the head unit {ihedun} of the "
-                        "first line, which the words FloPy writes do not keep "
-                        "without SAVE HEAD (a FloPy limit; USG-T reads the file)"
-                    )
-                if atsconv.compact:
+                        stress_period_data[iperoc, itsoc] = list(lines)
+                if numflags.compact:
+                    # IAUXSV is never set by numeric output control
                     compact = True
                     kwargs["compact_aux"] = False
-            elif numflags.compact:
-                # IAUXSV is never set by numeric output control
-                compact = True
-                kwargs["compact_aux"] = False
 
         # Output Control Using Words
         else:
