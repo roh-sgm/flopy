@@ -41,7 +41,7 @@ All packages are listed in USG-T CUNIT array order from `mfusg.f`.
 | BCF6 | `BCF6` | `MfUsgBcf` | ✅ | `gwf2bcf-lpf-u1.f` | TABRICH items 1c (`IUZONTAB`) and 1d (`RETCRVS`, shape `(nuzones, nutabrows, 3)` = caphead/saturation/relperm) now authored/loaded/written; incomplete TABRICH write fails explicitly. See Gap §2 (resolved). Stage 5.02-B2 (checked against USG-T 2.8.1 `READBCF`/`SGWF2BCFU1S`/`SGWF2BCFU1G`): LAYCON codes `10*INTERCELLT+LAYCON` written as one integer (free) or `40I2` (fixed, 40 per line); fixed-format item 1 written and loaded with `I10,F10.3,I10,F10.3,4I10` (IKCFLAG only on DISU; F10.3 reals written with a decimal point in the mantissa, e.g. `-1.E+30`, because an exponent alone keeps the three implied decimals, and read with the same rule; checked against an F10.3 read compiled with gfortran and the USG-T listing echo), values checked to fit before the file is opened; fixed-format files with header options are rejected; TRPY only with `IKCFLAG=0`, DISU ANGLEX on `IHANISO`, connection array for any `IKCFLAG!=0`, IKCFLAG treated as 0 on structured grids; SF2, TRAN/HY and WETDRY follow the effective LAYCON (BAS `RICHARDS`/`RICHARDS_HP` promotion); new optional `alpha`/`beta`/`sr`/`brook`/`bp` arrays (appended to the signature); KV for every layer with `IKVFLAG!=0`; `write_file(f=handle)` leaves the handle open. Tests: writer order, hand-written loads (free/fixed, `OPEN/CLOSE` + shared `EXTERNAL`), round-trips, executable comparisons with sensitivity controls, and Ex3/Ex4/Ex8 rewrite = original heads. ANGLEX and KSAT have NJAGS values with DISU `IDSYMRD=1` (O8-A). Not Full: option detection when loading fixed-format files, free-format header precision, and the engine abort seen with transient BCF models whose only convertible layers are LAYCON 5 (cause not isolated). **Verified** |
 | LPF | `LPF` | `MfUsgLpf` | ✅ | `gwf2bcf-lpf-u1.f` | TABRICH 1c/1d implemented (RETCRVS replaces per-layer alpha/beta/sr/brook, which are skipped under TABRICH); parse bug fixed (nutabrows token, int cast). Stage 5.02-B1 (checked against USG-T 2.8.1 `READLPF`/`SGWF2LPFU1S`/`SGWF2LPFU1G`): Richards arrays follow the effective LAYCON (=5, with BAS `RICHARDS`/`RICHARDS_HP` promoting convertible layers) instead of every layer; `WETDRY` is loaded whenever `LAYWET!=0`; `VKCB`/`WETDRY` are written in steady-state models; `SY` uses `LAYTYP` after the `THICKSTRT` reset; the DISU connection array is written/loaded for any `IKCFLAG!=0`; item 7 is present when any `LAYWET!=0`; `write_file(f=handle)` works and leaves the handle open. Tests: writer order, hand-written loads (incl. `OPEN/CLOSE` + shared `EXTERNAL`), round-trips, and executable comparisons (FloPy-written = hand-written, with sensitivity controls). ANGLEX and KSAT have NJAGS values with DISU `IDSYMRD=1` (O8-A). Not Full: LPF named parameters (`NPLPF`) are not audited. **Verified** |
 | SMS | `SMS` | `MfUsgSms` | ⚠️ Partial | `glo2sms-u1.f` | Records 1a/1b, item 2, XMD and PCGU. G04: SHIFT and the other record 1b options kept in any case, NUMTRACK=0 records, URWORD REAL syntax and REAL-preserving output (Gap §12). **O11-A (USG-T 2.8.1):** `STRESSPERIODSETTINGS` with its PERIOD blocks is read and written through `stress_period_settings` (`autotest/test_usgt_sms_periods.py`; USG-T 2.7 ignores the option and the blocks). Not supported: the IMS record (LINMETH=5) without a preset, SOLVEROUTPUTFILE (dropped with a warning). |
-| OC | `OC` | `MfUsgOc` | ✅ | `glo2basu1.f` (SGWF2BAS7I/J/N) | OC Fullness Card A (Stage 4): from-scratch authoring + round-trip tested for `ATSA`/`NPTIMES`/`NPSTPS`, the `BOOTSTRAPPING` header (now written on the first OC line where USG-T parses it, and preserved on load), per-SP `BOOTSTRAP`/`NOBOOTSTRAP`/`BOOTSTRAPSCALE`/`NOBOOTSTRAPSCALE`, layer-qualified `PRINT`/`SAVE HEAD`/`DRAWDOWN`/`CONC`, `DDREFERENCE`, `SAVE`/`PRINT CONC`/`BUDGET`, `COMPACT BUDGET AUX`. **Stage 4.7B: `ATSA` adaptive time-stepping is now exe-verified** (a transient model with `MfUsgOc(atsa=1)` runs under USG-T 2.7 and reaches the analytical gradient; the Fortran overrides `NSTP` and uses built-in ATS constants). Kept `✅` not `Full` — explicit gaps: `SAVE IBOUND` is commented out in USG-T 2.7 (solver rejects it; FloPy preserves the keyword and `check()` warns about it); `FASTFORWARD`/`FASTFORWARDC` and `BOOTSTRAPPING` execution stay **manual tier** (they read GWF/CLN/DDF heads or concentrations from an external prior-run file); numeric-format OC rewrites as words. G05: TIMOT read and written as USG-T reads it, ATS parameters kept, numeric ATS records converted or rejected (Gap §13). See `USGT_STAGE4_OC_FULLNESS.md` / `USGT_STAGE4_18_EXE_VERIFICATION.md`. **Stage 5.OC-B1:** the per-period solver words that `SGWF2BAS7N` of USG-T 2.8.1 reads besides MXITER (HCLOSE, BTOL, THETA, AKAPPA, GAMMA, AMOMENTUM, NUMTRACK, BREDUC, RESLIM, TRUNCATEDNEWTONCUTOFF) are kept on load with the text of their value and written back (the last eight were dropped, HCLOSE and BTOL were rounded); `check()` knows them. `COMPACT BUDGET` without `AUX` is kept (`compact_aux`, True by default; the default output is still `COMPACT BUDGET AUX`). A solver word before the first `PERIOD` record, and a record whose first word matches none of the words FloPy handles, raise `ValueError` on load instead of being dropped (the older branches still match by substring, so some words USG-T stops at are not detected). Run with a local USG-T 2.8.1 build (listing echo, heads and budgets equal to a hand-written file) and, for HCLOSE/BTOL and COMPACT BUDGET, with 2.7.0; USG-T 2.7.0 reads HCLOSE, BTOL and MXITER only and stops at the other eight words. Still open: numeric OC (INCODE<0, IHDDFL/ICBCFL), FASTFORWARD/FASTFORWARDC on their own lines, BOOTSTRAPPING as a first word, records before the first PERIOD other than solver words. **O10-A (USG-T 2.8.1 and 2.7.0):** numeric OC with ATS records (ATS1RP) of free-format flow models now loads as words in the cases that used to be refused: a record NPTIMES different from the first line (it only switches TIMOT on or off), a DELTAT capped by TIMOT (written as the cap), a negative NPSTPS (its absolute value), IBOOT/IBOOTSCALE (as `BOOTSTRAP`/`NOBOOTSTRAP` and `BOOTSTRAPSCALE`/`NOBOOTSTRAPSCALE`), `BOOTSTRAPPING` on the first line, INCODE < 0 (the head and drawdown flags of the previous period, also by layer), IHDDFL = 0, ICBCFL = 2 (`COMPACT BUDGET` without `AUX`) and transport columns in the flags of a flow model (ignored). Hand-written numeric files and their FloPy rewrite give the same heads, budgets and time steps with local builds (`autotest/test_usgt_oc_numeric.py`). Numeric OC without ATS is unchanged and still open (INCODE<0, IHDDFL, ICBCFL); guards and limits in Gap §13. **O14-A (USG-T 2.8.1 and 2.7.0):** two more numeric ATS cases load as words: NPSTPS that differs only in steady-state records, and NPTIMES off in some records when the words, with NPTIMES on, act the same in those periods in any case (a check wider than needed, stated in Gap §13). Still refused: NPSTPS that changes between transient records and NPTIMES off where a TIMOT can be pending or act (both need a numeric writer). **Numeric OC with ATS records beyond flow (USG-T 2.8.1 and 2.7.0):** it also loads as words with transport (ISPCFL and the concentration columns of IOFLG), CLN, DPF, in fixed format `(5F10.3,4I10)` and with FASTFORWARD(C) and NPTIMES, run with both engines (`autotest/test_usgt_oc_numeric_write.py`). Fixed format loads only with ATS values that are exact in single precision (0.1 and 1.0E-5 are rejected); the other limits are in Gap §13. |
+| OC | `OC` | `MfUsgOc` | ✅ | `glo2basu1.f` (SGWF2BAS7I/J/N) | OC Fullness Card A (Stage 4): from-scratch authoring + round-trip tested for `ATSA`/`NPTIMES`/`NPSTPS`, the `BOOTSTRAPPING` header (now written on the first OC line where USG-T parses it, and preserved on load), per-SP `BOOTSTRAP`/`NOBOOTSTRAP`/`BOOTSTRAPSCALE`/`NOBOOTSTRAPSCALE`, layer-qualified `PRINT`/`SAVE HEAD`/`DRAWDOWN`/`CONC`, `DDREFERENCE`, `SAVE`/`PRINT CONC`/`BUDGET`, `COMPACT BUDGET AUX`. **Stage 4.7B: `ATSA` adaptive time-stepping is now exe-verified** (a transient model with `MfUsgOc(atsa=1)` runs under USG-T 2.7 and reaches the analytical gradient; the Fortran overrides `NSTP` and uses built-in ATS constants). Kept `✅` not `Full` — explicit gaps: `SAVE IBOUND` is commented out in USG-T 2.7 (solver rejects it; FloPy preserves the keyword and `check()` warns about it); `FASTFORWARD`/`FASTFORWARDC` and `BOOTSTRAPPING` execution stay **manual tier** (they read GWF/CLN/DDF heads or concentrations from an external prior-run file); numeric-format OC rewrites as words. G05: TIMOT read and written as USG-T reads it, ATS parameters kept, numeric ATS records converted or rejected (Gap §13). See `USGT_STAGE4_OC_FULLNESS.md` / `USGT_STAGE4_18_EXE_VERIFICATION.md`. **Stage 5.OC-B1:** the per-period solver words that `SGWF2BAS7N` of USG-T 2.8.1 reads besides MXITER (HCLOSE, BTOL, THETA, AKAPPA, GAMMA, AMOMENTUM, NUMTRACK, BREDUC, RESLIM, TRUNCATEDNEWTONCUTOFF) are kept on load with the text of their value and written back (the last eight were dropped, HCLOSE and BTOL were rounded); `check()` knows them. `COMPACT BUDGET` without `AUX` is kept (`compact_aux`, True by default; the default output is still `COMPACT BUDGET AUX`). A solver word before the first `PERIOD` record, and a record whose first word matches none of the words FloPy handles, raise `ValueError` on load instead of being dropped (the older branches still match by substring, so some words USG-T stops at are not detected). Run with a local USG-T 2.8.1 build (listing echo, heads and budgets equal to a hand-written file) and, for HCLOSE/BTOL and COMPACT BUDGET, with 2.7.0; USG-T 2.7.0 reads HCLOSE, BTOL and MXITER only and stops at the other eight words. Still open: numeric OC (INCODE<0, IHDDFL/ICBCFL), FASTFORWARD/FASTFORWARDC on their own lines, BOOTSTRAPPING as a first word, records before the first PERIOD other than solver words. **O10-A (USG-T 2.8.1 and 2.7.0):** numeric OC with ATS records (ATS1RP) of free-format flow models now loads as words in the cases that used to be refused: a record NPTIMES different from the first line (it only switches TIMOT on or off), a DELTAT capped by TIMOT (written as the cap), a negative NPSTPS (its absolute value), IBOOT/IBOOTSCALE (as `BOOTSTRAP`/`NOBOOTSTRAP` and `BOOTSTRAPSCALE`/`NOBOOTSTRAPSCALE`), `BOOTSTRAPPING` on the first line, INCODE < 0 (the head and drawdown flags of the previous period, also by layer), IHDDFL = 0, ICBCFL = 2 (`COMPACT BUDGET` without `AUX`) and transport columns in the flags of a flow model (ignored). Hand-written numeric files and their FloPy rewrite give the same heads, budgets and time steps with local builds (`autotest/test_usgt_oc_numeric.py`). Numeric OC without ATS is unchanged and still open (INCODE<0, IHDDFL, ICBCFL); guards and limits in Gap §13. **O14-A (USG-T 2.8.1 and 2.7.0):** two more numeric ATS cases load as words: NPSTPS that differs only in steady-state records, and NPTIMES off in some records when the words, with NPTIMES on, act the same in those periods in any case (a check wider than needed, stated in Gap §13). Still refused: NPSTPS that changes between transient records and NPTIMES off where a TIMOT can be pending or act (both need a numeric writer). **Numeric OC with ATS records beyond flow (USG-T 2.8.1 and 2.7.0):** it also loads as words with transport (ISPCFL and the concentration columns of IOFLG), CLN, DPF, in fixed format `(5F10.3,4I10)` and with FASTFORWARD(C) and NPTIMES, run with both engines (`autotest/test_usgt_oc_numeric_write.py`). Fixed format loads only with ATS values that are exact in single precision (0.1 and 1.0E-5 are rejected); the other limits are in Gap §13. **Numeric OC with ATS records kept as lines (USG-T 2.8.1 and 2.7.0):** the files the word form cannot represent (a TIMOT cap or fixed-format value that is not a REAL, NPSTPS that changes between transient records, NPTIMES off where a TIMOT can be pending, ICBCFL before 2, FASTFORWARD(C) or ITRNSP 2 with a larger record NPTIMES, ITRNSP 2 or 4 without SAVE HEAD) now load as their lines (`ats_records`) and are written back as they are, run with both engines (`autotest/test_usgt_oc_numeric_records.py`); the files USG-T does not run as written are rejected with the line and its stress period, and the remaining FloPy limits are listed apart (Gap §13). |
 | CHD | `CHD` | `MfUsgChd` | ✅ Full | `gwf2chd7u1.f` | Node-based unstructured. Internal nodes 0-based, file I/O 1-based. AUX transport concentrations. Programmatic authoring tested. float64 precision. **Verified** **Stage 5.LISTS-DISU:** on unstructured grids `load` reads what USG-T 2.8.1 reads with ULSTRDU and the parameter routines of `parutl7.f`: PARAMETER (with and without INSTANCES, names as URWORD reads them, the PVAL value when the model has one), SFAC (also inside a parameter definition), OPEN/CLOSE and EXTERNAL, and AUXILIARY as well as AUX. The rows are read with FloPy `ulstrd`; the lists are kept expanded and are written without those records. Run with local USG-T 2.8.1 and 2.7.0 builds (`test_usgt_lists_disu.py`: hand-written file = file loaded and rewritten by FloPy, plus sensitivity to SFAC). Limit: an OPEN/CLOSE name in quotes that holds a blank fails on load, although USG-T reads it. The status of this row predates these checks and is not re-certified here. |
 | WEL | `WEL` | `MfUsgWel` | ✅ Full | `gwf2wel7u1.f` | Rates on GWF and CLN nodes, AUX transport concentrations, `ITMPCLN`, and programmatic authoring tested. CLN connectivity is handled by `MfUsgCln`. **Verified** |
 | DRN | `DRN` | `MfUsgDrn` | ✅ Full | `gwf2drn7u1.f` | Node-based unstructured. Internal nodes 0-based, file I/O 1-based. AUX transport concentrations. Programmatic authoring tested. **Verified** **Stage 5.LISTS-DISU:** on unstructured grids `load` reads PARAMETER, SFAC, OPEN/CLOSE and EXTERNAL as USG-T 2.8.1 reads them, with the same checks and the same limit as CHD (`test_usgt_lists_disu.py`). AUXILIARY is read as well as AUX and the cell-by-cell file name is taken from the name file. The status of this row predates these checks and is not re-certified here. |
@@ -882,35 +882,64 @@ drawdowns, concentrations, CLN and DPF heads, cell budgets and listing
 budgets (`autotest/test_usgt_oc_numeric_write.py`). Every OC file that
 loaded before is written with the same bytes.
 
-Limits of FloPy (USG-T reads these files; `NotImplementedError` unless
-noted):
+Numeric OC with ATS records that the word form cannot represent is kept as
+its lines (`MfUsgOc.ats_records`) and written back as it is: FloPy writes
+the first line from the package attributes, then TIMOT and the lines of
+each stress period (the comment lines USG-T skips before an ATS record are
+kept). `write_file` checks again that the model and the attributes match
+the records and that `load` would accept them. Lifted this way (USG-T runs
+these files; the hand-written file and its FloPy rewrite give the same time
+steps, heads, concentrations and budgets,
+`autotest/test_usgt_oc_numeric_records.py`):
 
-- fixed format loads only with ATS values that are exact in single
-  precision once the ATS1RP defaults are applied: 0.1 and 1.0E-5 are
-  rejected. USG-T uses the DOUBLE value and the words give a REAL one; a
-  difference in the results was measured for DELTAT, TMAXAT and TADJAT, not
-  for TMINAT and TCUTAT, which are rejected as well. Fields gfortran reads
-  and FloPy rejects with `ValueError`: a lone sign or point, an exponent
-  letter without digits, Q exponents, Inf, a value beyond the DOUBLE range
-  and a comma in an integer field;
-- ITRNSP 2 or 4 without SAVE HEAD in any period: USG-T reads the heads from
-  the head unit of the first line, and the words keep `HEAD SAVE UNIT` only
-  with SAVE HEAD (this also holds for a words OC file written by FloPy);
-- with FASTFORWARD(C) or ITRNSP 2, a record NPTIMES > 0 other than the one
-  of the first line; FASTFORWARD(C) with NPTIMES on in some records and off
-  in others;
+- a DELTAT capped by TIMOT, or a fixed-format value, that is not a REAL;
+- ICBCFL other than 0 before the first ICBCFL = 2;
+- NPSTPS that changes between transient records;
+- NPTIMES on and off in records where a TIMOT can be pending or act;
+- with FASTFORWARD(C) or ITRNSP 2, a record NPTIMES larger than the one of
+  the first line; FASTFORWARD(C) with NPTIMES on in some records and off in
+  others;
+- ITRNSP 2 or 4 without SAVE HEAD in any period.
+
+Rejected because USG-T does not run the file as written, with the line, its
+stress period and the line as it is in the file:
+
+- USG-T stops (`ValueError`): a record without the 5 REAL values or with a
+  value that is not a number, a comment or blank line where USG-T reads the
+  record, the flags, IOFLG or TIMOT (a comment that does not start in
+  column 1, or that follows fewer than 9 values of a record), TIMOT that do
+  not increase by more than TMINAT (1.0E-10 there);
+- USG-T ends the run early, still with normal termination
+  (`NotImplementedError`): TIMOT left pending while NPTIMES is off that the
+  first two time steps of a later transient period cannot all output (USG-T
+  computes a negative time step, prints it in the listing and ends the run
+  on purpose, `mfusg.f` 300-306); a record NPTIMES smaller than the one of
+  the first line with FASTFORWARD(C) or ITRNSP 2 (wider than needed with
+  ITRNSP 2: a case measured with the same results is rejected); a first
+  time step beyond NPTIMES+1; INCODE < 0 in stress period 1;
+- USG-T crashes: NPTIMES in a record without TIMOT;
+- NPSTPS 0 in a file that loads as records (USG-T evaluates MOD(KSTP,0)).
+
+Limits of FloPy (USG-T reads and runs these files; `NotImplementedError`
+unless noted):
+
 - BOOTSTRAPPING with DPF or DPT;
-- in free format with transport, a flag or IOFLG line with fewer leading
-  integers than USG-T reads (5 and 6; USG-T goes on reading on the next
-  line), also when a comment or `/` follows them; an empty value between
+- INCODE > 0 with XSECTION and more than one layer: USG-T reads one IOFLG
+  line for all layers (measured), FloPy one per layer;
+- a REAL value beyond the REAL range (USG-T runs DELTAT 1.0E40);
+- a fixed-format field FloPy does not read as a number under its format
+  (`ValueError`, one message for all; gfortran reads some of them, such as
+  an exponent letter without digits);
+- in free format, a flag or IOFLG line with fewer leading integers than
+  USG-T reads (4, and 5 and 6 with transport; USG-T goes on reading on the
+  next line), also when a comment or `/` follows them (with `/` USG-T ends
+  normally and keeps the earlier values, measured); an empty value between
   commas and a repeat count (`4*1`), which USG-T reads. A full line followed
   by a comment is loaded.
 
-The earlier limits stay (a DELTAT capped by TIMOT to a value that is not a
-REAL, ICBCFL other than 0 before the first ICBCFL = 2, NPSTPS that changes
-between transient records, the mixed NPTIMES cases); lifting them, and the
-limits above, needs a writer of the numeric form. Not run on Linux or
-Windows builds before the CI of this change.
+A steady-state record with NPTIMES on beyond the last TIMOT still loads:
+USG-T reads TIMOT(KPER) beyond NPTIMES there and then sets DELTAT to
+PERLEN. Not run on Linux or Windows builds before the CI of this change.
 
 ### Gap §14 — Voronoi grids to DISU (VORONOI)
 
