@@ -361,7 +361,8 @@ def _ioflg_actions(rows, layers):
     names += ("PRINT CONC", "SAVE CONC")
     on = [[] for _ in names]
     for k, row in enumerate(rows):
-        values = [int(v) for v in row[:4]]
+        # indexed as before: a row with fewer than 4 values raises IndexError
+        values = [int(row[0]), int(row[1]), int(row[2]), int(row[3])]
         values += [type_from_iterable(row, index=4), type_from_iterable(row, index=5)]
         for i, v in enumerate(values):
             if v != 0:
@@ -423,8 +424,8 @@ class _NumericAts:
     read the line. ValueError where USG-T stops, NotImplementedError for a
     limit of FloPy or where USG-T ends with wrong results; a flag or IOFLG
     line with fewer values than USG-T reads raises NotImplementedError.
-    Checked in this order of the file, so a limit of FloPy does not hide a
-    later rejection: a line FloPy does not read; NPTIMES > 0 in a record
+    Checked in the order of the file, and the first line rejected is the
+    one reported: a line FloPy does not read; NPTIMES > 0 in a record
     without TIMOT (USG-T reads TIMOT, which it did not allocate, and
     crashes); a first transient time step beyond NPTIMES+1 (ATS1RP reads
     TIMOT(KPER) outside TIMOT; the period is not simulated); INCODE < 0 in
@@ -451,6 +452,10 @@ class _NumericAts:
             )
         # GWF2FASTFORWARD moves ITIMOT past the TIMOT before the time it reads
         self.ff_period = kwargs.get("ispfast", 0) if "FASTFORWARD" in words else 0
+        # GWT2FASTFORWARD alone moves only the TIMOT pointer of transport
+        self.ffc_period = 0
+        if "FASTFORWARDC" in words and not self.ff_period:
+            self.ffc_period = kwargs.get("ispfastc", 0)
         dis = model.get_package("DIS")
         if dis is None:
             dis = model.get_package("DISU")
@@ -476,9 +481,10 @@ class _NumericAts:
 
     def where(self, n, kper, part):
         """Start of the message of a rejected line."""
+        text = f" {self.f.text(n)!r}:" if n > self.f.start else ""
         return (
             f"MfUsgOc: numeric OC with ATS records, line {n} (stress period "
-            f"{kper + 1}, {part}): {self.f.text(n)!r}: "
+            f"{kper + 1}, {part}):{text} "
         )
 
     def read_period(self, kper, nlay):
@@ -526,11 +532,11 @@ class _NumericAts:
         kp = kper + 1
         n = self.f.n
         self.record_lines.append(n)
-        where = self.where(n, kper, "ATS record")
         if not line:
             raise ValueError(
                 f"MfUsgOc: end of file before the ATS record of stress period {kp}"
             )
+        where = self.where(n, kper, "ATS record")
         if self.fixed:
             # (5F10.3,4I10) read from the line (ATS1RP): DOUBLE values
             line = line.rstrip("\r\n")
@@ -546,7 +552,7 @@ class _NumericAts:
                     )
                 ]
             except ValueError as e:
-                raise ValueError(where + str(e)) from None
+                raise ValueError(where + str(e).removeprefix("MfUsgOc: ")) from None
         else:
             # upper case like the word form loaded from a file
             words = [w.upper() for w in re.split(r"[\s,]+", line.strip()) if w]
@@ -562,7 +568,7 @@ class _NumericAts:
                     "with '#' in column 1)"
                 )
             if len(words) < 5:
-                raise ValueError(
+                raise NotImplementedError(
                     where + "the ATS record must give DELTAT TMINAT TMAXAT "
                     f"TADJAT TCUTAT (it gives {len(words)} values); USG-T reads "
                     "the missing values as 0, and NPSTPS 0 gives MOD(KSTP, 0) "
@@ -700,7 +706,8 @@ class _NumericAts:
         except ValueError as e:
             if self.f.n < first:
                 raise
-            raise ValueError(self.where(first, kper, part) + str(e)) from None
+            text = str(e).removeprefix("MfUsgOc: ")
+            raise ValueError(self.where(first, kper, part) + text) from None
 
     def flag_values(self, kper):
         """INCODE, IHDDFL, IBUDFL, ICBCFL (and ISPCFL with transport) of a
@@ -713,6 +720,10 @@ class _NumericAts:
         integers, separated by blanks or, with transport, by a comma as
         USG-T reads them (list-directed READ). A line that gives fewer than
         n is rejected."""
+        if not line:
+            raise ValueError(
+                f"MfUsgOc: end of file before the {name} of stress period {kper + 1}"
+            )
         where = self.where(self.f.n, kper, name if name == "IOFLG" else "flags")
         if line[:1] == "#":
             raise ValueError(
@@ -751,7 +762,9 @@ class _NumericAts:
                 f"values of {word.split('*')[1] or 'the earlier value'}{limit}"
             )
         if word.startswith("#"):
-            raise NotImplementedError(
+            # NotImplementedError with transport, as before
+            error = NotImplementedError if self.itrnsp else ValueError
+            raise error(
                 where + reads + ", then '#': USG-T stops (it reads '#' as a "
                 "value, and it is not an integer)."
             )
@@ -847,61 +860,109 @@ class _NumericAts:
         return None
 
     def _check_lag(self):
-        """Raise where USG-T can compute a negative time step because TIMOT
-        are pending (glo2basu1.f): ATS1AD (3270-3275) outputs at most one
-        TIMOT per time step and only with NPTIMES on, so TIMOT passed while
-        NPTIMES is off, or several in one time step, stay pending. ATS1AJ
-        caps the next time step at the pending TIMOT from the second time
-        step on (6C, 3426-3430: KSTP > 1, DELTAT = TIMOT(ITIMOT) - TOTIM);
-        if that TIMOT is behind TOTIM the time step is negative and USG-T
-        ends the run (mfusg.f 300-306), if it is less than TMINAT ahead the
-        run stops (ATS1AJ 9). The first two time steps of a transient period
-        output at most two TIMOT, so a third TIMOT that can be reached by
-        the end of the second time step is rejected; from the third time
-        step on, the steps end at the pending TIMOT. The end of the second
-        time step is taken at its latest (DELTAT capped as ATS1RP does, then
-        TMAXAT and TADJAT). Taken from the source, not checked for every
-        case: a steady-state period is a single time step and outputs one
-        TIMOT; a transient period with NPTIMES on ends at PERLEN (ATS1AJ 8)
-        with the TIMOT up to its end plus TMINAT output; with FASTFORWARD,
-        GWF2FASTFORWARD moves ITIMOT past the TIMOT before the time it reads
-        (2765-2774), so the periods up to the fast-forward one are not
-        checked. FASTFORWARDC alone moves only the TIMOT pointer of
-        transport (2970-2974) and is checked like a run from time 0. With
+        """Raise where USG-T can compute a negative time step because a TIMOT
+        is pending behind TOTIM (glo2basu1.f, 2.8.1).
+
+        ATS1AD (3270-3275) outputs at most one TIMOT per time step, the
+        first pending one once TOTIM >= TIMOT - TMINAT, and only with
+        NPTIMES on; TIMOT passed while NPTIMES is off stay pending. ATS1AJ
+        sets the next time step from the converged one (6A-6B: at most
+        TADJAT times longer, at most TMAXAT) and, from the third time step
+        of a period on (6C, 3426-3430, KSTP > 1 with the KSTP of the step
+        just converged, mfusg.f 692), caps it at the pending TIMOT: DELTAT =
+        TIMOT(ITIMOT) - TOTIM, negative when that TIMOT is behind TOTIM,
+        and USG-T then ends the run (mfusg.f 300-306). A period that ends at
+        its first or second time step does not reach the cap (ATS1AJ 7,
+        3466-3470), and its pending TIMOT go to the next period.
+
+        For a transient period with NPTIMES on: its first time step is
+        DELTAT, capped as ATS1RP does (4249-4252) and by PERLEN; the second
+        is taken at its longest (TADJAT, TMAXAT, plus 5 TMINAT for the time
+        series and the period end). When the longest second step reaches
+        the period end, the period is taken to end there, with the TIMOT
+        the two steps output; a second step shorter than the longest (6A
+        gives DELT or DELT/TADJAT after slow convergence) is not taken into
+        account then. Otherwise, when more TIMOT are reached by the end of
+        the second step than the two steps output, the file is rejected
+        (wider than needed when the second step is shorter), and if not,
+        every TIMOT up to the period end is output, one per capped step. A
+        steady-state period is a single time step (ATS1RP 4256) and outputs
+        one TIMOT. A first time step cut by ATS1CT is not
+        taken into account.
+
+        FASTFORWARD: USG-T skips the periods before the fast-forward one
+        (IFAST = 2, mfusg.f 280-286), and GWF2FASTFORWARD moves ITIMOT past
+        the TIMOT before the time it reads only when the record of that
+        period has NPTIMES on (2765-2774); the TIMOT up to its end are then
+        taken as output. FASTFORWARDC alone moves only the TIMOT pointer of
+        transport (2970-2976) and sets TOTIM to the time it reads (2985):
+        a TIMOT not after the start of the fast-forward period, with
+        NPTIMES on there, is rejected; the time read is not known to FloPy,
+        so a TIMOT between the start and that time is not checked. With
         ITRNSP 2 USG-T reads the heads in every transient time step
         (mfusg.f 319, 341) and GWF2READHEADS moves ITIMOT past the TIMOT
-        before TOTIM (glo2basu1.f 2123-2131): no TIMOT stays pending, and
-        nothing is checked."""
+        before TOTIM (2123-2131): no TIMOT stays pending, and nothing is
+        checked."""
         if self.itrnsp == 2:
             return
-        timot = self.timot[1:]
+        timot = self.timot[1:]  # TIMOT(1..NPTIMES) and the sentinel
         done = 0  # TIMOT(1..done) output before the period
         start = 0.0
+        skip = max(self.ff_period, self.ffc_period)
         for kper, period in enumerate(self.periods):
             steady, on, _, deltat, tminat, tmaxat, tadjat = period
             end = start + float(np.float32(self.perlen[kper]))
             eps = 1.0e-9 * max(1.0, end)
             pending = timot[done:]
-            if kper + 1 <= self.ff_period:
-                if kper + 1 == self.ff_period:
-                    done += sum(t - tminat <= end + eps for t in pending)
-            elif on and steady:
-                done += int(pending[0] - tminat <= end + eps)
-            elif on:
-                first = min(deltat, end - start)
-                second = min(tmaxat, first * tadjat)
-                reach = min(end, start + first + second + 5.0 * tminat)
-                if sum(t - tminat <= reach + eps for t in pending) > 2:
-                    n = self.record_lines[kper]
+
+            def reached(time):
+                return sum(x - tminat <= time + eps for x in pending)
+
+            n = self.record_lines[kper]
+            if kper + 1 < skip:
+                pass  # not simulated
+            elif kper + 1 == self.ff_period:
+                if on:
+                    done += reached(end)
+            elif kper + 1 == self.ffc_period:
+                if on and reached(start):
                     raise NotImplementedError(
-                        self.where(n, kper, "ATS record") + f"TIMOT {pending[2]!r} "
-                        "can be pending at the end of the second time step of "
-                        "this period (USG-T outputs one TIMOT per time step and "
-                        "none while NPTIMES is off): USG-T can then compute a "
+                        self.where(n, kper, "ATS record") + f"TIMOT "
+                        f"{pending[0]!r} is not after the start of the "
+                        "FASTFORWARDC period, which moves only the TIMOT "
+                        "pointer of transport: USG-T can then compute a "
                         "negative time step (ATS1AJ) and end the run there, "
                         "still with normal termination"
                     )
-                done += sum(t - tminat <= end + eps for t in pending)
+            elif on and steady:
+                done += min(1, reached(end))
+            elif on:
+                kp = kper + 1
+                cap = timot[0] if kp == 1 else timot[kp - 1] - timot[kp - 2]
+                first = min(deltat, cap, end - start)
+                end1 = start + first
+                if end1 >= end - eps:
+                    done += min(1, reached(end))  # a single time step
+                else:
+                    second = min(tmaxat, first * tadjat)
+                    reach = min(end, end1 + second + 5.0 * tminat)
+                    out = min(1, reached(end1))
+                    out += min(1, reached(reach) - out)
+                    if reach >= end - eps:
+                        # the period ends at its second time step
+                        done += out
+                    elif reached(reach) > out:
+                        raise NotImplementedError(
+                            self.where(n, kper, "ATS record")
+                            + f"TIMOT {pending[out]!r} can be pending at the "
+                            "end of the second time step of this period (USG-T "
+                            "outputs one TIMOT per time step and none while "
+                            "NPTIMES is off): USG-T can then compute a negative "
+                            "time step (ATS1AJ) and end the run there, still "
+                            "with normal termination"
+                        )
+                    else:
+                        done += reached(end)
             start = end
 
     def _check_nptimes_off(self):
@@ -1258,34 +1319,35 @@ class MfUsgOc(Package):
 
     Files USG-T does not run as written are rejected on load with the line,
     its stress period and the line as it is in the file: ValueError where
-    USG-T stops (a record without the 5 REAL values or with a value that is
-    not a number, a comment or a blank line where USG-T reads a record, the
-    flags, IOFLG or TIMOT, TIMOT that do not increase by more than TMINAT,
-    1.0E-10 there), and NotImplementedError where USG-T crashes (NPTIMES in
-    a record without TIMOT) or ends the run early with normal termination:
-    a first time step beyond NPTIMES+1, INCODE < 0 in stress period 1, a
-    record NPTIMES smaller than the one of the first line with
-    FASTFORWARD(C) or ITRNSP 2, and TIMOT left pending while NPTIMES is off
-    that a time step can pass over (USG-T then computes a negative time step
-    and ends the run, see _NumericAts._check_lag). NPSTPS 0 in a file that
-    loads as records raises NotImplementedError (USG-T evaluates
-    MOD(KSTP,0)). A steady-state record with NPTIMES on beyond the last
-    TIMOT loads: USG-T reads TIMOT(KPER) beyond NPTIMES there (ATS1RP) and
-    then sets DELTAT to PERLEN. NotImplementedError also marks limits of
-    FloPy where USG-T reads the file: BOOTSTRAPPING with DPF or DPT, INCODE
-    > 0 with XSECTION and more than one layer (USG-T reads one IOFLG line
-    for all layers), a REAL value beyond the REAL range, and, in free
-    format, a flag or IOFLG line with fewer leading integers than USG-T
-    reads (USG-T goes on reading on the next line; a comment, '/' or an
-    empty value after them is not read by FloPy; a full line followed by a
-    comment is loaded), and an empty value between commas or a repeat count
-    (4*1) among the values USG-T reads. A common NPSTPS of 0 in the word
-    form is loaded as no output cadence; in the numeric file USG-T then
-    evaluates MOD(KSTP,0) at every step, also for a 0 in a steady-state
-    record. The engine tests of such files pass with local macOS arm64
-    builds and did not end normally on Linux x86-64; the words FloPy writes
-    have no NPSTPS 0 and are compared with a word control on every
-    platform. Not checked with the official binary.
+    USG-T stops (a record with a value that is not a number, a comment or a
+    blank line where USG-T reads a record, the flags, IOFLG or TIMOT, TIMOT
+    that do not increase by more than TMINAT, 1.0E-10 there), and
+    NotImplementedError where USG-T crashes (NPTIMES in a record without
+    TIMOT) or ends the run early with normal termination: a first time step
+    beyond NPTIMES+1, a record NPTIMES smaller than the one of the first
+    line with FASTFORWARD(C) or ITRNSP 2, and TIMOT left pending while
+    NPTIMES is off that a time step can pass over (USG-T then computes a
+    negative time step and ends the run, see _NumericAts._check_lag).
+    NotImplementedError also where the output of USG-T is undefined: INCODE
+    < 0 in stress period 1 (IOFLG not set), NPSTPS 0 in a file that loads as
+    records and a record with fewer than the 5 REAL values (USG-T reads the
+    missing values as 0 and evaluates MOD(KSTP,0)). A steady-state record
+    with NPTIMES on beyond the last TIMOT loads: USG-T reads TIMOT(KPER)
+    beyond NPTIMES there (ATS1RP) and then sets DELTAT to PERLEN.
+    NotImplementedError also marks limits of FloPy where USG-T reads the
+    file: BOOTSTRAPPING with DPF or DPT, INCODE > 0 with XSECTION and more
+    than one layer (USG-T reads one IOFLG line for all layers), a REAL value
+    beyond the REAL range, and, in free format, a flag or IOFLG line with
+    fewer leading integers than USG-T reads (USG-T goes on reading on the
+    next line; a comment, '/' or an empty value after them is not read by
+    FloPy; a full line followed by a comment is loaded), and an empty value
+    between commas or a repeat count (4*1) among the values USG-T reads. A
+    common NPSTPS of 0 in the word form is loaded as no output cadence; in
+    the numeric file USG-T then evaluates MOD(KSTP,0) at every step, also
+    for a 0 in a steady-state record. The engine tests of such files pass
+    with local macOS arm64 builds and did not end normally on Linux x86-64;
+    the words FloPy writes have no NPSTPS 0 and are compared with a word
+    control on every platform. Not checked with the official binary.
 
     Numeric output control without ATS is loaded as USG-T reads it: one
     record per time step, INCODE < 0 reuses the head, drawdown and
@@ -1956,7 +2018,12 @@ class MfUsgOc(Package):
         f = _Lines(io.StringIO("".join(f"{x}\n" for x in body)), len(lines) + 1)
         words = ["FASTFORWARD"] if self.fastforward else []
         words += ["FASTFORWARDC"] if self.fastforwardc else []
-        kwargs = {"nptimes": self.nptimes, "timot": timot, "ispfast": self.ispfast}
+        kwargs = {
+            "nptimes": self.nptimes,
+            "timot": timot,
+            "ispfast": self.ispfast,
+            "ispfastc": self.ispfastc,
+        }
         try:
             reader = _NumericAts(model, kwargs, words, f)
             spd = {(k, 0): reader.read_period(k, nlay) for k in range(nper)}
