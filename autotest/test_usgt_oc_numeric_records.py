@@ -49,6 +49,7 @@ from autotest.test_usgt_oc_numeric import _model as _model2
 from autotest.test_usgt_oc_numeric_write import (
     _FFC_OPTS,
     _FIXED_FLAGS,
+    _OUT,
     _SS10,
     _TM8,
     _TR,
@@ -386,6 +387,67 @@ RECORDS.update(
         ),
     }
 )
+# id: files where USG-T can end the run early on a negative time step
+#     (TIMOT, time steps and convergence decide it; FloPy does not check
+#     it): they load as records and are written back as they are
+_STEPS_UNCHECKED = {
+    # three TIMOT passed while NPTIMES is off, output one per time step in
+    # period 3
+    "nptimes_three_passed": _case(
+        "flow",
+        num(
+            " NPTIMES 5",
+            "2.0 12.0 14.0 16.0 25.0\n",
+            [f"{ATS} 5 2 0 0", f"{ATS} 0 2 0 0", f"{ATS} 5 2 0 0"],
+        ),
+    ),
+    # a period of one time step outputs one TIMOT
+    "one_step_period": _case(
+        "flow",
+        num(
+            " NPTIMES 4",
+            "5.0 15.0 22.0 22.5\n",
+            [
+                "1.0 1.0E-5 40.0 2.0 2.0 0 1000 0 0",
+                "10.0 1.0E-5 40.0 2.0 2.0 4 1000 0 0",
+                "1.0 1.0E-5 40.0 2.0 2.0 4 1000 0 0",
+            ],
+        ),
+    ),
+    # two TIMOT within the second time step
+    "two_in_second_step": _case(
+        "flow",
+        num(
+            " NPTIMES 3",
+            "1.5 2.5 25.0\n",
+            [
+                "1.0 1.0E-5 40.0 2.0 2.0 3 2 0 0",
+                "1.0 1.0E-5 40.0 2.0 2.0 3 3 0 0",
+                "1.0 1.0E-5 40.0 2.0 2.0 3 2 0 0",
+            ],
+        ),
+    ),
+    # FASTFORWARD to a period whose record has NPTIMES off
+    "fastforward_period_off": _case(
+        "flow",
+        _ff(None, opts=" NPTIMES 9 FASTFORWARD 2 3 60", recs=[9, 0, 9]),
+        extra="ff",
+    ),
+    # FASTFORWARDC alone, TIMOT before the fast-forward period
+    "fastforwardc_alone": _case(
+        "transport",
+        "# OC (hand)\n"
+        + _first("transport", " NPTIMES 3 FASTFORWARDC 3 1 61")
+        + "5.0 15.0 25.0\n"
+        + (f" {ATS} 3 2 0 0\n 0 1 1 1 1\n 0 0 1 0 0 1\n")
+        + (f" {ATS} 3 3 0 0\n 0 1 1 1 1\n 0 0 1 0 0 1\n")
+        + (f" {ATS} 3 2 0 0\n 0 1 1 1 1\n 0 0 1 0 0 1\n"),
+        extra="ffc",
+    ),
+    # ITRNSP 4 reads the heads in the first time step only, dense TIMOT
+    "itrnsp4_dense_timot": _case("itrnsp4", _itrnsp("itrnsp4", 9), extra="heads"),
+}
+RECORDS.update(_STEPS_UNCHECKED)
 _ITRNSP = {"flow": 0, "cln": 0, "transport": 1, "itrnsp2": 2, "itrnsp4": 4}
 
 
@@ -659,11 +721,6 @@ _WRITE_REJECTED = {
         _periods(lambda p: _npstps0(p) + p[2:]),
         r"(?s)stress period 2.*NPSTPS 0",
     ),
-    "timot_pending": (
-        _FLOW_RECORDS["nptimes_two_passed"],
-        _set("timot", [12.0, 14.0, 16.0, 25.0]),
-        r"(?s)stress period 3.*TIMOT 16\.0 can be pending",
-    ),
 }
 
 
@@ -679,6 +736,22 @@ def test_oc_numeric_records_write_rejected(function_tmpdir, case):
     with pytest.raises(ValueError, match=match):
         _written(oc, path)
     assert not path.exists()
+
+
+def test_oc_numeric_records_write_timot_changed(function_tmpdir):
+    """TIMOT changed on the attribute is written with the records as they
+    are (FloPy does not check how USG-T steps through it): loading what
+    FloPy writes gives the same records and TIMOT, and writing again the
+    same bytes."""
+    oc = _load(function_tmpdir, _FLOW_RECORDS["nptimes_two_passed"])
+    assert oc.ats_records is not None
+    oc.timot = [12.0, 14.0, 16.0, 25.0]
+    written = _written(oc, function_tmpdir / "out.oc")
+    assert written[1] == "12.0 14.0 16.0 25.0"
+    again = _load(function_tmpdir / "again", "\n".join(written) + "\n")
+    assert again.ats_records == oc.ats_records
+    assert again.timot == [12.0, 14.0, 16.0, 25.0]
+    assert _written(again, function_tmpdir / "again.oc") == written
 
 
 # ---------------------------------------------------------------- __init__
@@ -1270,95 +1343,6 @@ LOCATED = {
         None,
         r"(?s)TIMOT 'x'",
     ),
-    # three TIMOT passed while NPTIMES is off: the third is behind TOTIM at
-    # the end of the second time step of period 3 (negative time step)
-    "nptimes_three_passed": (
-        "flow",
-        num(
-            " NPTIMES 5",
-            "2.0 12.0 14.0 16.0 25.0\n",
-            [f"{ATS} 5 2 0 0", f"{ATS} 0 2 0 0", f"{ATS} 5 2 0 0"],
-        ),
-        False,
-        NotImplementedError,
-        10,
-        3,
-        r"(?s)TIMOT 16\.0.*pending.*negative time step",
-    ),
-    # a period of one time step outputs one TIMOT: 15.0 stays pending, and
-    # the second time step of period 3 passes over 22.5 (measured)
-    "one_step_period": (
-        "flow",
-        num(
-            " NPTIMES 4",
-            "5.0 15.0 22.0 22.5\n",
-            [
-                "1.0 1.0E-5 40.0 2.0 2.0 0 1000 0 0",
-                "10.0 1.0E-5 40.0 2.0 2.0 4 1000 0 0",
-                "1.0 1.0E-5 40.0 2.0 2.0 4 1000 0 0",
-            ],
-        ),
-        False,
-        NotImplementedError,
-        10,
-        3,
-        r"(?s)TIMOT 22\.5 can be pending.*negative time step",
-    ),
-    # two TIMOT within the second time step (measured)
-    "two_in_second_step": (
-        "flow",
-        num(
-            " NPTIMES 3",
-            "1.5 2.5 25.0\n",
-            [
-                "1.0 1.0E-5 40.0 2.0 2.0 3 2 0 0",
-                "1.0 1.0E-5 40.0 2.0 2.0 3 3 0 0",
-                "1.0 1.0E-5 40.0 2.0 2.0 3 2 0 0",
-            ],
-        ),
-        False,
-        NotImplementedError,
-        4,
-        1,
-        r"(?s)TIMOT 2\.5 can be pending.*negative time step",
-    ),
-    # FASTFORWARD to a period whose record has NPTIMES off: ITIMOT does not
-    # move (measured)
-    "fastforward_period_off": (
-        "flow",
-        _ff(None, opts=" NPTIMES 9 FASTFORWARD 2 3 60", recs=[9, 0, 9]),
-        False,
-        NotImplementedError,
-        10,
-        3,
-        r"(?s)can be pending.*negative time step",
-    ),
-    # FASTFORWARDC alone: TIMOT before the period stay pending (measured)
-    "fastforwardc_alone": (
-        "transport",
-        "# OC (hand)\n"
-        + _first("transport", " NPTIMES 3 FASTFORWARDC 3 1 61")
-        + "5.0 15.0 25.0\n"
-        + (f" {ATS} 3 2 0 0\n 0 1 1 1 1\n 0 0 1 0 0 1\n")
-        + (f" {ATS} 3 3 0 0\n 0 1 1 1 1\n 0 0 1 0 0 1\n")
-        + (f" {ATS} 3 2 0 0\n 0 1 1 1 1\n 0 0 1 0 0 1\n"),
-        False,
-        NotImplementedError,
-        10,
-        3,
-        r"(?s)TIMOT 5\.0 is not after the start of the FASTFORWARDC period",
-    ),
-    # ITRNSP 4 reads the heads in the first time step only: dense TIMOT
-    # stay pending (measured)
-    "itrnsp4_dense_timot": (
-        "itrnsp4",
-        _itrnsp("itrnsp4", 9),
-        False,
-        NotImplementedError,
-        4,
-        1,
-        r"(?s)can be pending.*negative time step",
-    ),
     # flow: a short flag or IOFLG line
     "flow_short_flags": (
         "flow",
@@ -1686,7 +1670,7 @@ def _extra(ws, need):
 
 
 @requires_usgt
-@pytest.mark.parametrize("case", list(RECORDS))
+@pytest.mark.parametrize("case", [k for k in RECORDS if k not in _STEPS_UNCHECKED])
 def test_oc_numeric_records_engine(function_tmpdir, case):
     """USG-T gives the same time steps, heads, concentrations, budget and
     output files for the hand-written file and for the file FloPy writes,
@@ -1699,6 +1683,26 @@ def test_oc_numeric_records_engine(function_tmpdir, case):
     assert _records(a["t.hds"])
     for name in _KIND_OUT.get(c["kind"], ()):
         assert _records(a[name]), name
+
+
+@requires_usgt
+@pytest.mark.parametrize("case", list(_STEPS_UNCHECKED))
+def test_oc_numeric_records_steps_unchecked_engine(function_tmpdir, case):
+    """USG-T gives the same results for the hand-written file and for the
+    file FloPy writes: how the runs end, the time steps, the budget and the
+    output files (not how far the runs go)."""
+    c = RECORDS[case]
+    extra = _extra(function_tmpdir, c["extra"])
+    hand = _model(function_tmpdir / "hand", c["text"], c["kind"], extra=extra)
+    oc = MfUsgOc.load(str(hand / "t.oc"), _ml(hand, c["kind"]))
+    assert oc.ats_records is not None
+    out = _model(function_tmpdir / "flopy", c["text"], c["kind"], extra=extra)
+    oc.fn_path = str(out / "t.oc")
+    oc.write_file()
+    a, b = _run(hand), _run(out)
+    assert a["steps"]
+    for key in ("normal", "steps", "budget") + _OUT:
+        assert a[key] == b[key], key
 
 
 # outputs of each model type besides the heads
