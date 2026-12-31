@@ -912,11 +912,8 @@ stress period and the line as it is in the file:
   head unit below 0 with ITRNSP 2 or 4 (USG-T reads the heads from it;
   without them it saves no heads to it and the file loads as no head unit);
 - USG-T ends the run early, still with normal termination
-  (`NotImplementedError`): TIMOT left pending while NPTIMES is off that the
-  first two time steps of a later transient period cannot all output (USG-T
-  computes a negative time step, prints it in the listing and ends the run
-  on purpose, `mfusg.f` 300-306); a record NPTIMES smaller than the one of
-  the first line with FASTFORWARD(C); a first time step beyond NPTIMES+1;
+  (`NotImplementedError`): a record NPTIMES smaller than the one of the
+  first line with FASTFORWARD(C); a first time step beyond NPTIMES+1;
 - USG-T crashes: NPTIMES in a record without TIMOT;
 - the output of USG-T is undefined (`NotImplementedError`): INCODE < 0 in
   stress period 1 (IOFLG not set); NPSTPS 0 in a file that loads as
@@ -924,7 +921,10 @@ stress period and the line as it is in the file:
   missing values as 0 and evaluates MOD(KSTP,0); a record with 4 values
   was measured to run like its control with the local macOS arm64 builds).
 
-Files that load as words get no check of pending TIMOT. NPSTPS < 0 on the
+FloPy does not check whether the TIMOT and the time steps lead USG-T to a
+negative time step, in the word form or in the records; USG-T then prints
+it in the listing and ends the run early, with normal termination
+(`mfusg.f` 300-306). NPSTPS < 0 on the
 first line of a file that loads as records loads as 0: each record replaces
 it before USG-T uses it (`glo2basu1.f` 1152-1153, ATS1RP 4235, ATS1AD
 3266).
