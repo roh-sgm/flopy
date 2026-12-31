@@ -864,7 +864,7 @@ class _NumericAts:
                     "undefined for 0 in Fortran"
                 )
             self._check_lag()
-            if kwargs["npsteps"] < 0:
+            if kwargs.get("npsteps", 0) < 0:
                 # USG-T reads NPSTPS < 0 on the first line (glo2basu1.f
                 # 1074-1076) and leaves it (1152-1153); each ATS record
                 # replaces it (ATS1RP 4235) before its only use (ATS1AD
