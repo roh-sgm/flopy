@@ -1512,7 +1512,8 @@ LOCATED = {
         ValueError,
         2,
         None,
-        r"(?s)first line.*IHEDUN -51.*ITRNSP 4.*USG-T stops",
+        r"(?s)first line.*IHEDUN -51.*ITRNSP 4: "
+        r"USG-T reads the heads from this unit and stops",
     ),
     "head_unit_negative_itrnsp2": (
         "itrnsp2",
@@ -1521,7 +1522,8 @@ LOCATED = {
         ValueError,
         2,
         None,
-        r"(?s)first line.*IHEDUN -51.*ITRNSP 2.*USG-T stops",
+        r"(?s)first line.*IHEDUN -51.*ITRNSP 2: "
+        r"USG-T reads the heads from this unit and stops",
     ),
 }
 
