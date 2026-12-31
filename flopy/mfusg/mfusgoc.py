@@ -238,18 +238,29 @@ def _int_field(words, idx, name):
 _F_FIELD = re.compile(r"([+-]?)(\d*)(?:\.(\d*))?(?:[ED]([+-]?\d+)|([+-]\d+))?")
 
 
+def _fixed_comma(field, name):
+    """NotImplementedError for a comma in a fixed-format field: whether
+    USG-T reads the line depends on where the comma is and on what follows
+    it, and FloPy does not decide it."""
+    return NotImplementedError(
+        f"MfUsgOc: {name} field {field!r} has a comma: FloPy does not read a "
+        "comma in a fixed-format field (a FloPy limit; USG-T may read the "
+        "fields that follow from other columns, or stop)"
+    )
+
+
 def _fixed_real(field, name):
     """DOUBLE value of an F10.3 field as Fortran reads it: blanks are
     ignored, a blank field is 0, and without a decimal point the last 3
     digits of the mantissa are decimals (also with an exponent)."""
+    if "," in field:
+        raise _fixed_comma(field, name)
     text = field.replace(" ", "").upper()
     if not text:
         return 0.0
     m = _F_FIELD.fullmatch(text)
     if m is None or not (m.group(2) or m.group(3)):
-        # gfortran ends a field at a comma and USG-T runs the file
-        error = NotImplementedError if "," in text else ValueError
-        raise error(
+        raise ValueError(
             f"MfUsgOc: {name} field {field!r} of a fixed-format ATS record is "
             "not a number FloPy reads under F10.3 (digits, an optional decimal "
             "point and an optional exponent)"
@@ -271,6 +282,8 @@ def _fixed_real(field, name):
 def _fixed_int(field, name):
     """INTEGER value of an I10 field as Fortran reads it: blanks are
     ignored and a blank field is 0."""
+    if "," in field:
+        raise _fixed_comma(field, name)
     text = field.replace(" ", "")
     if not text:
         return 0
@@ -300,6 +313,11 @@ def _fixed_ints(f, n, per_line, name):
 def _check_records_keys(records):
     """ValueError unless the ats_records dict has the keys MfUsgOc.load
     gives it."""
+    if not isinstance(records, dict):
+        raise ValueError(
+            f"MfUsgOc: ats_records must be a dict, got {type(records).__name__}"
+            " (as MfUsgOc.load gives it)"
+        )
     keys = ("format", "itrnsp", "nlay", "periods")
     missing = [k for k in keys if k not in records]
     if missing:
@@ -308,6 +326,15 @@ def _check_records_keys(records):
             f" (it needs {', '.join(repr(k) for k in keys)}, as MfUsgOc.load "
             "gives them)"
         )
+
+
+def _head_unit_error(ihedun, itrnsp):
+    """Text of the rejection of a head unit below 1 with ITRNSP 2 or 4:
+    USG-T reads the heads from IHEDUN (glo2basu1.f 2031-2043)."""
+    return (
+        f"IHEDUN {ihedun} with ITRNSP {itrnsp}: USG-T reads the heads from "
+        "this unit and stops (a unit below 1)"
+    )
 
 
 def _has_dpt(model, ext_unit_dict=None):
@@ -419,7 +446,10 @@ class _NumericAts:
     point, implied decimals, an exponent or blanks is read; any other field
     raises ValueError, also some that gfortran reads (a lone sign or point,
     an exponent letter without digits, Q exponents, Inf, a value beyond the
-    DOUBLE range, a comma in an integer field). In free format the flag and
+    DOUBLE range). A comma in a field raises NotImplementedError: USG-T runs
+    some of these files and stops on others, depending on where the comma
+    is and what follows it, and FloPy does not decide it (measured with the
+    local macOS arm64 builds of 2.8.1 and 2.7.0). In free format the flag and
     IOFLG values are the leading integers of their line, separated by
     blanks or, with transport, by a comma, as USG-T reads them.
 
@@ -437,7 +467,8 @@ class _NumericAts:
     The file is rejected, with the line, its stress period and the line as
     it is in the file, where USG-T does not run it or where FloPy does not
     read the line. ValueError where USG-T stops, NotImplementedError for a
-    limit of FloPy or where USG-T ends with wrong results; a flag or IOFLG
+    limit of FloPy (for a comma in a fixed-format field, one where USG-T may
+    run or stop) or where USG-T ends with wrong results; a flag or IOFLG
     line with fewer values than USG-T reads raises NotImplementedError.
     While the file is read, the checks follow the order of the file and the
     first line rejected is the one reported: a line FloPy does not read;
@@ -450,9 +481,12 @@ class _NumericAts:
     all layers, FloPy one per layer). Once the whole file is read, as
     records, and so after any line rejected while reading: a record with
     NPSTPS 0 (MOD(KSTP,0) in ATS1AD). FloPy does not check whether the TIMOT
-    and the time steps lead USG-T to a negative time step, in the word form
-    or in the records; USG-T then prints it in the listing and ends the run
-    early, with normal termination.
+    and the time steps lead USG-T to a negative time step or to a crash, in
+    the word form or in the records. With the local macOS arm64 builds of
+    2.8.1 and 2.7.0, USG-T printed the negative time step in the listing and
+    ended the run early with normal termination, and crashed on some files
+    that load (a TIMOT equal to the end of the second time step of a
+    period; FASTFORWARD with a TIMOT equal to the time read).
     """
 
     def __init__(self, model, kwargs, words, f):
@@ -489,6 +523,7 @@ class _NumericAts:
         self.limit = False  # the word form cannot represent the file
         self.records = []  # the lines of each stress period
         self.npstps0 = None  # line number and period of a record NPSTPS 0
+        self.verb = "load"  # "write" when write_file reads the records back
 
     def where(self, n, kper, part):
         """Start of the message of a rejected line."""
@@ -573,7 +608,7 @@ class _NumericAts:
                     "with every value 0, which gives the default DELTAT, "
                     "TMINAT, TMAXAT, TADJAT and TCUTAT (ATS1RP 4240-4244) and "
                     "NPSTPS 0 (MOD(KSTP, 0) in ATS1AD, undefined in Fortran). "
-                    "FloPy does not load it (a FloPy limit)"
+                    f"FloPy does not {self.verb} it (a FloPy limit)"
                 )
             if words[0].startswith("#"):
                 raise ValueError(
@@ -635,9 +670,17 @@ class _NumericAts:
                     f"record NPTIMES ({nptk})"
                 )
             if nptk < self.nptimes:
+                smaller = (
+                    "; a record NPTIMES smaller than the one of the first line "
+                    f"({self.nptimes})"
+                )
+                if not self.ff:
+                    raise NotImplementedError(
+                        where + how + smaller + " is not loaded by FloPy (a "
+                        "FloPy limit)"
+                    )
                 raise NotImplementedError(
-                    where + how + "; a record NPTIMES smaller than the one of "
-                    f"the first line ({self.nptimes}) can make USG-T compute a "
+                    where + how + smaller + " can make USG-T compute a "
                     "negative time step (it then ends the run there, still "
                     "with normal termination)"
                 )
@@ -717,11 +760,11 @@ class _NumericAts:
         first = self.f.n + 1
         try:
             return _fixed_ints(self.f, n, per_line, name)
-        except ValueError as e:
+        except (ValueError, NotImplementedError) as e:
             if self.f.n < first:
                 raise
             text = str(e).removeprefix("MfUsgOc: ")
-            raise ValueError(self.where(first, kper, part) + text) from None
+            raise type(e)(self.where(first, kper, part) + text) from None
 
     def flag_values(self, kper):
         """INCODE, IHDDFL, IBUDFL, ICBCFL (and ISPCFL with transport) of a
@@ -762,7 +805,9 @@ class _NumericAts:
             f"{'with transport ' if self.itrnsp else ''}USG-T reads {n} integer "
             f"values here; the line gives {k} of the {n}"
         )
-        limit = ". FloPy does not load it (a FloPy limit; USG-T reads this line)."
+        limit = (
+            f". FloPy does not {self.verb} it (a FloPy limit; USG-T reads this line)."
+        )
         if rest in ([], [""]):
             raise NotImplementedError(
                 where + reads + ", and USG-T reads the rest on the next line. "
@@ -826,6 +871,13 @@ class _NumericAts:
     def finish(self, kwargs, stress_period_data, ihedun, nlay):
         """Once all ATS records are read: set NPTIMES, TIMOT and NPSTPS of
         the word form and return None, or return the records."""
+        if self.itrnsp in (2, 4) and ihedun < 1:
+            # load rejects it on the first line, before TIMOT; write_file
+            # reads the records back here
+            raise ValueError(
+                "MfUsgOc: numeric OC with ATS records, first line: "
+                + _head_unit_error(ihedun, self.itrnsp)
+            )
         on = self.timot_on
         if any(on) and not all(on):
             if self.ff:
@@ -844,7 +896,7 @@ class _NumericAts:
         saves = any(
             "save head" in t.lower() for v in stress_period_data.values() for t in v
         )
-        if self.itrnsp in (2, 4) and ihedun != 0 and not saves:
+        if self.itrnsp in (2, 4) and not saves:
             # USG-T reads the heads from the head unit of the first line,
             # which the words write only with SAVE HEAD
             self.limit = True
@@ -899,11 +951,13 @@ class _NumericAts:
         when it is reached even if every transient period ended TMINAT
         early. In a period with NPTIMES off, the first TIMOT not counted
         so must be beyond the period end plus TMINAT and, in a transient
-        period, minus TMINAT not before the end plus TMAXAT (6C). This
-        rejects files where USG-T gives the same results (a TIMOT left
-        pending and output in a later step of the period, a TIMOT at the
-        end of a transient period with NPTIMES on followed by one with
-        NPTIMES off, and without time series the TMAXAT limit).
+        period, minus TMINAT not before the end plus TMAXAT (6C). It
+        rejects nothing: finish catches the error and the file loads as
+        records. It is wider than needed, so some files where the word form
+        gives the same results load as records (a TIMOT left pending and
+        output in a later step of the period, a TIMOT at the end of a
+        transient period with NPTIMES on followed by one with NPTIMES off,
+        and without time series the TMAXAT limit).
 
         A steady-state period is taken as a single time step. Read from
         the source, not measured: with a BCT file in the name file a
@@ -1131,8 +1185,11 @@ class MfUsgOc(Package):
         (default is [14, 51, 52, 53, 0]).
     filenames : str or list of str
     atsa : int, optional keyword (default is 0)
-        1 turns on adaptive time stepping (ATSA). USG-T also turns it on when
-        nptimes or npsteps is positive, and so does write_file.
+        1 turns on adaptive time stepping (ATSA). In the word form USG-T also
+        turns it on when nptimes or npsteps is positive, and so does
+        write_file. With ats_records the constructor sets atsa to 1 whatever
+        is given, and write_file raises ValueError when atsa is 0, also with
+        nptimes or npsteps positive.
     nptimes : int, optional keyword (default is 0)
         Number of output times (NPTIMES).
     npsteps : int, optional keyword (default is 0)
@@ -1230,20 +1287,26 @@ class MfUsgOc(Package):
     stress_period_data as words instead. npsteps is the NPSTPS of the first
     line with ats_records and the NPSTPS of the records in the word form.
 
-    Files USG-T does not run as written are rejected on load with the line,
-    its stress period and the line as it is in the file: ValueError where
-    USG-T stops (a record with a value that is not a number, a comment where
+    Files with a line USG-T cannot read, or reads and then stops on, are
+    rejected on load with the line, its stress period and the line as it is
+    in the file, and so are the files below: ValueError where USG-T stops
+    (a record with a value that is not a number, a comment where
     USG-T reads a record, the flags, IOFLG or TIMOT, a blank line where it
     reads TIMOT, TIMOT that do not increase by more than TMINAT, 1.0E-10
     there), and NotImplementedError where USG-T crashes (NPTIMES in a record
     without TIMOT) or ends the run early with normal termination: a first
     time step beyond NPTIMES+1 and a record NPTIMES smaller than the one of
     the first line with FASTFORWARD(C). FloPy does not check whether the
-    TIMOT and the time steps lead USG-T to a negative time step, in the word
-    form or in the records; USG-T then prints it in the listing and ends the
-    run early, with normal termination. IHEDUN < 0 with ITRNSP 2 or 4 raises
-    ValueError (USG-T reads the heads from that unit and stops); without
-    them it loads as no head unit (USG-T saves no heads to a unit below 1).
+    TIMOT and the time steps lead USG-T to a negative time step or to a
+    crash, in the word form or in the records. With the local macOS arm64
+    builds of 2.8.1 and 2.7.0, USG-T printed the negative time step in the
+    listing and ended the run early with normal termination, and crashed on
+    some files that load (a TIMOT equal to the end of the second time step
+    of a period; FASTFORWARD with a TIMOT equal to the time read). IHEDUN
+    below 1 (0 or negative) with ITRNSP 2 or 4 raises ValueError on load and
+    in write_file (USG-T reads the heads from that unit and stops); without
+    them IHEDUN < 0 loads as no head unit (USG-T saves no heads to a unit
+    below 1).
     NPSTPS < 0 on the first line of a file that loads as records loads as 0
     (each record replaces it before USG-T uses it). NotImplementedError also
     where the output of USG-T is undefined: INCODE < 0 in stress period 1
@@ -1256,8 +1319,10 @@ class MfUsgOc(Package):
     DPT, INCODE > 0 with XSECTION and more than one layer (USG-T reads one
     IOFLG line for all layers), a record NPTIMES smaller than the one of the
     first line with ITRNSP 2 (wider than needed: files measured with the
-    same results are rejected), a blank line where USG-T reads an ATS record
-    (it reads every value as 0), a comma in a fixed-format ATS REAL field, a
+    same results are rejected), in free format a blank line where USG-T
+    reads an ATS record (it reads every value as 0), a comma in a
+    fixed-format field (the ATS record, the flags or IOFLG: USG-T runs some
+    of these files and stops on others, and FloPy does not decide which), a
     REAL value beyond the REAL range, and, in free format, a flag or IOFLG
     line with fewer leading integers than USG-T reads (USG-T goes on reading
     on the next line; a comment, '/' or an empty value after them is not
@@ -1950,6 +2015,7 @@ class MfUsgOc(Package):
         kwargs = {"nptimes": self.nptimes, "timot": timot}
         try:
             reader = _NumericAts(model, kwargs, words, f)
+            reader.verb = "write"
             spd = {(k, 0): reader.read_period(k, nlay) for k in range(nper)}
             reader.finish(kwargs, spd, self.iuhead, nlay)
             for k, p in enumerate(periods):
@@ -2539,22 +2605,20 @@ class MfUsgOc(Package):
 
         # read numeric formats
         if numericformat:
+            if kwargs["atsa"] and ihedun < 1 and model.itrnsp in (2, 4):
+                # USG-T reads the heads from IHEDUN; without ITRNSP 2 or 4 a
+                # unit below 1 saves no heads (gwf2basu1.f 1196), as 0
+                raise ValueError(
+                    f"MfUsgOc: numeric OC with ATS records, line {nfirst} "
+                    f"(first line): {ftext!r}: "
+                    + _head_unit_error(ihedun, model.itrnsp)
+                )
             # read TIMOT values
             if kwargs["nptimes"] > 0:
                 ntimot = f.n + 1
                 kwargs["timot"] = _read_timot(f, kwargs["nptimes"])
                 _check_timot_order(f, ntimot, kwargs["timot"])
             if kwargs["atsa"]:
-                if ihedun < 0 and model.itrnsp in (2, 4):
-                    # USG-T reads the heads from IHEDUN (glo2basu1.f 2032);
-                    # without ITRNSP 2 or 4 a unit below 1 saves no heads
-                    # (gwf2basu1.f 1196), as 0
-                    raise ValueError(
-                        f"MfUsgOc: numeric OC with ATS records, line {nfirst} "
-                        f"(first line): {ftext!r}: IHEDUN {ihedun} with ITRNSP "
-                        f"{model.itrnsp}: USG-T reads the heads from this unit "
-                        "and stops"
-                    )
                 # one ATS record and one set of flags per stress period
                 atsconv = _NumericAts(model, kwargs, lnlst, f)
                 for iperoc in range(nper):

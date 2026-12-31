@@ -887,9 +887,9 @@ its lines (`MfUsgOc.ats_records`) and written back as it is: FloPy writes
 the first line from the package attributes, then TIMOT and the lines of
 each stress period (the comment lines USG-T skips before an ATS record are
 kept). `write_file` checks again that the model and the attributes match
-the records and that `load` would accept them. Lifted this way (USG-T runs
-these files; the hand-written file and its FloPy rewrite give the same time
-steps, heads, concentrations and budgets,
+the records and that `load` would accept them. Lifted this way (USG-T reads
+these files, and the hand-written file and its FloPy rewrite give the same
+time steps, heads, concentrations and budgets,
 `autotest/test_usgt_oc_numeric_records.py`):
 
 - a DELTAT capped by TIMOT, or a fixed-format value, that is not a REAL;
@@ -901,16 +901,18 @@ steps, heads, concentrations and budgets,
   others;
 - ITRNSP 2 or 4 without SAVE HEAD in any period.
 
-Rejected because USG-T does not run the file as written, with the line, its
-stress period and the line as it is in the file:
+Rejected, with the line, its stress period and the line as it is in the
+file, when USG-T cannot read a line or reads it and then stops, and in the
+cases below:
 
 - USG-T stops (`ValueError`): a record with a value that is not a number,
   a comment where USG-T reads the record, the flags, IOFLG or TIMOT (a
   comment that does not start in column 1, or that follows fewer than 9
   values of a record), a blank line where it reads TIMOT, TIMOT that do not
   increase by more than TMINAT (1.0E-10 there), the end of the file, and a
-  head unit below 0 with ITRNSP 2 or 4 (USG-T reads the heads from it;
-  without them it saves no heads to it and the file loads as no head unit);
+  head unit below 1 (0 or negative) with ITRNSP 2 or 4, also in
+  `write_file` (USG-T reads the heads from it; without them it saves no
+  heads to a unit below 1 and a negative unit loads as no head unit);
 - USG-T ends the run early, still with normal termination
   (`NotImplementedError`): a record NPTIMES smaller than the one of the
   first line with FASTFORWARD(C); a first time step beyond NPTIMES+1;
@@ -922,15 +924,18 @@ stress period and the line as it is in the file:
   was measured to run like its control with the local macOS arm64 builds).
 
 FloPy does not check whether the TIMOT and the time steps lead USG-T to a
-negative time step, in the word form or in the records; USG-T then prints
-it in the listing and ends the run early, with normal termination
-(`mfusg.f` 300-306). NPSTPS < 0 on the
+negative time step or to a crash, in the word form or in the records. With
+the local macOS arm64 builds of 2.8.1 and 2.7.0, USG-T printed the negative
+time step in the listing and ended the run early with normal termination
+(`mfusg.f` 300-306), and crashed on some files that load (a TIMOT equal to
+the end of the second time step of a period; FASTFORWARD with a TIMOT equal
+to the time read). NPSTPS < 0 on the
 first line of a file that loads as records loads as 0: each record replaces
 it before USG-T uses it (`glo2basu1.f` 1152-1153, ATS1RP 4235, ATS1AD
 3266).
 
-Limits of FloPy (USG-T reads and runs these files; `NotImplementedError`
-unless noted):
+Limits of FloPy (USG-T reads these files, except some with a comma in a
+fixed-format field; `NotImplementedError` unless noted):
 
 - BOOTSTRAPPING with DPF or DPT;
 - INCODE > 0 with XSECTION and more than one layer: USG-T reads one IOFLG
@@ -938,9 +943,13 @@ unless noted):
 - a record NPTIMES smaller than the one of the first line with ITRNSP 2,
   rejected wider than needed (files measured with the same results are
   rejected);
-- a blank line where USG-T reads an ATS record: USG-T reads every value as
-  0 (the default DELTAT, TMINAT, TMAXAT, TADJAT and TCUTAT, and NPSTPS 0);
-- a comma in a fixed-format ATS REAL field (gfortran ends the field there);
+- in free format, a blank line where USG-T reads an ATS record: USG-T reads
+  every value as 0 (the default DELTAT, TMINAT, TMAXAT, TADJAT and TCUTAT,
+  and NPSTPS 0);
+- a comma in a fixed-format field (the ATS record, the flags or IOFLG):
+  FloPy does not decide whether USG-T reads the line (measured: USG-T runs
+  some of these files and stops on others, depending on where the comma is
+  and what follows it);
 - a REAL value beyond the REAL range (USG-T runs DELTAT 1.0E40);
 - a fixed-format field FloPy does not read as a number under its format
   (`ValueError`, one message for all; gfortran reads some of them, such as
