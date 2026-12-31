@@ -439,17 +439,19 @@ class _NumericAts:
     read the line. ValueError where USG-T stops, NotImplementedError for a
     limit of FloPy or where USG-T ends with wrong results; a flag or IOFLG
     line with fewer values than USG-T reads raises NotImplementedError.
-    Checked in the order of the file, and the first line rejected is the
-    one reported: a line FloPy does not read; NPTIMES > 0 in a record
-    without TIMOT (USG-T reads TIMOT, which it did not allocate, and
-    crashes); a first transient time step beyond NPTIMES+1 (ATS1RP reads
-    TIMOT(KPER) outside TIMOT; the period is not simulated); INCODE < 0 in
-    stress period 1 (IOFLG not set); a record NPTIMES smaller than the one
-    of the first line with FASTFORWARD(C) or ITRNSP 2; INCODE > 0 with
-    XSECTION and more than one layer (USG-T reads one IOFLG line for all
-    layers, FloPy one per layer). Once the file is read, as records: a
-    record with NPSTPS 0 (MOD(KSTP,0) in ATS1AD), and TIMOT left pending
-    while NPTIMES is off (_check_lag).
+    While the file is read, the checks follow the order of the file and the
+    first line rejected is the one reported: a line FloPy does not read;
+    NPTIMES > 0 in a record without TIMOT (USG-T reads TIMOT, which it did
+    not allocate, and crashes); a first transient time step beyond NPTIMES+1
+    (ATS1RP reads TIMOT(KPER) outside TIMOT; the period is not simulated);
+    INCODE < 0 in stress period 1 (IOFLG not set); a record NPTIMES smaller
+    than the one of the first line with FASTFORWARD(C) or ITRNSP 2; INCODE >
+    0 with XSECTION and more than one layer (USG-T reads one IOFLG line for
+    all layers, FloPy one per layer). Once the whole file is read, as
+    records, and so after any line rejected while reading: a record with
+    NPSTPS 0 (MOD(KSTP,0) in ATS1AD), and TIMOT left pending while NPTIMES
+    is off (_check_lag). Files that load as words get no check of pending
+    TIMOT.
     """
 
     def __init__(self, model, kwargs, words, f):
@@ -1336,7 +1338,7 @@ class MfUsgOc(Package):
     attributes (ihedfm, iddnfm, the units, ATSA, NPTIMES, npsteps,
     FASTFORWARD(C), BOOTSTRAPPING), then TIMOT and the lines of each period
     as they are. It raises ValueError when the model or the attributes no
-    longer match the records (NPER, format, ITRNSP, NLAY,
+    longer match the records (NPER, format, ITRNSP, NLAY, atsa 0,
     stress_period_data, a save format or saveibnd of the word form) or when
     load would reject the lines. Set ats_records to None to write
     stress_period_data as words instead. npsteps is the NPSTPS of the first
@@ -1344,15 +1346,20 @@ class MfUsgOc(Package):
 
     Files USG-T does not run as written are rejected on load with the line,
     its stress period and the line as it is in the file: ValueError where
-    USG-T stops (a record with a value that is not a number, a comment or a
-    blank line where USG-T reads a record, the flags, IOFLG or TIMOT, TIMOT
-    that do not increase by more than TMINAT, 1.0E-10 there), and
-    NotImplementedError where USG-T crashes (NPTIMES in a record without
-    TIMOT) or ends the run early with normal termination: a first time step
-    beyond NPTIMES+1, a record NPTIMES smaller than the one of the first
-    line with FASTFORWARD(C) or ITRNSP 2, and TIMOT left pending while
-    NPTIMES is off that a time step can pass over (USG-T then computes a
-    negative time step and ends the run, see _NumericAts._check_lag).
+    USG-T stops (a record with a value that is not a number, a comment where
+    USG-T reads a record, the flags, IOFLG or TIMOT, a blank line where it
+    reads TIMOT, TIMOT that do not increase by more than TMINAT, 1.0E-10
+    there), and NotImplementedError where USG-T crashes (NPTIMES in a record
+    without TIMOT) or ends the run early with normal termination: a first
+    time step beyond NPTIMES+1, a record NPTIMES smaller than the one of the
+    first line with FASTFORWARD(C), and TIMOT left pending while NPTIMES is
+    off that a time step can pass over (USG-T then computes a negative time
+    step and ends the run, see _NumericAts._check_lag; files that load as
+    words get no check of pending TIMOT). IHEDUN < 0 with ITRNSP 2 or 4
+    raises ValueError (USG-T reads the heads from that unit and stops);
+    without them it loads as no head unit (USG-T saves no heads to a unit
+    below 1). NPSTPS < 0 on the first line of a file that loads as records
+    loads as 0 (each record replaces it before USG-T uses it).
     NotImplementedError also where the output of USG-T is undefined: INCODE
     < 0 in stress period 1 (IOFLG not set), NPSTPS 0 in a file that loads as
     records and a record with fewer than the 5 REAL values (USG-T reads the
@@ -1361,18 +1368,22 @@ class MfUsgOc(Package):
     beyond NPTIMES there (ATS1RP) and then sets DELTAT to PERLEN.
     NotImplementedError also marks limits of FloPy where USG-T reads the
     file: BOOTSTRAPPING with DPF or DPT, INCODE > 0 with XSECTION and more
-    than one layer (USG-T reads one IOFLG line for all layers), a REAL value
-    beyond the REAL range, and, in free format, a flag or IOFLG line with
-    fewer leading integers than USG-T reads (USG-T goes on reading on the
-    next line; a comment, '/' or an empty value after them is not read by
-    FloPy; a full line followed by a comment is loaded), and an empty value
-    between commas or a repeat count (4*1) among the values USG-T reads. A
-    common NPSTPS of 0 in the word form is loaded as no output cadence; in
-    the numeric file USG-T then evaluates MOD(KSTP,0) at every step, also
-    for a 0 in a steady-state record. The engine tests of such files pass
-    with local macOS arm64 builds and did not end normally on Linux x86-64;
-    the words FloPy writes have no NPSTPS 0 and are compared with a word
-    control on every platform. Not checked with the official binary.
+    than one layer (USG-T reads one IOFLG line for all layers), a record
+    NPTIMES smaller than the one of the first line with ITRNSP 2 (wider than
+    needed: files measured with the same results are rejected), a blank line
+    where USG-T reads an ATS record (it reads every value as 0), a comma in
+    a fixed-format ATS REAL field, a REAL value beyond the REAL range, and,
+    in free format, a flag or IOFLG line with fewer leading integers than
+    USG-T reads (USG-T goes on reading on the next line; a comment, '/' or
+    an empty value after them is not read by FloPy; a full line followed by
+    a comment is loaded), and an empty value between commas or a repeat
+    count (4*1) among the values USG-T reads. A common NPSTPS of 0 in the
+    word form is loaded as no output cadence; in the numeric file USG-T then
+    evaluates MOD(KSTP,0) at every step, also for a 0 in a steady-state
+    record. The engine tests of such files pass with local macOS arm64
+    builds and did not end normally on Linux x86-64; the words FloPy writes
+    have no NPSTPS 0 and are compared with a word control on every platform.
+    Not checked with the official binary.
 
     Numeric output control without ATS is loaded as USG-T reads it: one
     record per time step, INCODE < 0 reuses the head, drawdown and

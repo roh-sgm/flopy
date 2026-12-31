@@ -904,24 +904,30 @@ steps, heads, concentrations and budgets,
 Rejected because USG-T does not run the file as written, with the line, its
 stress period and the line as it is in the file:
 
-- USG-T stops (`ValueError`): a record with a value that is not a number, a comment or blank line where USG-T reads the
-  record, the flags, IOFLG or TIMOT (a comment that does not start in
-  column 1, or that follows fewer than 9 values of a record), TIMOT that do
-  not increase by more than TMINAT (1.0E-10 there);
+- USG-T stops (`ValueError`): a record with a value that is not a number,
+  a comment where USG-T reads the record, the flags, IOFLG or TIMOT (a
+  comment that does not start in column 1, or that follows fewer than 9
+  values of a record), a blank line where it reads TIMOT, TIMOT that do not
+  increase by more than TMINAT (1.0E-10 there), the end of the file, and a
+  head unit below 0 with ITRNSP 2 or 4 (USG-T reads the heads from it;
+  without them it saves no heads to it and the file loads as no head unit);
 - USG-T ends the run early, still with normal termination
   (`NotImplementedError`): TIMOT left pending while NPTIMES is off that the
   first two time steps of a later transient period cannot all output (USG-T
   computes a negative time step, prints it in the listing and ends the run
   on purpose, `mfusg.f` 300-306); a record NPTIMES smaller than the one of
-  the first line with FASTFORWARD(C) or ITRNSP 2 (wider than needed with
-  ITRNSP 2: a case measured with the same results is rejected); a first
-  time step beyond NPTIMES+1;
+  the first line with FASTFORWARD(C); a first time step beyond NPTIMES+1;
 - USG-T crashes: NPTIMES in a record without TIMOT;
 - the output of USG-T is undefined (`NotImplementedError`): INCODE < 0 in
   stress period 1 (IOFLG not set); NPSTPS 0 in a file that loads as
   records and a record with fewer than the 5 REAL values (USG-T reads the
   missing values as 0 and evaluates MOD(KSTP,0); a record with 4 values
-  was measured to run like its control).
+  was measured to run like its control with the local macOS arm64 builds).
+
+Files that load as words get no check of pending TIMOT. NPSTPS < 0 on the
+first line of a file that loads as records loads as 0: each record replaces
+it before USG-T uses it (`glo2basu1.f` 1152-1153, ATS1RP 4235, ATS1AD
+3266).
 
 Limits of FloPy (USG-T reads and runs these files; `NotImplementedError`
 unless noted):
@@ -929,6 +935,12 @@ unless noted):
 - BOOTSTRAPPING with DPF or DPT;
 - INCODE > 0 with XSECTION and more than one layer: USG-T reads one IOFLG
   line for all layers (measured), FloPy one per layer;
+- a record NPTIMES smaller than the one of the first line with ITRNSP 2,
+  rejected wider than needed (files measured with the same results are
+  rejected);
+- a blank line where USG-T reads an ATS record: USG-T reads every value as
+  0 (the default DELTAT, TMINAT, TMAXAT, TADJAT and TCUTAT, and NPSTPS 0);
+- a comma in a fixed-format ATS REAL field (gfortran ends the field there);
 - a REAL value beyond the REAL range (USG-T runs DELTAT 1.0E40);
 - a fixed-format field FloPy does not read as a number under its format
   (`ValueError`, one message for all; gfortran reads some of them, such as
