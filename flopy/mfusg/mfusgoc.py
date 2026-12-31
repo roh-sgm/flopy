@@ -557,9 +557,12 @@ class _NumericAts:
             # upper case like the word form loaded from a file
             words = [w.upper() for w in re.split(r"[\s,]+", line.strip()) if w]
             if not words:
-                raise ValueError(
-                    where + "an empty line: USG-T stops (it reads the line as "
-                    "the ATS record)"
+                raise NotImplementedError(
+                    where + "an empty line: USG-T reads it as an ATS record "
+                    "with every value 0, which gives the default DELTAT, "
+                    "TMINAT, TMAXAT, TADJAT and TCUTAT (ATS1RP 4240-4244) and "
+                    "NPSTPS 0 (MOD(KSTP, 0) in ATS1AD, undefined in Fortran). "
+                    "FloPy does not load it (a FloPy limit)"
                 )
             if words[0].startswith("#"):
                 raise ValueError(
