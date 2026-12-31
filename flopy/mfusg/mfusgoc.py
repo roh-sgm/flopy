@@ -247,7 +247,9 @@ def _fixed_real(field, name):
         return 0.0
     m = _F_FIELD.fullmatch(text)
     if m is None or not (m.group(2) or m.group(3)):
-        raise ValueError(
+        # gfortran ends a field at a comma and USG-T runs the file
+        error = NotImplementedError if "," in text else ValueError
+        raise error(
             f"MfUsgOc: {name} field {field!r} of a fixed-format ATS record is "
             "not a number FloPy reads under F10.3 (digits, an optional decimal "
             "point and an optional exponent)"
@@ -551,8 +553,9 @@ class _NumericAts:
                         ("NPTIMES", "NPSTPS", "IBOOT", "IBOOTSCALE")
                     )
                 ]
-            except ValueError as e:
-                raise ValueError(where + str(e).removeprefix("MfUsgOc: ")) from None
+            except (ValueError, NotImplementedError) as e:
+                text = where + str(e).removeprefix("MfUsgOc: ")
+                raise type(e)(text) from None
         else:
             # upper case like the word form loaded from a file
             words = [w.upper() for w in re.split(r"[\s,]+", line.strip()) if w]
