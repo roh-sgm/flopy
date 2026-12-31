@@ -297,6 +297,19 @@ def _fixed_ints(f, n, per_line, name):
     return values
 
 
+def _check_records_keys(records):
+    """ValueError unless the ats_records dict has the keys MfUsgOc.load
+    gives it."""
+    keys = ("format", "itrnsp", "nlay", "periods")
+    missing = [k for k in keys if k not in records]
+    if missing:
+        raise ValueError(
+            f"MfUsgOc: ats_records has no {', '.join(repr(k) for k in missing)}"
+            f" (it needs {', '.join(repr(k) for k in keys)}, as MfUsgOc.load "
+            "gives them)"
+        )
+
+
 def _has_dpt(model, ext_unit_dict=None):
     """True when the name file has DPT (IUNIT(30) of USG-T): a DPT package,
     a DPT entry skipped by load_only, or, while the name file is loaded, a
@@ -1476,6 +1489,7 @@ class MfUsgOc(Package):
         # file, written back as they are
         self.ats_records = kwargs.pop("ats_records", None)
         if self.ats_records is not None:
+            _check_records_keys(self.ats_records)
             if stress_period_data is not None and stress_period_data != {
                 (0, 0): ["save head"]
             }:
@@ -1963,7 +1977,13 @@ class MfUsgOc(Package):
         rec = self.ats_records
         model = self.parent
         nlay, nper = model.get_nrow_ncol_nlay_nper()[2:]
+        _check_records_keys(rec)
         msg = "MfUsgOc: ats_records "
+        if not self.atsa:
+            raise ValueError(
+                msg + "cannot be written with atsa = 0: numeric output control "
+                "with ATS records starts with ATSA"
+            )
         if self.stress_period_data:
             raise ValueError(
                 msg + "and stress_period_data cannot both be given: numeric "
