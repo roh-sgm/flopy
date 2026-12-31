@@ -642,6 +642,7 @@ _WRITE_REJECTED = {
         "TIMOT",
     ),
     "nptimes_off": (_FLOW_RECORDS["nptimes_mixed"], _nptimes_off, "NPTIMES"),
+    "atsa_off": (_FLOW_RECORDS["npstps_varies"], _set("atsa", 0), "atsa"),
     # the lines are read back as load reads them
     "periods_empty": (
         _FLOW_RECORDS["npstps_varies"],
@@ -1477,10 +1478,50 @@ LOCATED = {
         "flow",
         _insert(num(), 6, ""),
         False,
-        ValueError,
+        NotImplementedError,
         6,
         2,
-        r"(?s)empty.*USG-T stops",
+        r"(?s)empty.*every value 0.*FloPy does not load it",
+    ),
+    # a blank line in place of the record: USG-T runs it with the defaults
+    "blank_record": (
+        "flow",
+        num(recs=[f"{ATS} 0 2 0 0", "", f"{ATS} 0 3 0 0"]),
+        False,
+        NotImplementedError,
+        6,
+        2,
+        r"(?s)empty.*every value 0.*FloPy does not load it",
+    ),
+    # a comma in a fixed REAL field: USG-T runs it
+    "fixed_real_comma": (
+        "flow",
+        _fixed_oc(_f("1.0", _TM8, "4.0", "1,5", "2.0", 0, 1, 0, 0), _FIXED_FLAGS),
+        True,
+        NotImplementedError,
+        3,
+        1,
+        r"(?s)TADJAT field .*1,5.* is not a number FloPy reads under F10\.3",
+    ),
+    # a negative head unit with ITRNSP 2 or 4: USG-T reads the heads from it
+    # and stops
+    "head_unit_negative_itrnsp4": (
+        "itrnsp4",
+        _head_unit("itrnsp4", 5).replace(" 0 0 51 0 0 52", " 0 0 -51 0 0 52"),
+        False,
+        ValueError,
+        2,
+        None,
+        r"(?s)first line.*IHEDUN -51.*ITRNSP 4.*USG-T stops",
+    ),
+    "head_unit_negative_itrnsp2": (
+        "itrnsp2",
+        _head_unit("itrnsp2", 5).replace(" 0 0 51 0 0 52", " 0 0 -51 0 0 52"),
+        False,
+        ValueError,
+        2,
+        None,
+        r"(?s)first line.*IHEDUN -51.*ITRNSP 2.*USG-T stops",
     ),
 }
 
@@ -1529,6 +1570,81 @@ def test_oc_numeric_no_ats_short_ioflg(function_tmpdir, ioflg):
     text += " 0 1 1 1\n 0 0 1 0\n" * 2
     with pytest.raises(IndexError):
         _load(function_tmpdir, text)
+
+
+def test_oc_numeric_records_write_line_numbers(function_tmpdir):
+    """A line rejected on write is named by its number in the file
+    write_file writes (heading, first line, TIMOT, then the periods)."""
+    oc = _load(function_tmpdir, _FLOW_RECORDS["nptimes_mixed"])
+    written = _written(oc, function_tmpdir / "ok.oc")
+    periods = list(oc.ats_records["periods"])
+    n = written.index(periods[1][0]) + 2  # 1-based, after the heading
+    periods[1] = (" 1.0 1.0E-5 4.0 1.5",) + periods[1][1:]
+    oc.ats_records["periods"] = periods
+    with pytest.raises(ValueError, match=rf"line {n} \(stress period 2, ATS record\)"):
+        _written(oc, function_tmpdir / "bad.oc")
+
+
+# NPSTPS < 0 on the first line of a file loaded as records: USG-T reads it
+# (glo2basu1.f 1074-1076), leaves it below 0 (1152-1153), and each ATS
+# record replaces it (ATS1RP 4235) before its only use (ATS1AD 3266)
+_NPSTPS_NEGATIVE = _FLOW_RECORDS["npstps_varies"].replace(
+    " ATS\n", " ATS NPSTPS -2\n", 1
+)
+
+
+def test_oc_numeric_records_npsteps_negative(function_tmpdir):
+    """NPSTPS < 0 on the first line of a file loaded as records loads as 0
+    and is not written; the file written loads with the same records."""
+    assert "NPSTPS -2" in _NPSTPS_NEGATIVE
+    oc = _load(function_tmpdir, _NPSTPS_NEGATIVE)
+    assert oc.ats_records is not None and oc.npsteps == 0
+    path = function_tmpdir / "w.oc"
+    written = _written(oc, path)
+    assert "NPSTPS" not in written[0]
+    again = _load(function_tmpdir / "again", path.read_text())
+    assert again.ats_records == oc.ats_records
+
+
+@requires_usgt
+def test_oc_numeric_records_npsteps_negative_engine(function_tmpdir):
+    """USG-T gives the same results for the file with NPSTPS -2 on the first
+    line and for the file FloPy writes without it."""
+    a, _ = _pair(function_tmpdir, "flow", _NPSTPS_NEGATIVE)
+    assert _records(a["t.hds"])
+
+
+# a negative head unit without ITRNSP 2 or 4 saves no heads, as 0
+# (gwf2basu1.f 1196)
+_HEAD_UNIT_NEGATIVE = _FLOW_RECORDS["npstps_varies"].replace(
+    " 0 0 51 0 ATS", " 0 0 -51 0 ATS", 1
+)
+
+
+def test_oc_numeric_records_head_unit_negative_flow(function_tmpdir):
+    """Without ITRNSP 2 or 4 a negative head unit loads as no head unit."""
+    assert " -51 " in _HEAD_UNIT_NEGATIVE
+    oc = _load(function_tmpdir, _HEAD_UNIT_NEGATIVE)
+    assert oc.ats_records is not None and oc.iuhead == 0
+
+
+@requires_usgt
+def test_oc_numeric_records_head_unit_negative_flow_engine(function_tmpdir):
+    """USG-T gives the same results (no heads saved) for the file with head
+    unit -51 and for the file FloPy writes with 0."""
+    a, b = _pair(function_tmpdir, "flow", _HEAD_UNIT_NEGATIVE)
+    assert not _records(a["t.hds"]) and not _records(b["t.hds"])
+
+
+@pytest.mark.parametrize("key", ["format", "itrnsp", "nlay", "periods"])
+def test_oc_numeric_records_init_keys(function_tmpdir, key):
+    """ats_records without one of its keys raises ValueError."""
+    c = RECORDS["npstps_varies"]
+    rec = copy.deepcopy(_hand(function_tmpdir / "hand", c).ats_records)
+    del rec[key]
+    ml = _ml(_model(function_tmpdir / "new", c["text"]), "flow")
+    with pytest.raises(ValueError, match=rf"ats_records.*'{key}'"):
+        MfUsgOc(ml, unitnumber=[14, 51, 0, 0, 0, 0], ats_records=rec, atsa=1)
 
 
 def test_oc_numeric_records_xsection(function_tmpdir):
