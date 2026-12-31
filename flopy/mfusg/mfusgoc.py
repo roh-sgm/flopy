@@ -2627,6 +2627,16 @@ class MfUsgOc(Package):
                 kwargs["timot"] = _read_timot(f, kwargs["nptimes"])
                 _check_timot_order(f, ntimot, kwargs["timot"])
             if kwargs["atsa"]:
+                if ihedun < 0 and model.itrnsp in (2, 4):
+                    # USG-T reads the heads from IHEDUN (glo2basu1.f 2032);
+                    # without ITRNSP 2 or 4 a unit below 1 saves no heads
+                    # (gwf2basu1.f 1196), as 0
+                    raise ValueError(
+                        f"MfUsgOc: numeric OC with ATS records, line {nfirst} "
+                        f"(first line): {ftext!r}: IHEDUN {ihedun} with ITRNSP "
+                        f"{model.itrnsp}: USG-T reads the heads from this unit "
+                        "and stops"
+                    )
                 # one ATS record and one set of flags per stress period
                 atsconv = _NumericAts(model, kwargs, lnlst, f)
                 for iperoc in range(nper):
