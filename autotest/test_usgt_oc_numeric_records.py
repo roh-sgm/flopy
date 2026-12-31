@@ -674,6 +674,32 @@ def _npstps0(periods):
     return [periods[0], tuple(x.replace(" 0 3 0 0", " 0 0 0 0") for x in periods[1])]
 
 
+def _drop(key):
+    def change(oc):
+        del oc.ats_records[key]
+
+    return change
+
+
+def _atsa_off(attr):
+    """atsa 0 with nptimes or npsteps positive."""
+
+    def change(oc):
+        assert getattr(oc, attr) > 0
+        oc.atsa = 0
+
+    return change
+
+
+def _ff_smaller(oc):
+    """The record NPTIMES of stress period 2 below the 9 of the first line
+    (FASTFORWARD)."""
+    periods = list(oc.ats_records["periods"])
+    assert oc.fastforward and oc.nptimes == 9 and " 20 1000 " in periods[1][0]
+    periods[1] = (periods[1][0].replace(" 20 1000 ", " 1 1000 "),) + periods[1][1:]
+    oc.ats_records["periods"] = periods
+
+
 # id: (case text, change, match); each change makes write_file raise
 _WRITE_REJECTED = {
     "periods_count": (
@@ -705,6 +731,40 @@ _WRITE_REJECTED = {
     ),
     "nptimes_off": (_FLOW_RECORDS["nptimes_mixed"], _nptimes_off, "NPTIMES"),
     "atsa_off": (_FLOW_RECORDS["npstps_varies"], _set("atsa", 0), "atsa"),
+    "atsa_off_nptimes": (
+        _FLOW_RECORDS["nptimes_mixed"],
+        _atsa_off("nptimes"),
+        "atsa = 0",
+    ),
+    "atsa_off_npsteps": (
+        _FLOW_RECORDS["npstps_first_line"],
+        _atsa_off("npsteps"),
+        "atsa = 0",
+    ),
+    **{
+        f"no_{key}": (
+            _FLOW_RECORDS["npstps_varies"],
+            _drop(key),
+            rf"ats_records has no '{key}'",
+        )
+        for key in ("format", "itrnsp", "nlay", "periods")
+    },
+    "not_dict": (
+        _FLOW_RECORDS["npstps_varies"],
+        _set("ats_records", [("line",)]),
+        "ats_records must be a dict, got list",
+    ),
+    "fastforward_nptimes_smaller": (
+        RECORDS["fastforward_nptimes_larger"]["text"],
+        _ff_smaller,
+        r"(?s)stress period 2.*FASTFORWARD.*record NPTIMES smaller than the one "
+        r"of the first line \(9\)",
+    ),
+    "blank_record": (
+        _FLOW_RECORDS["npstps_varies"],
+        _periods(lambda p: [("",) + p[0][1:]] + p[1:]),
+        r"(?s)stress period 1.*empty.*FloPy does not write it \(a FloPy limit\)",
+    ),
     # the lines are read back as load reads them
     "periods_empty": (
         _FLOW_RECORDS["npstps_varies"],
@@ -1072,6 +1132,11 @@ def test_oc_numeric_records_check_order(function_tmpdir, case):
 # id: (kind, text, fixed, exception, line, stress period or None, match);
 #     the message gives the line number, the stress period, the line as in
 #     the file and what USG-T does with it
+_COMMA = (
+    " has a comma: FloPy does not read a comma in a fixed-format field "
+    r"\(a FloPy limit; USG-T may read the fields that follow from other "
+    r"columns, or stop\)"
+)
 LOCATED = {
     "short_flags": (
         "transport",
@@ -1369,7 +1434,8 @@ LOCATED = {
         NotImplementedError,
         4,
         1,
-        r"(?s)ITRNSP 2.*record NPTIMES.*first line.*negative time step",
+        r"(?s)\A(?!.*negative).*ITRNSP 2.*record NPTIMES smaller than the "
+        r"one of the first line \(5\) is not loaded by FloPy \(a FloPy limit\)",
     ),
     "fastforward_nptimes_smaller": (
         "flow",
@@ -1477,7 +1543,8 @@ LOCATED = {
         2,
         r"(?s)empty.*every value 0.*FloPy does not load it",
     ),
-    # a comma in a fixed REAL field: USG-T runs it
+    # a comma in a fixed-format field: USG-T runs some of these files and
+    # stops on others; FloPy does not decide it
     "fixed_real_comma": (
         "flow",
         _fixed_oc(_f("1.0", _TM8, "4.0", "1,5", "2.0", 0, 1, 0, 0), _FIXED_FLAGS),
@@ -1485,7 +1552,60 @@ LOCATED = {
         NotImplementedError,
         3,
         1,
-        r"(?s)TADJAT field .*1,5.* is not a number FloPy reads under F10\.3",
+        r"(?s)TADJAT field '       1,5'" + _COMMA,
+    ),
+    "fixed_real_comma_left": (
+        "flow",
+        _fixed_oc(
+            _f("1.0", _TM8, "4.0", f"{'1,5':<10}", "2.0", 0, 1, 0, 0), _FIXED_FLAGS
+        ),
+        True,
+        NotImplementedError,
+        3,
+        1,
+        r"(?s)TADJAT field '1,5       '" + _COMMA,
+    ),
+    "fixed_real_comma_letter": (
+        "flow",
+        _fixed_oc(_f("1.0", _TM8, "4.0", "x,5", "2.0", 0, 1, 0, 0), _FIXED_FLAGS),
+        True,
+        NotImplementedError,
+        3,
+        1,
+        r"(?s)TADJAT field '       x,5'" + _COMMA,
+    ),
+    "fixed_npstps_comma": (
+        "flow",
+        _fixed_oc(_f("1.0", _TM8, "4.0", "1.5", "2.0", 0, "1,", 0, 0), _FIXED_FLAGS),
+        True,
+        NotImplementedError,
+        3,
+        1,
+        r"(?s)NPSTPS field '        1,'" + _COMMA,
+    ),
+    "fixed_flags_comma": (
+        "flow",
+        _fixed_oc(
+            _f("1.0", _TM8, "4.0", "1.5", "2.0", 0, 1, 0, 0),
+            _f(0, 1, "1,", 1) + _f(0, 0, 1, 0),
+        ),
+        True,
+        NotImplementedError,
+        4,
+        1,
+        r"(?s)INCODE IHDDFL IBUDFL ICBCFL field '        1,'" + _COMMA,
+    ),
+    "fixed_ioflg_comma": (
+        "flow",
+        _fixed_oc(
+            _f("1.0", _TM8, "4.0", "1.5", "2.0", 0, 1, 0, 0),
+            _f(0, 1, 1, 1) + _f("1,", 0, 1, 0),
+        ),
+        True,
+        NotImplementedError,
+        5,
+        1,
+        r"(?s)IOFLG field '        1,'" + _COMMA,
     ),
     # a negative head unit with ITRNSP 2 or 4: USG-T reads the heads from it
     # and stops
@@ -1498,6 +1618,26 @@ LOCATED = {
         None,
         r"(?s)first line.*IHEDUN -51.*ITRNSP 4: "
         r"USG-T reads the heads from this unit and stops",
+    ),
+    "head_unit_zero_itrnsp4": (
+        "itrnsp4",
+        _head_unit("itrnsp4", 5).replace(" 0 0 51 0 0 52", " 0 0 0 0 0 52"),
+        False,
+        ValueError,
+        2,
+        None,
+        r"(?s)first line.*IHEDUN 0 with ITRNSP 4: "
+        r"USG-T reads the heads from this unit and stops \(a unit below 1\)",
+    ),
+    "head_unit_zero_itrnsp2": (
+        "itrnsp2",
+        _head_unit("itrnsp2", 5).replace(" 0 0 51 0 0 52", " 0 0 0 0 0 52"),
+        False,
+        ValueError,
+        2,
+        None,
+        r"(?s)first line.*IHEDUN 0 with ITRNSP 2: "
+        r"USG-T reads the heads from this unit and stops \(a unit below 1\)",
     ),
     "head_unit_negative_itrnsp2": (
         "itrnsp2",
@@ -1622,6 +1762,95 @@ def test_oc_numeric_records_head_unit_negative_flow_engine(function_tmpdir):
     assert not _records(a["t.hds"]) and not _records(b["t.hds"])
 
 
+def _with_head_unit(text, unit):
+    """text with head unit unit on the first line (6 integers)."""
+    assert text.count(" 0 0 51 0 0 52 ATS") == 1
+    return text.replace(" 0 0 51 0 0 52 ATS", f" 0 0 {unit} 0 0 52 ATS")
+
+
+# head unit of a file loaded as records: a unit below 1 is rejected with
+# ITRNSP 2 or 4 (USG-T reads the heads from it), not with ITRNSP 1
+_HEAD_UNIT_TEXT = {
+    "itrnsp2": RECORDS["itrnsp2_no_head_save"]["text"],
+    "itrnsp4": RECORDS["itrnsp4_no_head_save"]["text"],
+    "transport": RECORDS["transport_npstps_varies"]["text"],
+}
+
+
+@pytest.mark.parametrize(
+    "kind, unit",
+    [("itrnsp2", 51), ("itrnsp4", 51), ("transport", -51), ("transport", 0)],
+)
+def test_oc_numeric_records_head_unit_loads(function_tmpdir, kind, unit):
+    """Head unit 51 with ITRNSP 2 or 4, and -51 or 0 with ITRNSP 1, load as
+    records; a unit below 1 loads as no head unit."""
+    oc = _load(function_tmpdir, _with_head_unit(_HEAD_UNIT_TEXT[kind], unit), kind)
+    assert oc.ats_records is not None
+    assert oc.iuhead == max(unit, 0)
+
+
+@pytest.mark.parametrize("unit", [-51, 0])
+@pytest.mark.parametrize("kind", ["itrnsp2", "itrnsp4"])
+def test_oc_numeric_records_write_head_unit_below_one(function_tmpdir, kind, unit):
+    """write_file rejects a head unit below 1 with ITRNSP 2 or 4 with the
+    message of load, and writes nothing."""
+    oc = _load(function_tmpdir, _HEAD_UNIT_TEXT[kind], kind)
+    assert oc.ats_records is not None and oc.iuhead == 51
+    oc.iuhead = unit
+    path = function_tmpdir / "out.oc"
+    with pytest.raises(
+        ValueError,
+        match=rf"first line: IHEDUN {unit} with ITRNSP {kind[-1]}: USG-T reads "
+        r"the heads from this unit and stops \(a unit below 1\)",
+    ):
+        _written(oc, path)
+    assert not path.exists()
+
+
+@pytest.mark.parametrize(
+    "kind, unit",
+    [("itrnsp2", 51), ("itrnsp4", 51), ("transport", -51), ("transport", 0)],
+)
+def test_oc_numeric_records_write_head_unit_kept(function_tmpdir, kind, unit):
+    """write_file writes head unit 51 with ITRNSP 2 or 4, and -51 or 0 with
+    ITRNSP 1; the file written loads with the same records."""
+    oc = _load(function_tmpdir, _HEAD_UNIT_TEXT[kind], kind)
+    assert oc.ats_records is not None and oc.iuhead == 51
+    oc.iuhead = unit
+    written = _written(oc, function_tmpdir / "out.oc")
+    assert written[0].split()[2] == str(unit)
+    again = _load(function_tmpdir / "again", "\n".join(written) + "\n", kind)
+    assert again.ats_records == oc.ats_records
+    assert again.iuhead == max(unit, 0)
+
+
+def test_oc_numeric_records_head_unit_before_timot(function_tmpdir):
+    """A head unit below 1 with ITRNSP 4 on the first line and TIMOT that do
+    not increase on the next one: the first line is reported."""
+    rec = f" {ATS} 2 1000 0 0\n 0 1 1 0 1\n 0 0 1 0 0 1\n"
+    text = "# OC numeric (hand)\n 0 0 -51 0 0 52 ATS NPTIMES 2\n5.0 5.0\n" + rec * 3
+    with pytest.raises(ValueError, match=r"(?s)\AMfUsgOc: .*line 2 \(first line\)"):
+        _load(function_tmpdir, text, "itrnsp4")
+
+
+def test_oc_numeric_records_init_not_dict(function_tmpdir):
+    """ats_records that is not a dict raises ValueError."""
+    c = RECORDS["npstps_varies"]
+    ml = _ml(_model(function_tmpdir, c["text"]), "flow")
+    with pytest.raises(ValueError, match="ats_records must be a dict, got list"):
+        MfUsgOc(ml, unitnumber=[14, 51, 0, 0, 0, 0], ats_records=[], atsa=1)
+
+
+def test_oc_numeric_records_init_atsa_zero(function_tmpdir):
+    """With ats_records the constructor sets atsa to 1, also when atsa 0 is
+    given."""
+    c = RECORDS["npstps_varies"]
+    rec = _hand(function_tmpdir / "hand", c).ats_records
+    ml = _ml(_model(function_tmpdir / "new", c["text"]), "flow")
+    oc = MfUsgOc(ml, unitnumber=[14, 51, 0, 0, 0, 0], ats_records=rec, atsa=0)
+    assert oc.atsa == 1
+
+
 @pytest.mark.parametrize("key", ["format", "itrnsp", "nlay", "periods"])
 def test_oc_numeric_records_init_keys(function_tmpdir, key):
     """ats_records without one of its keys raises ValueError."""
@@ -1649,6 +1878,30 @@ def test_oc_numeric_records_xsection(function_tmpdir):
 
 
 # ---------------------------------------------------------------- engine
+
+
+@requires_usgt
+@pytest.mark.parametrize("unit", [-51, 0])
+def test_oc_numeric_records_head_unit_transport_engine(function_tmpdir, unit):
+    """With ITRNSP 1 USG-T gives the same results for the file with head
+    unit -51 or 0 and for the file FloPy writes (with 0)."""
+    text = _with_head_unit(_HEAD_UNIT_TEXT["transport"], unit)
+    a, _ = _pair(function_tmpdir, "transport", text)
+    assert _records(a["t.con"])
+
+
+@requires_usgt
+@pytest.mark.parametrize("kind", ["itrnsp2", "itrnsp4"])
+def test_oc_numeric_records_head_unit_zero_engine(function_tmpdir, kind):
+    """With ITRNSP 2 or 4 and head unit 0 (rejected) USG-T does not end
+    normally; the control with head unit 51 does."""
+    extra = _extra(function_tmpdir, "heads")
+    text = _HEAD_UNIT_TEXT[kind]
+    zero = _model(function_tmpdir / "zero", _with_head_unit(text, 0), kind, extra=extra)
+    control = _model(function_tmpdir / "control", text, kind, extra=extra)
+    ctl = _run(control)
+    assert ctl["normal"] and ctl["steps"]
+    assert not _run(zero)["normal"]
 
 
 def _extra(ws, need):
