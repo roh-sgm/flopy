@@ -1145,7 +1145,8 @@ LOCATED = {
         NotImplementedError,
         4,
         1,
-        r"(?s)transport.*4 of the 5.*next line",
+        r"(?s)transport.*4 of the 5.*next line\. FloPy does not read values "
+        r"split across lines\.",
     ),
     "short_ioflg": (
         "transport",
