@@ -1833,6 +1833,95 @@ def test_oc_numeric_records_head_unit_before_timot(function_tmpdir):
         _load(function_tmpdir, text, "itrnsp4")
 
 
+@pytest.mark.parametrize("kind", ["itrnsp2", "itrnsp4"])
+def test_oc_numeric_records_head_unit_zero_no_ats(function_tmpdir, kind):
+    """Numeric OC without ATS with ITRNSP 2 or 4 and head unit 0 is not
+    rejected: it loads as words, as before."""
+    text = (
+        "# OC numeric without ATS (hand)\n 0 0 0 0 0 52\n"
+        + " 0 1 1 0 1\n 0 0 0 0 0 1\n" * 3
+    )
+    oc = _load(function_tmpdir, text, kind, periods=" 1.0 1 1.0 TR\n" * 3)
+    assert oc.ats_records is None
+    assert oc.stress_period_data
+
+
+# id: (line of stress period 2: 1 the flags, 2 IOFLG; the line put there,
+#     match); lines of a transport file loaded as records that load does
+#     not read (a limit of FloPy): write_file says they are not written
+_WRITE_LIMIT = {
+    "flags_repeat": (
+        1,
+        " 0 4*1",
+        r"'4\*1' is a repeat count.*FloPy does not write it \(a FloPy limit",
+    ),
+    "flags_slash": (
+        1,
+        " 0 1 1 1 /",
+        r"then '/'.*FloPy does not write it \(a FloPy limit",
+    ),
+    "flags_empty": (
+        1,
+        "0,1,1,1,,",
+        r"then an empty value.*FloPy does not write it \(a FloPy limit",
+    ),
+    "ioflg_slash": (
+        2,
+        " 0 0 1 /",
+        r"then '/'.*FloPy does not write it \(a FloPy limit",
+    ),
+    "ioflg_repeat": (
+        2,
+        " 2*0 1 2*0 1",
+        r"'2\*0' is a repeat count.*FloPy does not write it \(a FloPy limit",
+    ),
+    "flags_split": (
+        1,
+        " 0 1 1 1",
+        r"4 of the 5.*next line\. FloPy does not write values split across "
+        r"lines\.",
+    ),
+}
+
+
+@pytest.mark.parametrize("case", list(_WRITE_LIMIT))
+def test_oc_numeric_records_write_flags_limit(function_tmpdir, case):
+    """A flag or IOFLG line FloPy does not read, put in the records: the
+    ValueError of write_file says FloPy does not write it, and nothing is
+    written."""
+    index, line, match = _WRITE_LIMIT[case]
+    oc = _load(function_tmpdir, _HEAD_UNIT_TEXT["transport"], "transport")
+    periods = list(oc.ats_records["periods"])
+    assert len(periods[1]) == 3
+    periods[1] = tuple(line if i == index else x for i, x in enumerate(periods[1]))
+    oc.ats_records["periods"] = periods
+    path = function_tmpdir / "out.oc"
+    with pytest.raises(ValueError, match=rf"(?s)stress period 2.*{match}"):
+        _written(oc, path)
+    assert not path.exists()
+
+
+def test_oc_numeric_records_write_itrnsp2_nptimes_smaller(function_tmpdir):
+    """A record NPTIMES smaller than the one of the first line with ITRNSP
+    2, put in the records: the ValueError of write_file says FloPy does not
+    write it, and nothing is written."""
+    text = RECORDS["itrnsp2_nptimes_larger"]["text"]
+    oc = _load(function_tmpdir, text, "itrnsp2")
+    periods = list(oc.ats_records["periods"])
+    assert oc.nptimes == 5 and periods[1][0].count(" 9 1000 ") == 1
+    periods[1] = (periods[1][0].replace(" 9 1000 ", " 1 1000 "),) + periods[1][1:]
+    oc.ats_records["periods"] = periods
+    path = function_tmpdir / "out.oc"
+    with pytest.raises(
+        ValueError,
+        match=r"(?s)\A(?!.*negative).*stress period 2.*ITRNSP 2.*record NPTIMES "
+        r"smaller than the one of the first line \(5\) is not written by "
+        r"FloPy \(a FloPy limit\)",
+    ):
+        _written(oc, path)
+    assert not path.exists()
+
+
 def test_oc_numeric_records_init_not_dict(function_tmpdir):
     """ats_records that is not a dict raises ValueError."""
     c = RECORDS["npstps_varies"]
