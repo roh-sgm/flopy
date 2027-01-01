@@ -11,8 +11,9 @@ ITIMOT by one per time step) and ATS1AJ (3422-3430 TMAXAT and the TIMOT
 cap from the third time step; 3473 the period end). NPSTPS that differs
 only in steady-state records, and NPTIMES on in some records and off in
 others when no TIMOT can be pending or act in the periods with NPTIMES off
-in any case, are loaded as words; the neighbouring cases and the doubtful
-ones stay rejected.
+in any case, are loaded as words; the other files USG-T runs load as
+records (test_usgt_oc_numeric_records.py), and the files USG-T does not run
+stay rejected.
 
 The OC files are hand-written as USG-T reads them; nothing here is written
 by FloPy except the rewritten OC that is compared with the hand-written one.
@@ -35,7 +36,6 @@ import pytest
 
 from autotest.usgt_exe import USGT_EXE, requires_usgt
 from flopy.mfusg import MfUsg, MfUsgOc
-from flopy.mfusg.mfusgoc import _NumericAts
 
 _DISU = """# DISU
 3 1 7 0 {nper} 4 2 0
@@ -590,32 +590,11 @@ def test_oc_numeric_ats_bootstrapping_load(function_tmpdir):
 
 
 # id: (hand-written numeric OC, match, fixed format)
+# files USG-T does not run: rejected on load
 GUARDS = {
-    "nptimes_mixed": (
-        num(
-            " NPTIMES 3", TIMOT3, [f"{ATS} 3 2 0 0", f"{ATS} 0 2 0 0", f"{ATS} 3 2 0 0"]
-        ),
-        "(?s)NPTIMES.*word form",
-        False,
-    ),
     "nptimes_without_timot": (
         num(recs=[f"{ATS} 2 2 0 0"] * 3),
         "(?s)NPTIMES.*TIMOT",
-        False,
-    ),
-    "npstps_varies": (
-        num(recs=[f"{ATS} 0 2 0 0", f"{ATS} 0 3 0 0", f"{ATS} 0 2 0 0"]),
-        "(?s)NPSTPS.*word form",
-        False,
-    ),
-    "deltat_cap_not_real": (
-        num(
-            " NPTIMES 3",
-            "0.3 9.3 25.0\n",
-            ["5.0 1.0E-5 40.0 1.5 2.0 3 2 0 0"]
-            + ["1.0 1.0E-5 40.0 1.5 2.0 3 2 0 0"] * 2,
-        ),
-        "(?s)TIMOT.*word form",
         False,
     ),
     "beyond_nptimes": (
@@ -628,10 +607,17 @@ GUARDS = {
         "(?s)INCODE < 0.*IOFLG",
         False,
     ),
-    "icbcfl_before_2": (
-        num(flags=[FLAGS, "0 1 1 2\n0 0 1 0\n", FLAGS]),
-        "(?s)ICBCFL.*word form",
-        False,
+}
+
+# files the word form cannot represent (they load as records,
+# test_usgt_oc_numeric_records.py), run by _REJECTED_ENGINE against the
+# words
+_WORDS_LIMIT = {
+    "npstps_varies": (num(recs=[f"{ATS} 0 2 0 0", f"{ATS} 0 3 0 0", f"{ATS} 0 2 0 0"])),
+    "nptimes_mixed": (
+        num(
+            " NPTIMES 3", TIMOT3, [f"{ATS} 3 2 0 0", f"{ATS} 0 2 0 0", f"{ATS} 3 2 0 0"]
+        )
     ),
     # NPTIMES mixed that the words cannot represent. TIMOT 20.000001 is
     # pending in period 2 (NPTIMES off), within TMINAT of its end: USG-T
@@ -641,34 +627,7 @@ GUARDS = {
             " NPTIMES 3",
             "2.0 20.000001 25.0\n",
             [f"{ATS} 3 2 0 0", f"{ATS} 0 2 0 0", f"{ATS} 3 2 0 0"],
-        ),
-        "(?s)NPTIMES.*period 2.*TMINAT.*word form",
-        False,
-    ),
-    # TIMOT 21 is beyond the end of period 2 plus TMINAT, but within TMAXAT:
-    # the words apply the TIMOT cap of ATS1AJ (3427) in period 2. USG-T
-    # gives the same results without RTS, ETS, FHB or QRT time series
-    # (test_oc_numeric_ats_rejected_engine), but those adjust the step after
-    # that cap (3432-3465, not measured); this guard is wider than the defect
-    "nptimes_tmaxat": (
-        num(
-            " NPTIMES 3",
-            "2.0 5.0 21.0\n",
-            [f"{ATS} 3 2 0 0", f"{ATS} 0 2 0 0", f"{ATS} 3 2 0 0"],
-        ),
-        "(?s)NPTIMES.*period 2.*TMAXAT.*word form",
-        False,
-    ),
-    # TIMOT 24.00001 minus TMINAT is 24 = period end plus TMAXAT within
-    # 1E-9 (rounding of TOTIM decides; rejected)
-    "nptimes_rounding": (
-        num(
-            " NPTIMES 3",
-            "2.0 5.0 24.00001\n",
-            [f"{ATS} 3 2 0 0", f"{ATS} 0 2 0 0", f"{ATS} 3 2 0 0"],
-        ),
-        "(?s)NPTIMES.*period 2.*rounding.*word form",
-        False,
+        )
     ),
     # the single time step of the steady-state period 1 reaches TIMOT 3 and
     # 6; ITIMOT moves by one per step (ATS1AD 3273), so TIMOT 6 is left
@@ -678,9 +637,7 @@ GUARDS = {
             " NPTIMES 3",
             "3.0 6.0 25.0\n",
             [f"{ATS} 3 2 0 0", f"{ATS} 0 2 0 0", f"{ATS} 3 2 0 0"],
-        ),
-        "(?s)NPTIMES.*period 1.*one per time step.*word form",
-        False,
+        )
     ),
     # the second time step is not cut at a TIMOT (ATS1AJ 6C acts after
     # KSTP > 1): DELTAT 6 then 9, cut by the period end to 4, reaches TIMOT
@@ -694,9 +651,7 @@ GUARDS = {
                 "1.0 1.0E-5 40.0 1.5 2.0 0 2 0 0",
                 "1.0 1.0E-5 40.0 1.5 2.0 3 2 0 0",
             ],
-        ),
-        "(?s)NPTIMES.*period 1.*one per time step.*word form",
-        False,
+        )
     ),
     # the last time step, cut at TIMOT 9.999995, is stretched to the period
     # end (ATS1AJ 3473) and reaches 10.000005 too, left pending for period 2
@@ -705,9 +660,7 @@ GUARDS = {
             " NPTIMES 4",
             "2.0 9.999995 10.000005 25.0\n",
             [f"{ATS} 4 2 0 0", f"{ATS} 0 2 0 0", f"{ATS} 0 2 0 0"],
-        ),
-        "(?s)NPTIMES.*period 1.*one per time step.*word form",
-        False,
+        )
     ),
     # TIMOT 15 is pending in the steady-state period 2 (NPTIMES off): with
     # the words USG-T outputs it there, with the numeric file in period 3
@@ -716,9 +669,7 @@ GUARDS = {
             " NPTIMES 3",
             "2.0 15.0 25.0\n",
             [f"{ATS} 3 2 0 0", f"{ATS} 0 2 0 0", f"{ATS} 3 2 0 0"],
-        ),
-        "(?s)NPTIMES.*period 2.*TMINAT.*word form",
-        False,
+        )
     ),
     # the first time step, DELTAT 9.999995, ends period 1 less than TMINAT
     # before PERLEN (ATS1AJ 7): TIMOT 10.000008 minus TMINAT is before the
@@ -733,179 +684,29 @@ GUARDS = {
                 "1.0 1.0E-5 40.0 1.5 2.0 0 2 0 0",
                 "1.0 1.0E-5 40.0 1.5 2.0 2 2 0 0",
             ],
-        ),
-        "(?s)NPTIMES.*period 2.*rounding.*word form",
-        False,
+        )
     ),
-    # the first time step of period 1 ends it 0.5 before PERLEN (ATS1AJ 7):
-    # USG-T does not reach TIMOT 11 there; the single step of period 2
-    # reaches 11 and 15 and leaves 15 pending for period 3 (NPTIMES off)
-    "nptimes_drift_lag_ss": (
+    # TIMOT 21 is beyond the end of period 2 plus TMINAT, but within TMAXAT:
+    # the words apply the TIMOT cap of ATS1AJ (3427) in period 2. USG-T
+    # gives the same results without RTS, ETS, FHB or QRT time series
+    # (test_oc_numeric_ats_rejected_engine), but those adjust the step after
+    # that cap (3432-3465, not measured)
+    "nptimes_tmaxat": (
         num(
             " NPTIMES 3",
-            "11.0 15.0 40.0\n",
-            [
-                "9.5 1.0 4.0 1.5 2.0 3 1000 0 0",
-                "1.0 1.0 4.0 1.5 2.0 3 1000 0 0",
-                "1.0 1.0 4.0 1.5 2.0 0 1000 0 0",
-            ],
-        ),
-        "(?s)NPTIMES.*period 2.*one per time step.*word form",
-        False,
-    ),
-    # TIMOT 10.4 instead of 11: USG-T reaches it in period 1, nothing is
-    # pending (wider than the defect)
-    "nptimes_drift_lag_ss_control": (
-        num(
-            " NPTIMES 3",
-            "10.4 15.0 40.0\n",
-            [
-                "9.5 1.0 4.0 1.5 2.0 3 1000 0 0",
-                "1.0 1.0 4.0 1.5 2.0 3 1000 0 0",
-                "1.0 1.0 4.0 1.5 2.0 0 1000 0 0",
-            ],
-        ),
-        "(?s)NPTIMES.*period 2.*one per time step.*word form",
-        False,
-    ),
-    # TIMOT minus TMINAT is 4E-9 after the end of period 1: USG-T does not
-    # reach it there; period 2 reaches it and 15 in its single step
-    "nptimes_band_lag_ss": (
-        num(
-            " NPTIMES 3",
-            f"{10.0 + _TM5 + 4e-9!r} 15.0 40.0\n",
-            [
-                "1.0 1.0E-5 4.0 1.5 2.0 3 1000 0 0",
-                "1.0 1.0E-5 4.0 1.5 2.0 3 1000 0 0",
-                "1.0 1.0E-5 4.0 1.5 2.0 0 1000 0 0",
-            ],
-        ),
-        "(?s)NPTIMES.*period 2.*one per time step.*word form",
-        False,
-    ),
-    # period 1 (TMINAT 1) reaches 9.5 and 10.9 and outputs 9.5; with TMINAT
-    # 1.0E-5 period 2 ends at 10.5 and does not reach 10.9, left pending
-    # for period 3 (NPTIMES off)
-    "nptimes_lag_tminat_drop": (
-        num(
-            " NPTIMES 3",
-            "9.5 10.9 40.0\n",
-            [
-                "1.0 1.0 4.0 1.5 2.0 3 1000 0 0",
-                "0.05 1.0E-5 4.0 1.5 2.0 3 1000 0 0",
-                "1.0 1.0E-5 4.0 1.5 2.0 0 1000 0 0",
-            ],
-        ),
-        "(?s)NPTIMES.*period 1.*one per time step.*word form",
-        False,
-    ),
-    # TIMOT 10.4 instead of 10.9: period 2 reaches it (wider than the defect)
-    "nptimes_lag_tminat_drop_control": (
-        num(
-            " NPTIMES 3",
-            "9.5 10.4 40.0\n",
-            [
-                "1.0 1.0 4.0 1.5 2.0 3 1000 0 0",
-                "0.05 1.0E-5 4.0 1.5 2.0 3 1000 0 0",
-                "1.0 1.0E-5 4.0 1.5 2.0 0 1000 0 0",
-            ],
-        ),
-        "(?s)NPTIMES.*period 1.*one per time step.*word form",
-        False,
-    ),
-    # period 2 (TMINAT 1) reaches seven TIMOT and outputs one; periods 3
-    # and 4 output four more and leave 13.701001018 pending for period 5
-    # (NPTIMES off), where the words output it
-    "nptimes_lag_1313": (
-        num(
-            " NPTIMES 11",
-            "0.088337771 8.142265227 13.298800012 13.300500012 13.301250012 "
-            "13.650000006 13.700500018 13.701001018 66.201020018 66.289164295 "
-            "66.500020018\n",
-            [
-                "0.08833776414394379 0.001 40.0 3.0 2.0 11 1000 0 0",
-                "0.30000001192092896 1.0 4.0 3.0 2.0 11 1000 0 0",
-                "0.3880000114440918 0.001 2.0 3.0 2.0 11 2 0 0",
-                "0.0016999999061226845 0.001 4.0 1.5 2.0 11 1000 0 0",
-                "0.30000001192092896 1e-05 40.0 1.2 2.0 0 1000 0 0",
-            ],
-        ),
-        "(?s)NPTIMES.*period 2.*one per time step.*word form",
-        False,
-    ),
-    # the steady-state period 1 reaches TIMOT 3 and 6 in one time step and
-    # leaves 6 pending; the first time step of period 2 outputs it, so
-    # nothing is pending in period 3 (wider than the defect)
-    "nptimes_lag_cleared": (
-        num(
-            " NPTIMES 3",
-            "3.0 6.0 35.0\n",
-            [f"{ATS} 3 2 0 0", f"{ATS} 3 2 0 0", f"{ATS} 0 2 0 0"],
-        ),
-        "(?s)NPTIMES.*period 1.*one per time step.*word form",
-        False,
-    ),
-    # TIMOT 19.5 is output before period 3 only if periods 1 and 2 (TMINAT
-    # 1) together end less than 1.5 before PERLEN: the time they can leave
-    # out is summed over the periods
-    "nptimes_drift_two_periods": (
-        num(
-            " NPTIMES 2",
-            "19.5 40.0\n",
-            ["1.0 1.0 4.0 1.5 2.0 2 2 0 0"] * 2 + ["1.0 1.0 4.0 1.5 2.0 0 2 0 0"],
-        ),
-        "(?s)NPTIMES.*period 3.*may be pending.*word form",
-        False,
-    ),
-    # the first two time steps of period 1 end by 2.5 plus less than 5
-    # TMINAT (RTS, ETS, FHB and QRT, then the period end, each lengthen a
-    # step by less than TMINAT): they can reach TIMOT 2 and 8.2 (TMINAT 1).
-    # Without time series USG-T outputs 2 in the first step (wider than
-    # the defect)
-    "nptimes_first_steps_series": (
-        num(
-            " NPTIMES 3",
-            "2.0 8.2 40.0\n",
-            ["1.0 1.0 4.0 1.5 2.0 3 2 0 0"] * 2 + ["1.0 1.0 4.0 1.5 2.0 0 2 0 0"],
-        ),
-        "(?s)NPTIMES.*period 1.*one per time step.*word form",
-        False,
-    ),
-    # TIMOT 5E-9 after the end of the steady-state period 2 plus TMINAT,
-    # within the rounding band 1E-9 * TOTIM
-    "nptimes_rounding_window": (
-        num(
-            " NPTIMES 3",
-            f"2.0 {20.0 + _TM5 + 5e-9!r} 25.0\n",
+            "2.0 5.0 21.0\n",
             [f"{ATS} 3 2 0 0", f"{ATS} 0 2 0 0", f"{ATS} 3 2 0 0"],
-        ),
-        "(?s)NPTIMES.*period 2.*rounding.*word form",
-        False,
+        )
     ),
-}
-_GUARD_PERIODS = {
-    "nptimes_lag": _SS10 + _TR * 2,
-    "nptimes_window_steady": _TR + _SS10 + _TR,
-    "nptimes_rounding_first_step": _TR + _SS10 + _TR,
-    "nptimes_drift_lag_ss": _TR + _SS10 + _TR,
-    "nptimes_drift_lag_ss_control": _TR + _SS10 + _TR,
-    "nptimes_band_lag_ss": _TR + _SS10 + _TR,
-    "nptimes_lag_tminat_drop": _per((10.0, 0), (0.5, 0), (10.0, 0)),
-    "nptimes_lag_tminat_drop_control": _per((10.0, 0), (0.5, 0), (10.0, 0)),
-    "nptimes_lag_1313": _per((0.4, 0), (12.5, 0), (0.4, 1), (0.4, 0), (12.5, 0)),
-    "nptimes_lag_cleared": _SS10 + _TR * 2,
-    "nptimes_first_steps_series": _TR * 3,
-    "nptimes_rounding_window": _TR + _SS10 + _TR,
 }
 
 
 @pytest.mark.parametrize("case", list(GUARDS))
 def test_oc_numeric_ats_guard(function_tmpdir, case):
-    """Cases the word form cannot represent (USG-T reads them) and cases
-    where USG-T itself fails are rejected on load, with the reason."""
+    """Files USG-T does not run are rejected on load, with the reason."""
     text, match, fixed = GUARDS[case]
     with pytest.raises(NotImplementedError, match=match):
-        _load(function_tmpdir, text, _GUARD_PERIODS.get(case, _TR * 3), fixed=fixed)
+        _load(function_tmpdir, text, _TR * 3, fixed=fixed)
 
 
 def test_oc_numeric_ats_timot_checked(function_tmpdir):
@@ -1143,49 +944,49 @@ def test_oc_numeric_ats_npstps0_words(function_tmpdir, case):
 
 _REJECTED_ENGINE = {
     "npstps_varies": (
-        GUARDS["npstps_varies"][0],
+        _WORDS_LIMIT["npstps_varies"],
         _words(" NPSTPS 2", "", ["1.0"] * 3),
         _TR * 3,
         False,
     ),
     "nptimes_mixed": (
-        GUARDS["nptimes_mixed"][0],
+        _WORDS_LIMIT["nptimes_mixed"],
         _words(" NPTIMES 3 NPSTPS 2", TIMOT3, ["1.0"] * 3),
         _TR * 3,
         False,
     ),
     "nptimes_window_edge": (
-        GUARDS["nptimes_window_edge"][0],
+        _WORDS_LIMIT["nptimes_window_edge"],
         _words(" NPTIMES 3 NPSTPS 2", "2.0 20.000001 25.0\n", ["1.0"] * 3),
         _TR * 3,
         False,
     ),
     "nptimes_lag": (
-        GUARDS["nptimes_lag"][0],
+        _WORDS_LIMIT["nptimes_lag"],
         _words(" NPTIMES 3 NPSTPS 2", "3.0 6.0 25.0\n", ["10.0", "1.0", "1.0"]),
         _SS10 + _TR * 2,
         False,
     ),
     "nptimes_lag_second_step": (
-        GUARDS["nptimes_lag_second_step"][0],
+        _WORDS_LIMIT["nptimes_lag_second_step"],
         _words(" NPTIMES 3 NPSTPS 2", "7.0 8.0 25.0\n", ["6.0", "1.0", "1.0"], "40.0"),
         _TR * 3,
         False,
     ),
     "nptimes_lag_period_end": (
-        GUARDS["nptimes_lag_period_end"][0],
+        _WORDS_LIMIT["nptimes_lag_period_end"],
         _words(" NPTIMES 4 NPSTPS 2", "2.0 9.999995 10.000005 25.0\n", ["1.0"] * 3),
         _TR * 3,
         False,
     ),
     "nptimes_window_steady": (
-        GUARDS["nptimes_window_steady"][0],
+        _WORDS_LIMIT["nptimes_window_steady"],
         _words(" NPTIMES 3 NPSTPS 2", "2.0 15.0 25.0\n", ["1.0", "10.0", "1.0"]),
         _TR + _SS10 + _TR,
         False,
     ),
     "nptimes_rounding_first_step": (
-        GUARDS["nptimes_rounding_first_step"][0],
+        _WORDS_LIMIT["nptimes_rounding_first_step"],
         _words(
             " NPTIMES 2 NPSTPS 2",
             "10.000008 25.0\n",
@@ -1197,7 +998,7 @@ _REJECTED_ENGINE = {
     ),
     # wider than the defect: the same results without time series
     "nptimes_tmaxat": (
-        GUARDS["nptimes_tmaxat"][0],
+        _WORDS_LIMIT["nptimes_tmaxat"],
         _words(" NPTIMES 3 NPSTPS 2", "2.0 5.0 21.0\n", ["1.0"] * 3),
         _TR * 3,
         True,
@@ -1208,10 +1009,10 @@ _REJECTED_ENGINE = {
 @requires_usgt
 @pytest.mark.parametrize("case", list(_REJECTED_ENGINE))
 def test_oc_numeric_ats_rejected_engine(function_tmpdir, case):
-    """Probe of the guards: the hand-written numeric file and the
-    hand-written words that would replace it give different results in
-    USG-T (heads or budget saved, time steps), except where the guard is
-    wider than the defect (nptimes_tmaxat, no time series)."""
+    """Why these files load as records: the hand-written numeric file and
+    the hand-written words that would replace it give different results in
+    USG-T (heads or budget saved, time steps), except nptimes_tmaxat
+    (the same without time series, see its comment)."""
     num_text, words_text, periods, same = _REJECTED_ENGINE[case]
     a = _run(_model(function_tmpdir / "num", num_text, periods))
     b = _run(_model(function_tmpdir / "words", words_text, periods))
@@ -1221,52 +1022,6 @@ def test_oc_numeric_ats_rejected_engine(function_tmpdir, case):
     assert a["steps"] and b["steps"] and a["saved"] and b["saved"]
     differs = [k for k in ("steps", "hds", "cbc", "saved") if a[k] != b[k]]
     assert (not differs) == same, differs
-
-
-# id: USG-T gives the same results for the hand-written numeric file and
-#     the words FloPy writes when the NPTIMES off check is switched off
-_GUARD_ENGINE = {
-    "nptimes_drift_lag_ss": False,
-    "nptimes_band_lag_ss": False,
-    "nptimes_lag_tminat_drop": False,
-    "nptimes_lag_1313": False,
-    # wider than the defect
-    "nptimes_drift_lag_ss_control": True,
-    "nptimes_lag_tminat_drop_control": True,
-    "nptimes_lag_cleared": True,
-    "nptimes_first_steps_series": True,
-}
-
-
-def _unguarded(ws, text, periods, monkeypatch):
-    """Run the hand-written numeric file and the words FloPy writes for it
-    with _check_nptimes_off switched off."""
-    hand = _model(ws / "hand", text, periods)
-    ml = MfUsg.load("t.nam", model_ws=str(hand), check=False, load_only=["DISU"])
-    with monkeypatch.context() as m:
-        m.setattr(_NumericAts, "_check_nptimes_off", lambda self: None)
-        oc = MfUsgOc.load(str(hand / "t.oc"), ml)
-    words = _model(ws / "words", text, periods)
-    oc.fn_path = str(words / "t.oc")
-    oc.write_file()
-    return _run(hand), _run(words)
-
-
-@requires_usgt
-@pytest.mark.parametrize("case", list(_GUARD_ENGINE))
-def test_oc_numeric_ats_guard_engine(function_tmpdir, monkeypatch, case):
-    """Probe of the NPTIMES off guards: without the check FloPy
-    writes words that give different heads, budget or time steps, except
-    where the guard is wider than the defect."""
-    a, b = _unguarded(
-        function_tmpdir, GUARDS[case][0], _GUARD_PERIODS[case], monkeypatch
-    )
-    assert a["normal"] and b["normal"]
-    assert a["hds"] and b["hds"]
-    # lists compared below must not be empty
-    assert a["steps"] and b["steps"] and a["saved"] and b["saved"]
-    differs = [k for k in ("steps", "hds", "cbc", "saved") if a[k] != b[k]]
-    assert (not differs) == _GUARD_ENGINE[case], differs
 
 
 _SENSITIVITY = {
@@ -1370,8 +1125,8 @@ def _gen_case(rng):
     for k, ((perlen, ss), (tminat, tmaxat, tadjat)) in enumerate(zip(periods, ats)):
         deltat = rng.choice([0.05, 0.3, 1.0, 5.0, 20.0, perlen - 0.01])
         if on[k] and not ss:
-            # below the TIMOT cap of ATS1RP (a cap that is not a REAL is
-            # rejected, test_oc_numeric_ats_guard)
+            # below the TIMOT cap of ATS1RP (a cap that is not a REAL
+            # loads as records, test_usgt_oc_numeric_records.py)
             cap = timot[0] if k == 0 else timot[k] - timot[k - 1]
             deltat = min(deltat, float(np.float32(cap * (1 - 1.0e-6))))
         npstps = rng.choice([1, 2, 1000]) if ss else 1000
@@ -1385,7 +1140,7 @@ def _gen_case(rng):
 @requires_usgt
 def test_oc_numeric_ats_sweep(function_tmpdir):
     """Reduced random sweep (fixed seed; a longer sweep was run outside
-    the test suite): every generated file FloPy loads gives with the words it
+    the test suite): every generated file FloPy loads gives with the file it
     writes the same heads, budget file and time steps in USG-T."""
     loaded = 0
     for seed in range(40):
@@ -1468,39 +1223,3 @@ def _rts_model(ws, oc_text, periods):
     (ws / "t.rts").write_text(_RTS_TEXT)
     (ws / "t.oc").write_text(oc_text)
     return ws
-
-
-@requires_usgt
-def test_oc_numeric_ats_rts_tmaxat(function_tmpdir, monkeypatch):
-    """With an RTS series the TMAXAT limit is needed: TIMOT 12.90075 minus
-    TMINAT is beyond the end of period 1 (NPTIMES off) plus TMINAT but
-    before the end plus TMAXAT, the only reason the check gives. Without
-    the check the words cap a time step at it (ATS1AJ 6C), and RCH reads
-    its RTS series a different number of times (6D)."""
-    text = num(
-        " NPTIMES 9",
-        "12.900750006 12.901000025 14.80002 25.400750006 25.401000044 "
-        "31.450000054 31.450050007 31.462500007 41.400750006\n",
-        [
-            "0.05000000074505806 1e-05 2.0 9.0 2.0 0 7 0 0",
-            "0.3995000123977661 0.001 2.0 1.2 2.0 9 7 0 0",
-            "1.0 0.001 4.0 1.2 2.0 9 7 0 0",
-            "5.820000171661377 0.05 4.0 1.5 2.0 9 7 0 0",
-            "20.0 0.001 40.0 1.2 2.0 9 2 0 0",
-        ],
-    )
-    periods = [(12.5, False), (0.4, True), (12.5, False), (6.0, False), (10.0, True)]
-    hand = _rts_model(function_tmpdir / "hand", text, periods)
-    ml = MfUsg.load("t.nam", model_ws=str(hand), check=False, load_only=["DIS"])
-    with pytest.raises(NotImplementedError, match=r"(?s)NPTIMES.*period 1.*TMAXAT"):
-        MfUsgOc.load(str(hand / "t.oc"), ml)
-    with monkeypatch.context() as m:
-        m.setattr(_NumericAts, "_check_nptimes_off", lambda self: None)
-        oc = MfUsgOc.load(str(hand / "t.oc"), ml)
-    words = _rts_model(function_tmpdir / "words", "", periods)
-    oc.fn_path = str(words / "t.oc")
-    oc.write_file()
-    a, b = _run(hand), _run(words)
-    assert a["normal"] and b["normal"] and a["hds"] and b["hds"]
-    reads = [(ws / "t.list").read_text().count("RTS read") for ws in (hand, words)]
-    assert reads[0] != reads[1], reads

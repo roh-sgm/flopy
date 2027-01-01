@@ -14838,7 +14838,7 @@ def test_mfusg_oc_numeric_ats_load(function_tmpdir, text, periods, spd, npsteps)
     ],
 )
 def test_mfusg_oc_numeric_ats_rejected(function_tmpdir, text, match):
-    """Numeric ATS records the word form cannot represent are rejected."""
+    """Numeric ATS records USG-T does not run are rejected."""
     with pytest.raises((NotImplementedError, ValueError), match=match):
         _g05_load(function_tmpdir, text)
 
@@ -14854,10 +14854,10 @@ def test_mfusg_oc_numeric_ats_timot_beyond(function_tmpdir):
         _g05_load(function_tmpdir, text, periods=_G05_THREE)
 
 
-def test_mfusg_oc_numeric_ats_model_rejected(function_tmpdir):
-    """IHDDFL = 0 without head or drawdown flags keeps its meaning (fixed
-    format, transport, CLN and DPF: test_usgt_oc_numeric_write.py)."""
-    # IHDDFL = 0 without head or drawdown flags keeps its meaning
+def test_mfusg_oc_numeric_ats_ihddfl0_no_ioflg(function_tmpdir):
+    """IHDDFL = 0 with no head or drawdown flags in IOFLG: the period saves
+    no head and keeps its budget words (only this case; fixed format,
+    transport, CLN and DPF: test_usgt_oc_numeric_write.py)."""
     oc = _g05_load(
         function_tmpdir / "z",
         _g05_num(

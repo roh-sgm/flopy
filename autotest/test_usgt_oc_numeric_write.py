@@ -281,7 +281,8 @@ _FLOW = (
 )
 
 # ---------------------------------------------------------------- fixed format
-# REAL values only (a value that is not a REAL is rejected, see GUARDS);
+# REAL values only (a value that is not a REAL loads as records, see
+# _FIXED_NOT_REAL);
 # TMINAT 0.00390625 = 2**-8
 _TM8 = "0.00390625"
 
@@ -721,52 +722,33 @@ def _short(p1):
     )
 
 
-# id: (kind, hand-written numeric OC, stress periods, fixed format, match)
-GUARDS = {
-    # fixed format reads DOUBLE values; the word form gives REAL ones
+# fixed format reads DOUBLE values; the word form gives REAL ones: they
+# load as records (test_usgt_oc_numeric_records.py)
+_FIXED_NOT_REAL = {
     "fixed_deltat_not_real": (
         "flow",
         _fixed_oc(_f("0.1", _TM8, "4.0", "1.5", "2.0", 0, 1, 0, 0), _FIXED_FLAGS),
         _TR * 3,
         True,
-        r"(?s)fixed format.*DELTAT.*REAL",
     ),
     "fixed_tadjat_not_real": (
         "flow",
         _fixed_oc(_f("1.0", _TM8, "4.0", "1.2", "2.0", 0, 1, 0, 0), _FIXED_FLAGS),
         _TR * 3,
         True,
-        r"(?s)fixed format.*TADJAT.*REAL",
     ),
-    "fixed_tminat_not_real": (
-        "flow",
-        _fixed_oc(_f("1.0", "1.0E-5", "4.0", "1.5", "2.0", 0, 1, 0, 0), _FIXED_FLAGS),
-        _TR * 3,
-        True,
-        r"(?s)fixed format.*TMINAT.*REAL",
-    ),
-    # a record NPTIMES other than the one of the first line: USG-T reads
-    # TIMOT with it in GWF2FASTFORWARD
+}
+
+# id: (kind, hand-written numeric OC, stress periods, fixed format, match)
+GUARDS = {
+    # a record NPTIMES smaller than the one of the first line: USG-T reads
+    # TIMOT with it in GWF2FASTFORWARD and computes a negative time step
     "fastforward_nptimes_smaller": (
         "flow",
         _ff(1),
         _TR * 3,
         False,
         r"(?s)FASTFORWARD.*record NPTIMES.*first line",
-    ),
-    "fastforward_nptimes_larger": (
-        "flow",
-        _ff(20),
-        _TR * 3,
-        False,
-        r"(?s)FASTFORWARD.*record NPTIMES.*first line",
-    ),
-    "fastforward_nptimes_mixed": (
-        "flow",
-        _ff(None, recs=[9, 0, 9]),
-        _TR * 3,
-        False,
-        r"(?s)FASTFORWARD.*NPTIMES",
     ),
     "fastforwardc_nptimes_smaller": (
         "transport",
@@ -776,27 +758,12 @@ GUARDS = {
         r"(?s)FASTFORWARD.*record NPTIMES.*first line",
     ),
     # ITRNSP 2: GWF2READHEADS reads TIMOT with the record NPTIMES
-    "itrnsp2_nptimes_differs": (
+    "itrnsp2_nptimes_smaller": (
         "itrnsp2",
         _head_unit("itrnsp2", 1),
         _TR * 3,
         False,
         r"(?s)ITRNSP 2.*record NPTIMES.*first line",
-    ),
-    # ITRNSP 2 or 4 without SAVE HEAD: the words lose the head unit
-    "itrnsp2_no_head_save": (
-        "itrnsp2",
-        _head_unit("itrnsp2", 5, save=False),
-        _TR * 3,
-        False,
-        r"(?s)ITRNSP 2 without SAVE HEAD.*head unit 51.*FloPy limit",
-    ),
-    "itrnsp4_no_head_save": (
-        "itrnsp4",
-        _head_unit("itrnsp4", 1, save=False),
-        _TR * 3,
-        False,
-        r"(?s)ITRNSP 4 without SAVE HEAD.*head unit 51.*FloPy limit",
     ),
     # BOOTSTRAPPING: USG-T reads IUDBOOT with DPT; FloPy reads it with DPF
     "bootstrapping_dpf": (
@@ -812,27 +779,6 @@ GUARDS = {
         _TR * 3,
         False,
         r"(?s)BOOTSTRAPPING.*DPT",
-    ),
-    # the guards of the flow models act also with transport, CLN and DPF
-    "transport_npstps_varies": (
-        "transport",
-        "# OC numeric with ATS (hand)\n"
-        + _first("transport")
-        + f" {ATS} 0 1 0 0\n 0 1 1 1 1\n 0 0 1 0 0 1\n"
-        + f" {ATS} 0 3 0 0\n 0 1 1 1 1\n 0 0 1 0 0 1\n" * 2,
-        _TR * 3,
-        False,
-        r"different NPSTPS",
-    ),
-    "cln_icbcfl_before_2": (
-        "cln",
-        "# OC numeric with ATS (hand)\n"
-        + _first("cln")
-        + f" {ATS} 0 1 0 0\n 0 1 1 1\n 0 0 1 0\n"
-        + f" {ATS} 0 1 0 0\n 0 1 1 2\n 0 0 1 0\n" * 2,
-        _TR * 3,
-        False,
-        r"ICBCFL = 2 after ICBCFL = 1",
     ),
     # free format with transport: a line with fewer values than USG-T reads
     # (5 flags, 6 IOFLG); USG-T goes on reading on the next line and stops
@@ -906,8 +852,8 @@ GUARDS = {
 
 @pytest.mark.parametrize("case", list(GUARDS))
 def test_oc_numeric_ats_write_guard(function_tmpdir, case):
-    """Files USG-T reads that the word form cannot represent are rejected on
-    load, with the reason."""
+    """Files FloPy does not load are rejected on load, with the line, its
+    stress period and what USG-T does with it."""
     kind, text, periods, fixed, match = GUARDS[case]
     with pytest.raises(NotImplementedError, match=match):
         _load(function_tmpdir, text, kind, periods, fixed)
@@ -1196,7 +1142,7 @@ def _words_fixed_control(deltat, tadjat):
 def test_oc_numeric_ats_write_guard_fixed_engine(function_tmpdir, case):
     """USG-T reads the fixed-format file with a value that is not a REAL,
     and its results differ from those of the same values as words (REAL)."""
-    _, text, periods, _, _ = GUARDS[case]
+    _, text, periods, _ = _FIXED_NOT_REAL[case]
     words = _words_fixed_control(
         "0.1" if "deltat" in case else "1.0", "1.2" if "tadjat" in case else "1.5"
     )
@@ -1210,11 +1156,10 @@ def test_oc_numeric_ats_write_guard_fixed_engine(function_tmpdir, case):
 
 @requires_usgt
 def test_oc_numeric_ats_write_guard_fastforward_engine(function_tmpdir):
-    """USG-T reads a record NPTIMES other than the one of the first line with
-    FASTFORWARD, and its results differ from those with the first-line
-    value: with NPTIMES 1 the run takes no time step and writes no head.
-    Compared on what the runs write (time steps, records), not on how they
-    end."""
+    """FASTFORWARD with a record NPTIMES smaller than the one of the first
+    line (rejected): the time steps differ from those with the first-line
+    value, and the run with the first-line value has time steps and heads.
+    Compared on what the runs write, not on how they end."""
     src = _source(function_tmpdir / "src")
     extra = {"ff.hds": (src["t.hds"], "DATA(BINARY) 60 ff.hds\n")}
     same = _run(_model(function_tmpdir / "same", _ff(9), extra=extra))
@@ -1232,9 +1177,10 @@ def test_oc_numeric_ats_write_guard_fastforward_engine(function_tmpdir):
 @requires_usgt
 def test_oc_numeric_ats_write_guard_itrnsp2_engine(function_tmpdir):
     """USG-T reads heads from the head unit (ITRNSP 2) with a record NPTIMES
-    other than the one of the first line, and its results differ from those
-    with the first-line value (a time step passes over TIMOT values). The
-    heads are those of a flow run with short time steps (TMAXAT 0.25).
+    smaller than the one of the first line (rejected), and its results
+    differ from those with the first-line value (a time step passes over
+    TIMOT values). The heads are those of a flow run with short time
+    steps (TMAXAT 0.25).
     Compared on what the runs write (time steps, records), not on how they
     end."""
     kind = "itrnsp2"
@@ -1352,7 +1298,7 @@ def test_oc_numeric_ats_write_no_ats_itrnsp4_bytes_unchanged(function_tmpdir):
 
 # a short free-format line outside the rejection loads as in the base:
 # numeric without ATS with transport (the missing ISPCFL and concentration
-# columns read as 0) and ATS without transport (IndexError)
+# columns read as 0)
 _SHORT_NOATS = (
     "# OC numeric without ATS, transport, short line (hand)\n 0 0 51 0 0 52\n"
     " 0 1 1 1\n 0 0 1 0 0 1\n" + " 0 1 1 1 1\n 0 0 1 0 0 1\n" * 2
@@ -1413,16 +1359,20 @@ def test_oc_numeric_ats_write_commas_other_unchanged(function_tmpdir, case):
 
 
 @pytest.mark.parametrize("line", ["flags", "ioflg"])
-def test_oc_numeric_ats_write_short_line_flow_unchanged(function_tmpdir, line):
-    """With ATS and without transport a short flag or IOFLG line raises
-    IndexError, as in the base."""
+def test_oc_numeric_ats_write_short_line_flow_located(function_tmpdir, line):
+    """With ATS and without transport a short flag or IOFLG line is
+    rejected with its line and stress period: USG-T reads the rest of the
+    values on the next line."""
     flags = " 0 1 1\n 0 0 1 0\n" if line == "flags" else " 0 1 1 1\n 0 0 1\n"
     text = (
         "# OC numeric with ATS (hand)\n"
         + _first("flow")
         + (f" {ATS} 0 1 0 0\n" + flags) * 3
     )
-    with pytest.raises(IndexError):
+    n = 4 if line == "flags" else 5
+    with pytest.raises(
+        NotImplementedError, match=rf"(?s)line {n} \(stress period 1.*3 of the 4"
+    ):
         _load(function_tmpdir, text)
 
 
