@@ -675,8 +675,9 @@ class _NumericAts:
                     f"({self.nptimes})"
                 )
                 if not self.ff:
+                    done = {"load": "loaded", "write": "written"}[self.verb]
                     raise NotImplementedError(
-                        where + how + smaller + " is not loaded by FloPy (a "
+                        where + how + smaller + f" is not {done} by FloPy (a "
                         "FloPy limit)"
                     )
                 raise NotImplementedError(
@@ -811,7 +812,7 @@ class _NumericAts:
         if rest in ([], [""]):
             raise NotImplementedError(
                 where + reads + ", and USG-T reads the rest on the next line. "
-                "FloPy does not read values split across lines."
+                f"FloPy does not {self.verb} values split across lines."
             )
         word = rest[0]
         if re.fullmatch(r"\d+\*\S*", word):
@@ -1287,8 +1288,10 @@ class MfUsgOc(Package):
     stress_period_data as words instead. npsteps is the NPSTPS of the first
     line with ats_records and the NPSTPS of the records in the word form.
 
-    Files with a line USG-T cannot read, or reads and then stops on, are
-    rejected on load with the line, its stress period and the line as it is
+    What these notes say USG-T does with numeric OC with ATS was measured
+    with the local macOS arm64 builds of USG-T 2.8.1 and 2.7.0. Files with
+    a line USG-T cannot read, or reads and then stops on, are rejected on
+    load with the line, its stress period and the line as it is
     in the file, and so are the files below: ValueError where USG-T stops
     (a record with a value that is not a number, a comment where
     USG-T reads a record, the flags, IOFLG or TIMOT, a blank line where it
@@ -1305,8 +1308,8 @@ class MfUsgOc(Package):
     of a period; FASTFORWARD with a TIMOT equal to the time read). IHEDUN
     below 1 (0 or negative) with ITRNSP 2 or 4 raises ValueError on load and
     in write_file (USG-T reads the heads from that unit and stops); without
-    them IHEDUN < 0 loads as no head unit (USG-T saves no heads to a unit
-    below 1).
+    them, in a file that loads as records, IHEDUN < 0 loads as no head unit
+    (USG-T saves no heads to a unit below 1).
     NPSTPS < 0 on the first line of a file that loads as records loads as 0
     (each record replaces it before USG-T uses it). NotImplementedError also
     where the output of USG-T is undefined: INCODE < 0 in stress period 1

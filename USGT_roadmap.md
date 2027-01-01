@@ -887,8 +887,9 @@ its lines (`MfUsgOc.ats_records`) and written back as it is: FloPy writes
 the first line from the package attributes, then TIMOT and the lines of
 each stress period (the comment lines USG-T skips before an ATS record are
 kept). `write_file` checks again that the model and the attributes match
-the records and that `load` would accept them. Lifted this way (USG-T reads
-these files, and the hand-written file and its FloPy rewrite give the same
+the records and that `load` would accept them. What this part says USG-T
+does was measured with the local macOS arm64 builds of USG-T 2.8.1 and
+2.7.0. Lifted this way (USG-T reads these files, and the hand-written file and its FloPy rewrite give the same
 time steps, heads, concentrations and budgets,
 `autotest/test_usgt_oc_numeric_records.py`):
 
@@ -912,7 +913,8 @@ cases below:
   increase by more than TMINAT (1.0E-10 there), the end of the file, and a
   head unit below 1 (0 or negative) with ITRNSP 2 or 4, also in
   `write_file` (USG-T reads the heads from it; without them it saves no
-  heads to a unit below 1 and a negative unit loads as no head unit);
+  heads to a unit below 1, and in a file that loads as records a negative
+  unit loads as no head unit);
 - USG-T ends the run early, still with normal termination
   (`NotImplementedError`): a record NPTIMES smaller than the one of the
   first line with FASTFORWARD(C); a first time step beyond NPTIMES+1;
