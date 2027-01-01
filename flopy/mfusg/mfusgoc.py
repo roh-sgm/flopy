@@ -812,7 +812,9 @@ class _NumericAts:
         if rest in ([], [""]):
             raise NotImplementedError(
                 where + reads + ", and USG-T reads the rest on the next line. "
-                f"FloPy does not {self.verb} values split across lines."
+                "FloPy does not "
+                + {"load": "read", "write": "write"}[self.verb]
+                + " values split across lines."
             )
         word = rest[0]
         if re.fullmatch(r"\d+\*\S*", word):
