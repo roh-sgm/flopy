@@ -64,8 +64,7 @@ def area(ring):
 def sorted_by_area(geo_interface):
     """
     Sort the polygons by the area of their exterior and the holes of each
-    polygon by their area, largest first. A geo interface already in that
-    order is returned in the same order.
+    polygon by their area, largest first, as pyshp >= 3.2.1 does.
     """
     polygons = geo_interface["coordinates"]
     if geo_interface["type"] == "Polygon":
@@ -90,20 +89,35 @@ def test_shape_keeps_ring_order(case):
     assert ring_order(gu.flopy_geometry.__geo_interface__) == ring_order(geojson)
 
 
+def stored_geo_interface(geojson, shape):
+    """
+    The geo interface of the case with the shape's rings, in the order of
+    the shape's parts, whatever order the installed pyshp returns.
+    """
+    ends = [*shape.parts[1:], len(shape.points)]
+    rings = iter(
+        [list(shape.points[start:end]) for start, end in zip(shape.parts, ends)]
+    )
+    polygons = geojson["coordinates"]
+    if geojson["type"] == "Polygon":
+        return {"type": "Polygon", "coordinates": [next(rings) for _ in polygons]}
+    return {
+        "type": "MultiPolygon",
+        "coordinates": [[next(rings) for _ in poly] for poly in polygons],
+    }
+
+
 @requires_pkg("pyshp", name_map={"pyshp": "shapefile"})
 @pytest.mark.parametrize("case", CASES)
 def test_shape_ring_order_restored(case, monkeypatch):
-    # emulate a pyshp that returns the rings sorted by area
+    # emulate a pyshp that returns the rings sorted by area, with a fixed
+    # geo interface that does not depend on the installed pyshp
     geojson = CASES[case]
-    geo_interface = shapefile.Shape.__geo_interface__
-
-    def rings_sorted_by_area(self):
-        return sorted_by_area(geo_interface.fget(self))
-
-    monkeypatch.setattr(
-        shapefile.Shape, "__geo_interface__", property(rings_sorted_by_area)
-    )
     shape = shapefile.Shape._from_geojson(geojson)
+    geo_interface = sorted_by_area(stored_geo_interface(geojson, shape))
+    monkeypatch.setattr(
+        shapefile.Shape, "__geo_interface__", property(lambda self: geo_interface)
+    )
     assert ring_order(shape.__geo_interface__) != ring_order(geojson)
 
     gu = GeoSpatialUtil(shape)
