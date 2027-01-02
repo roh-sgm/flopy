@@ -1,3 +1,5 @@
+from itertools import pairwise
+
 import pytest
 from modflow_devtools.markers import requires_pkg
 
@@ -55,18 +57,27 @@ def ring_order(geo_interface):
     return [[frozenset(map(tuple, ring)) for ring in poly] for poly in polygons]
 
 
-def reordered_by_area(geo_interface):
-    """Reverse the polygons and the holes of each polygon."""
+def area(ring):
+    return abs(sum(x0 * y1 - x1 * y0 for (x0, y0), (x1, y1) in pairwise(ring)))
+
+
+def sorted_by_area(geo_interface):
+    """
+    Sort the polygons by the area of their exterior and the holes of each
+    polygon by their area, largest first. A geo interface already in that
+    order is returned in the same order.
+    """
     polygons = geo_interface["coordinates"]
     if geo_interface["type"] == "Polygon":
-        return {
-            "type": "Polygon",
-            "coordinates": [polygons[0], *polygons[:0:-1]],
-        }
-    return {
-        "type": "MultiPolygon",
-        "coordinates": [[poly[0], *poly[:0:-1]] for poly in polygons[::-1]],
-    }
+        polygons = [polygons]
+    polygons = sorted(
+        ([poly[0], *sorted(poly[1:], key=area, reverse=True)] for poly in polygons),
+        key=lambda poly: area(poly[0]),
+        reverse=True,
+    )
+    if geo_interface["type"] == "Polygon":
+        return {"type": "Polygon", "coordinates": polygons[0]}
+    return {"type": "MultiPolygon", "coordinates": polygons}
 
 
 @requires_pkg("pyshp", name_map={"pyshp": "shapefile"})
@@ -86,10 +97,12 @@ def test_shape_ring_order_restored(case, monkeypatch):
     geojson = CASES[case]
     geo_interface = shapefile.Shape.__geo_interface__
 
-    def sorted_by_area(self):
-        return reordered_by_area(geo_interface.fget(self))
+    def rings_sorted_by_area(self):
+        return sorted_by_area(geo_interface.fget(self))
 
-    monkeypatch.setattr(shapefile.Shape, "__geo_interface__", property(sorted_by_area))
+    monkeypatch.setattr(
+        shapefile.Shape, "__geo_interface__", property(rings_sorted_by_area)
+    )
     shape = shapefile.Shape._from_geojson(geojson)
     assert ring_order(shape.__geo_interface__) != ring_order(geojson)
 
