@@ -28,6 +28,52 @@ shape_types = {
 }
 
 
+def _rings_in_part_order(shape, geo_interface):
+    """
+    Put the polygons and holes of a pyshp Shape's geo interface back in
+    the order of the shape's parts.
+
+    pyshp >= 3.2.1 sorts polygon rings by area when it builds the geo
+    interface, so the polygons of a multipolygon, and the holes of a
+    polygon, may not come out in the order they were stored. The
+    assignment of holes to exteriors made by pyshp is kept. The geo
+    interface is returned unchanged if it is not a polygon, has fewer
+    than two rings, or if its rings do not match the shape's parts one
+    to one.
+    """
+    gtype = geo_interface["type"]
+    if gtype not in ("Polygon", "MultiPolygon") or len(shape.parts) < 2:
+        return geo_interface
+    polygons = geo_interface["coordinates"]
+    if gtype == "Polygon":
+        polygons = [polygons]
+
+    def key(ring):
+        return tuple(tuple(pt[:2]) for pt in ring)
+
+    ends = [*shape.parts[1:], len(shape.points)]
+    part_of = {
+        key(shape.points[start:end]): i
+        for i, (start, end) in enumerate(zip(shape.parts, ends))
+    }
+    indexed = [[(part_of.get(key(ring)), ring) for ring in poly] for poly in polygons]
+    found = sorted(i for poly in indexed for i, _ in poly if i is not None)
+    if found != list(range(len(shape.parts))):
+        return geo_interface
+
+    def part(item):
+        return item[0]
+
+    ordered = sorted(
+        ([poly[0], *sorted(poly[1:], key=part)] for poly in indexed),
+        key=lambda poly: poly[0][0],
+    )
+    coords = [[ring for _, ring in poly] for poly in ordered]
+    if gtype == "Polygon":
+        coords = coords[0]
+    return {"type": gtype, "coordinates": coords}
+
+
 class GeoSpatialUtil:
     """
     Geospatial utils are a unifying method to provide conversion between
@@ -83,7 +129,9 @@ class GeoSpatialUtil:
 
         if self.__shapefile is not None:
             if isinstance(obj, self.__shapefile.Shape):
-                self.__geo_interface = self.__obj.__geo_interface__
+                self.__geo_interface = _rings_in_part_order(
+                    obj, self.__obj.__geo_interface__
+                )
 
         if geojson is not None:
             if isinstance(obj, geojson.Feature):
